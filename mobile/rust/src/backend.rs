@@ -14,6 +14,7 @@ use yard_core::{
 pub struct MobileAgentBackend {
     backend: Arc<StdioAgentBackend>,
     channel: Option<ChannelIo>,
+    connection_id: Option<u64>,
 }
 
 impl MobileAgentBackend {
@@ -34,6 +35,7 @@ impl MobileAgentBackend {
             Ok(backend) => Ok(Self {
                 backend: Arc::new(backend),
                 channel: Some(channel),
+                connection_id: Some(ssh.instance_id()),
             }),
             Err(err) => {
                 channel.close();
@@ -52,6 +54,7 @@ impl MobileAgentBackend {
         Self {
             backend,
             channel: None,
+            connection_id: None,
         }
     }
 
@@ -65,6 +68,7 @@ impl MobileAgentBackend {
         Ok(Self {
             backend: Arc::new(backend),
             channel: None,
+            connection_id: None,
         })
     }
 
@@ -83,6 +87,7 @@ impl MobileAgentBackend {
             Ok(backend) => Ok(Self {
                 backend: Arc::new(backend),
                 channel: Some(channel),
+                connection_id: None,
             }),
             Err(err) => {
                 channel.close();
@@ -94,6 +99,20 @@ impl MobileAgentBackend {
     /// Underlying `StdioAgentBackend`.
     pub fn inner(&self) -> &Arc<StdioAgentBackend> {
         &self.backend
+    }
+
+    /// Whether the attached SSH exec channel or yard-agent pipe has closed.
+    pub fn is_closed(&self) -> bool {
+        self.backend.is_closed()
+            || self
+                .channel
+                .as_ref()
+                .is_some_and(crate::ssh::ChannelIo::is_closed)
+    }
+
+    /// SSH connection instance that owns this backend, if attached over SSH.
+    pub fn connection_id(&self) -> Option<u64> {
+        self.connection_id
     }
 
     /// Close the underlying SSH exec channel (if attached over SSH).

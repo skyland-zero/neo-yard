@@ -12,16 +12,20 @@
 //! ```
 
 pub mod backend;
+pub mod events;
 pub mod hc_client;
 pub mod hosts;
 pub mod keys;
 pub mod ssh;
+pub mod terminal;
 pub mod tofu;
 
 mod storage;
 
 pub use backend::MobileAgentBackend;
+pub use events::{EventStreamState, MobileEventSession};
 pub use hc_client::MobileHcClient;
+pub use terminal::{MobileTerminalSession, TerminalStreamState};
 pub use hosts::{
     DEFAULT_SSH_PORT, DEFAULT_SSH_USER, HostConfig, HostStore, ParsedSshTarget, parse_ssh_target,
 };
@@ -31,7 +35,8 @@ pub use keys::{
 pub use ssh::{
     BACKOFF_BASE_MS, BACKOFF_MAX_MS, ChannelIo, ChannelReader, ChannelWriter,
     DEFAULT_HC_COMMAND, DEFAULT_REMOTE_AGENT_COMMAND, REMOTE_PROBE_COMMAND, RemoteToolInfo,
-    RemoteToolProbe, SshConnection, SshPool, backoff_delay, connection_key, parse_probe_output,
+    RemoteToolProbe, SshConnection, SshPool, backoff_delay, backoff_delay_jittered,
+    connection_key, is_connection_lost_error, is_timeout_error, parse_probe_output,
 };
 pub use tofu::{KnownHost, TofuStatus, TofuStore};
 
@@ -39,8 +44,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use yard_core::{
     TranscriptCandidate, TranscriptCursor, TranscriptTailResult,
 };
@@ -63,6 +68,7 @@ pub struct SshConnectInfo {
     pub fingerprint: String,
     pub host_key_status: String,
     pub connected: bool,
+    pub connection_id: u64,
 }
 
 struct CmdError {
@@ -103,9 +109,29 @@ pub struct MobileCore {
     ssh: SshPool,
     active_host: Mutex<Option<String>>,
     hc_clients: Mutex<HashMap<String, Arc<MobileHcClient>>>,
+    hc_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Weak registries so closing a terminal/event stream never races a newer
+    /// attach for the same target; disconnect cleanup upgrades and detaches.
+    terminal_sessions: Mutex<Vec<(String, Weak<MobileTerminalSession>)>>,
+    event_sessions: Mutex<HashMap<String, Arc<MobileEventSession>>>,
     backends: Mutex<HashMap<String, Arc<MobileAgentBackend>>>,
+    backend_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     windows_hosts: Mutex<HashSet<String>>,
-    unavailable_backends: Mutex<HashSet<String>>,
+    /// Last failed `yard-agent` attach per host, retried after a short cooldown.
+    backend_attach_errors: Mutex<HashMap<String, (Instant, String)>>,
+}
+
+fn host_lock(
+    locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    host_id: &str,
+) -> Arc<Mutex<()>> {
+    if let Ok(mut map) = locks.lock() {
+        return Arc::clone(
+            map.entry(host_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        );
+    }
+    Arc::new(Mutex::new(()))
 }
 
 impl MobileCore {
@@ -159,9 +185,13 @@ impl MobileCore {
             ssh,
             active_host: Mutex::new(None),
             hc_clients: Mutex::new(HashMap::new()),
+            hc_locks: Mutex::new(HashMap::new()),
+            terminal_sessions: Mutex::new(Vec::new()),
+            event_sessions: Mutex::new(HashMap::new()),
             backends: Mutex::new(HashMap::new()),
+            backend_locks: Mutex::new(HashMap::new()),
             windows_hosts: Mutex::new(HashSet::new()),
-            unavailable_backends: Mutex::new(HashSet::new()),
+            backend_attach_errors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -243,6 +273,7 @@ impl MobileCore {
             fingerprint: connection.fingerprint().to_owned(),
             host_key_status: connection.host_key_status().status_name().to_owned(),
             connected: connection.is_connected(),
+            connection_id: connection.instance_id(),
         })
     }
 
@@ -261,6 +292,26 @@ impl MobileCore {
             }
             None => {
                 let count = self.ssh.disconnect_all();
+                let sessions: Vec<Arc<MobileTerminalSession>> = self
+                    .terminal_sessions
+                    .lock()
+                    .map(|mut list| {
+                        list.drain(..)
+                            .filter_map(|(_, session)| session.upgrade())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for session in sessions {
+                    session.detach();
+                }
+                let events: Vec<Arc<MobileEventSession>> = self
+                    .event_sessions
+                    .lock()
+                    .map(|mut map| map.drain().map(|(_, session)| session).collect())
+                    .unwrap_or_default();
+                for session in events {
+                    session.detach();
+                }
                 let clients: Vec<Arc<MobileHcClient>> = self
                     .hc_clients
                     .lock()
@@ -280,8 +331,8 @@ impl MobileCore {
                 if let Ok(mut set) = self.windows_hosts.lock() {
                     set.clear();
                 }
-                if let Ok(mut set) = self.unavailable_backends.lock() {
-                    set.clear();
+                if let Ok(mut map) = self.backend_attach_errors.lock() {
+                    map.clear();
                 }
                 if let Ok(mut active) = self.active_host.lock() {
                     *active = None;
@@ -294,7 +345,14 @@ impl MobileCore {
     /// Probe remote `hc` / `yard-agent` paths and versions.
     pub fn probe_host(&self, host_id: Option<&str>) -> Result<RemoteToolProbe, String> {
         let (resolved_id, connection) = self.connection_for(host_id)?;
-        let probe = connection.probe_remote_tools()?;
+        let conn_id = connection.instance_id();
+        let probe = match connection.probe_remote_tools() {
+            Ok(probe) => probe,
+            Err(err) => {
+                self.note_transport_error(&resolved_id, Some(conn_id), &err);
+                return Err(err);
+            }
+        };
         if let Ok(mut set) = self.windows_hosts.lock() {
             if probe.is_windows {
                 set.insert(resolved_id);
@@ -355,7 +413,15 @@ impl MobileCore {
 
     /// List `hc` templates for the attached host core.
     pub fn list_templates(&self, host_id: Option<&str>) -> Result<Value, String> {
-        self.hc_client_for(host_id)?.templates_list()
+        let id = self.resolve_host_id(host_id)?;
+        let client = self.hc_client_for(Some(&id))?;
+        match client.templates_list() {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                self.note_transport_error(&id, client.connection_id(), &err);
+                Err(err)
+            }
+        }
     }
 
     /// Create a terminal or agent session on the attached host core.
@@ -364,68 +430,261 @@ impl MobileCore {
         host_id: Option<&str>,
         spec: &yard_hc::TerminalRunSpec,
     ) -> Result<Value, String> {
-        self.hc_client_for(host_id)?.run_spec(spec)
+        let id = self.resolve_host_id(host_id)?;
+        let client = self.hc_client_for(Some(&id))?;
+        match client.run_spec(spec) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                self.note_transport_error(&id, client.connection_id(), &err);
+                Err(err)
+            }
+        }
     }
 
     /// Attach (or reuse) the `hc connect` client for a connected host.
+    ///
+    /// A cached client whose framed connection or SSH channel has closed is
+    /// discarded and re-attached instead of being handed out forever.
     pub fn hc_client_for(&self, host_id: Option<&str>) -> Result<Arc<MobileHcClient>, String> {
-        let (resolved_id, connection) = self.connection_for(host_id)?;
-        if let Some(client) = self
+        let (resolved_id, _) = self.connection_for(host_id)?;
+        let lock = host_lock(&self.hc_locks, &resolved_id);
+        let _guard = lock
+            .lock()
+            .map_err(|_| "hc attach lock poisoned".to_owned())?;
+        // Re-resolve under the per-host lock: the connection may have been
+        // replaced while we waited.
+        let (resolved_id, connection) = self.connection_for(Some(&resolved_id))?;
+        let conn_id = connection.instance_id();
+        let stale = self
             .hc_clients
             .lock()
             .ok()
-            .and_then(|map| map.get(&resolved_id).cloned())
-        {
-            return Ok(client);
-        }
-        let client = Arc::new(MobileHcClient::attach_ssh(
-            &connection,
-            Some(DEFAULT_HC_COMMAND),
-        )?);
-        if let Ok(mut map) = self.hc_clients.lock() {
-            if let Some(existing) = map.get(&resolved_id) {
-                return Ok(Arc::clone(existing));
+            .and_then(|mut map| map.remove(&resolved_id));
+        if let Some(client) = stale {
+            if !client.is_closed() && client.connection_id() == Some(conn_id) {
+                if let Ok(mut map) = self.hc_clients.lock() {
+                    map.insert(resolved_id.clone(), Arc::clone(&client));
+                }
+                return Ok(client);
             }
+            client.close();
+        }
+        let client = match MobileHcClient::attach_ssh(&connection, Some(DEFAULT_HC_COMMAND)) {
+            Ok(client) => Arc::new(client),
+            Err(err) => {
+                self.note_transport_error(&resolved_id, Some(conn_id), &err);
+                return Err(err);
+            }
+        };
+        if let Ok(mut map) = self.hc_clients.lock() {
             map.insert(resolved_id, Arc::clone(&client));
         }
         Ok(client)
     }
 
-    /// Attach (or reuse) the `yard-agent` backend for a connected host.
-    pub fn backend_for(&self, host_id: Option<&str>) -> Result<Arc<MobileAgentBackend>, String> {
-        let (resolved_id, connection) = self.connection_for(host_id)?;
-        if self
-            .unavailable_backends
-            .lock()
-            .ok()
-            .is_some_and(|set| set.contains(&resolved_id))
-        {
-            return Err(format!("yard-agent unavailable on host `{resolved_id}`"));
+    /// Attach a live terminal stream for `address` and cache it for the UI.
+    ///
+    /// Replaces any existing attachment for the same host/address. The
+    /// previous session is detached after the new stream is registered.
+    pub fn terminal_attach(
+        &self,
+        host_id: Option<&str>,
+        address: &str,
+        cols: u16,
+        rows: u16,
+        history: u32,
+        display: Value,
+    ) -> Result<Arc<MobileTerminalSession>, String> {
+        let host = self.resolve_host_id(host_id)?;
+        let address = address.trim();
+        if address.is_empty() {
+            return Err("terminal address must not be empty".to_owned());
         }
-        if let Some(backend) = self
-            .backends
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&resolved_id).cloned())
-        {
-            return Ok(backend);
-        }
-        let attached = match MobileAgentBackend::attach_ssh(&connection, None) {
-            Ok(backend) => backend,
+        let client = self.hc_client_for(Some(&host))?;
+        let conn_id = client.connection_id();
+        let session = match MobileTerminalSession::attach(
+            Arc::clone(&client),
+            address,
+            cols,
+            rows,
+            history,
+            display,
+        ) {
+            Ok(session) => session,
             Err(err) => {
-                if is_permanent_backend_error(&err)
-                    && let Ok(mut set) = self.unavailable_backends.lock()
-                {
-                    set.insert(resolved_id);
-                }
+                self.note_transport_error(&host, conn_id, &err);
                 return Err(err);
             }
         };
-        let backend = Arc::new(attached);
-        if let Ok(mut map) = self.backends.lock() {
-            if let Some(existing) = map.get(&resolved_id) {
-                return Ok(Arc::clone(existing));
+        let key = terminal_session_key(&host, address);
+        if let Ok(mut list) = self.terminal_sessions.lock() {
+            list.retain(|(_, session)| session.strong_count() > 0);
+            list.push((key, Arc::downgrade(&session)));
+        }
+        Ok(session)
+    }
+
+    /// Look up the newest live attachment for `address` on a host.
+    pub fn terminal_session(
+        &self,
+        host_id: Option<&str>,
+        address: &str,
+    ) -> Option<Arc<MobileTerminalSession>> {
+        let host = self.resolve_host_id(host_id).ok()?;
+        let key = terminal_session_key(&host, address.trim());
+        self.terminal_sessions.lock().ok().and_then(|list| {
+            list.iter()
+                .rev()
+                .find(|(entry_key, _)| entry_key == &key)
+                .and_then(|(_, session)| session.upgrade())
+        })
+    }
+
+    /// Detach and forget cached attachments for `address` on a host.
+    pub fn terminal_detach(&self, host_id: Option<&str>, address: &str) -> bool {
+        let host = match self.resolve_host_id(host_id) {
+            Ok(host) => host,
+            Err(_) => return false,
+        };
+        let key = terminal_session_key(&host, address.trim());
+        let sessions: Vec<Arc<MobileTerminalSession>> = self
+            .terminal_sessions
+            .lock()
+            .map(|mut list| {
+                let mut matched = Vec::new();
+                list.retain(|(entry_key, session)| {
+                    if entry_key == &key {
+                        if let Some(session) = session.upgrade() {
+                            matched.push(session);
+                        }
+                        false
+                    } else {
+                        session.strong_count() > 0
+                    }
+                });
+                matched
+            })
+            .unwrap_or_default();
+        let found = !sessions.is_empty();
+        for session in sessions {
+            session.detach();
+        }
+        found
+    }
+
+    /// Attach (or replace) the live `events.subscribe` stream for a host.
+    pub fn events_attach(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Arc<MobileEventSession>, String> {
+        let host = self.resolve_host_id(host_id)?;
+        let client = self.hc_client_for(Some(&host))?;
+        let conn_id = client.connection_id();
+        let session = match MobileEventSession::attach(Arc::clone(&client)) {
+            Ok(session) => session,
+            Err(err) => {
+                self.note_transport_error(&host, conn_id, &err);
+                return Err(err);
             }
+        };
+        let previous = self
+            .event_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.insert(host, Arc::clone(&session)));
+        if let Some(previous) = previous {
+            previous.detach();
+        }
+        Ok(session)
+    }
+
+    /// Cached event subscription for a host.
+    pub fn events_session(&self, host_id: Option<&str>) -> Option<Arc<MobileEventSession>> {
+        let host = self.resolve_host_id(host_id).ok()?;
+        self.event_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&host).cloned())
+    }
+
+    /// Detach and forget the event subscription for a host.
+    pub fn events_detach(&self, host_id: Option<&str>) -> bool {
+        let host = match self.resolve_host_id(host_id) {
+            Ok(host) => host,
+            Err(_) => return false,
+        };
+        let session = self
+            .event_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&host));
+        if let Some(session) = session {
+            session.detach();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Attach (or reuse) the `yard-agent` backend for a connected host.
+    ///
+    /// Failed attaches are retried after a short cooldown rather than
+    /// permanently disabling the backend until a manual reconnect.
+    pub fn backend_for(&self, host_id: Option<&str>) -> Result<Arc<MobileAgentBackend>, String> {
+        const ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(8);
+        let (resolved_id, _) = self.connection_for(host_id)?;
+        let lock = host_lock(&self.backend_locks, &resolved_id);
+        let _guard = lock
+            .lock()
+            .map_err(|_| "backend attach lock poisoned".to_owned())?;
+        let (resolved_id, connection) = self.connection_for(Some(&resolved_id))?;
+        let conn_id = connection.instance_id();
+        let stale = self
+            .backends
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&resolved_id));
+        if let Some(backend) = stale {
+            if !backend.is_closed() && backend.connection_id() == Some(conn_id) {
+                if let Ok(mut map) = self.backends.lock() {
+                    map.insert(resolved_id.clone(), Arc::clone(&backend));
+                }
+                return Ok(backend);
+            }
+            backend.close();
+        }
+        if let Ok(errors) = self.backend_attach_errors.lock() {
+            if let Some((at, err)) = errors.get(&resolved_id) {
+                if at.elapsed() < ATTACH_RETRY_COOLDOWN {
+                    return Err(format!(
+                        "yard-agent unavailable on host `{resolved_id}`: {err}"
+                    ));
+                }
+            }
+        }
+        let windows_command = self
+            .is_windows_host(Some(&resolved_id))
+            .then(|| yard_backend::windows_agent_launch_command(None));
+        let attached = match MobileAgentBackend::attach_ssh(&connection, windows_command.as_deref()) {
+            Ok(backend) => backend,
+            Err(err) => {
+                if is_connection_lost_error(&err) {
+                    self.note_transport_error(&resolved_id, Some(conn_id), &err);
+                    return Err(err);
+                }
+                if let Ok(mut errors) = self.backend_attach_errors.lock() {
+                    errors.insert(resolved_id.clone(), (Instant::now(), err.clone()));
+                }
+                return Err(format!(
+                    "yard-agent unavailable on host `{resolved_id}`: {err}"
+                ));
+            }
+        };
+        let backend = Arc::new(attached);
+        if let Ok(mut errors) = self.backend_attach_errors.lock() {
+            errors.remove(&resolved_id);
+        }
+        if let Ok(mut map) = self.backends.lock() {
             map.insert(resolved_id, Arc::clone(&backend));
         }
         Ok(backend)
@@ -439,11 +698,16 @@ impl MobileCore {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, String> {
-        let client = self.hc_client_for(host_id)?;
-        match timeout {
+        let id = self.resolve_host_id(host_id)?;
+        let client = self.hc_client_for(Some(&id))?;
+        let result = match timeout {
             Some(timeout) => client.call_with_timeout(method, params, timeout),
             None => client.call(method, params),
+        };
+        if let Err(err) = &result {
+            self.note_transport_error(&id, client.connection_id(), err);
         }
+        result
     }
 
     /// Run a fixed read-only Agent CLI command (for example
@@ -456,6 +720,7 @@ impl MobileCore {
         argv: &[String],
     ) -> Result<String, String> {
         let (resolved_id, connection) = self.connection_for(host_id)?;
+        let conn_id = connection.instance_id();
         if argv.is_empty() {
             return Err("empty agent CLI command".to_owned());
         }
@@ -465,7 +730,13 @@ impl MobileCore {
         let command = yard_core::programs::remote_capture_posix_command(argv);
         // Network catalog commands such as `agy models` can take ~10s on a
         // cold cache; allow 30s without blocking the UI thread.
-        connection.run_exec_capture_with_timeout(&command, Duration::from_secs(30))
+        match connection.run_exec_capture_with_timeout(&command, Duration::from_secs(30)) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.note_transport_error(&resolved_id, Some(conn_id), &err);
+                Err(err)
+            }
+        }
     }
 
     /// Forward `transcript.match` to the attached `yard-agent` backend.
@@ -477,8 +748,15 @@ impl MobileCore {
         pid_hint: Option<u32>,
         start_ts_ms: Option<u64>,
     ) -> Result<Vec<TranscriptCandidate>, String> {
-        let backend = self.backend_for(host_id)?;
-        backend.transcript_match(cwd, app_hint, pid_hint, start_ts_ms)
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.transcript_match(cwd, app_hint, pid_hint, start_ts_ms) {
+            Ok(candidates) => Ok(candidates),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
     }
 
     /// Forward `transcript.tail` to the attached `yard-agent` backend.
@@ -489,23 +767,34 @@ impl MobileCore {
         cursor: Option<&TranscriptCursor>,
         max_items: Option<usize>,
     ) -> Result<TranscriptTailResult, String> {
-        let backend = self.backend_for(host_id)?;
-        backend.transcript_tail(path, cursor, max_items)
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.transcript_tail(path, cursor, max_items) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_host_id(&self, host_id: Option<&str>) -> Result<String, String> {
+        match host_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => Ok(id.to_owned()),
+            None => self
+                .active_host
+                .lock()
+                .ok()
+                .and_then(|active| active.clone())
+                .ok_or_else(|| "no active SSH connection".to_owned()),
+        }
     }
 
     fn connection_for(
         &self,
         host_id: Option<&str>,
     ) -> Result<(String, Arc<SshConnection>), String> {
-        let resolved = match host_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => id.to_owned(),
-            None => self
-                .active_host
-                .lock()
-                .ok()
-                .and_then(|active| active.clone())
-                .ok_or_else(|| "no active SSH connection".to_owned())?,
-        };
+        let resolved = self.resolve_host_id(host_id)?;
         let connection = self
             .ssh
             .get(&resolved)
@@ -514,7 +803,91 @@ impl MobileCore {
         Ok((resolved, connection))
     }
 
+    /// Drop the SSH connection and cached attachments for a host so the next
+    /// call has to reconnect from scratch.
+    pub fn invalidate_host(&self, host_id: Option<&str>) -> bool {
+        self.disconnect_host(host_id)
+    }
+
+    /// Current SSH connection instance id for a host, if any.
+    pub fn connection_instance_id(&self, host_id: &str) -> Option<u64> {
+        self.ssh.get(host_id).map(|connection| connection.instance_id())
+    }
+
+    /// Invalidate a host only if it still points at `instance_id`, so a late
+    /// cleanup task cannot tear down a newer connection established meanwhile.
+    pub fn invalidate_host_instance(&self, host_id: &str, instance_id: Option<u64>) -> bool {
+        let Some(instance_id) = instance_id else {
+            self.clear_attachments(host_id);
+            return false;
+        };
+        if !self.ssh.disconnect_if(host_id, instance_id) {
+            return false;
+        }
+        self.clear_attachments(host_id);
+        if let Ok(mut active) = self.active_host.lock() {
+            if active.as_deref() == Some(host_id) {
+                *active = None;
+            }
+        }
+        true
+    }
+
+    /// Mark a transport error as fatal only if it came from the connection
+    /// instance that is still current; stale errors from an older connection
+    /// must not tear down a newer one. Single RPC timeouts are not transport
+    /// loss and never invalidate the connection here.
+    fn note_transport_error(&self, host_id: &str, connection_id: Option<u64>, err: &str) -> bool {
+        if !is_connection_lost_error(err) {
+            return false;
+        }
+        let Some(connection_id) = connection_id else {
+            let _ = self.disconnect_host(Some(host_id));
+            return true;
+        };
+        let removed = self.ssh.disconnect_if(host_id, connection_id);
+        if !removed {
+            return false;
+        }
+        self.clear_attachments(host_id);
+        if let Ok(mut active) = self.active_host.lock() {
+            if active.as_deref() == Some(host_id) {
+                *active = None;
+            }
+        }
+        true
+    }
+
     fn clear_attachments(&self, host_id: &str) {
+        let sessions: Vec<Arc<MobileTerminalSession>> = self
+            .terminal_sessions
+            .lock()
+            .map(|mut list| {
+                let mut matched = Vec::new();
+                list.retain(|(key, session)| {
+                    if terminal_session_host(key) == host_id {
+                        if let Some(session) = session.upgrade() {
+                            matched.push(session);
+                        }
+                        false
+                    } else {
+                        session.strong_count() > 0
+                    }
+                });
+                matched
+            })
+            .unwrap_or_default();
+        for session in sessions {
+            session.detach();
+        }
+        let events = self
+            .event_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(host_id));
+        if let Some(events) = events {
+            events.detach();
+        }
         let client = self
             .hc_clients
             .lock()
@@ -528,8 +901,8 @@ impl MobileCore {
         if let Ok(mut set) = self.windows_hosts.lock() {
             set.remove(host_id);
         }
-        if let Ok(mut set) = self.unavailable_backends.lock() {
-            set.remove(host_id);
+        if let Ok(mut map) = self.backend_attach_errors.lock() {
+            map.remove(host_id);
         }
         if let Some(client) = client {
             client.close();
@@ -678,17 +1051,15 @@ impl MobileCore {
                 let start_ts_ms =
                     optional_u64(params, &["start_ts_ms", "startTsMs"])?;
                 let host_id = param_string(params, &["host_id", "hostId", "id"]);
-                let backend = self
-                    .backend_for(host_id.as_deref())
-                    .map_err(|err| map_connection_error(err, "backend_error"))?;
-                let candidates = backend
+                let candidates = self
                     .transcript_match(
+                        host_id.as_deref(),
                         &cwd,
                         app_hint.as_deref(),
                         pid_hint,
                         start_ts_ms,
                     )
-                    .map_err(|err| CmdError::new("backend_error", err))?;
+                    .map_err(|err| map_connection_error(err, "backend_error"))?;
                 to_json(candidates)
             }
             "transcript.tail" => {
@@ -713,12 +1084,14 @@ impl MobileCore {
                     })
                     .transpose()?;
                 let host_id = param_string(params, &["host_id", "hostId", "id"]);
-                let backend = self
-                    .backend_for(host_id.as_deref())
+                let result = self
+                    .transcript_tail(
+                        host_id.as_deref(),
+                        &path,
+                        cursor.as_ref(),
+                        max_items,
+                    )
                     .map_err(|err| map_connection_error(err, "backend_error"))?;
-                let result = backend
-                    .transcript_tail(&path, cursor.as_ref(), max_items)
-                    .map_err(|err| CmdError::new("backend_error", err))?;
                 to_json(result)
             }
             "hc.call" => {
@@ -730,12 +1103,13 @@ impl MobileCore {
                 let timeout_ms =
                     optional_u64(params, &["timeout_ms", "timeoutMs"])?.unwrap_or(5_000);
                 let host_id = param_string(params, &["host_id", "hostId", "id"]);
-                let client = self
-                    .hc_client_for(host_id.as_deref())
-                    .map_err(|err| map_connection_error(err, "ssh_error"))?;
-                client
-                    .call_with_timeout(&method, call_params, Duration::from_millis(timeout_ms))
-                    .map_err(|err| CmdError::new("hc_error", err))
+                self.hc_call(
+                    host_id.as_deref(),
+                    &method,
+                    call_params,
+                    Some(Duration::from_millis(timeout_ms)),
+                )
+                .map_err(|err| map_connection_error(err, "hc_error"))
             }
             other => Err(CmdError::new(
                 "unknown_command",
@@ -773,13 +1147,12 @@ impl Drop for MobileCore {
     }
 }
 
-fn is_permanent_backend_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("mismatch")
-        || lower.contains("closed stdout")
-        || lower.contains("not found")
-        || lower.contains("cannot execute")
-        || lower.contains("permission denied")
+fn terminal_session_key(host_id: &str, address: &str) -> String {
+    format!("{host_id}\0{address}")
+}
+
+fn terminal_session_host(key: &str) -> &str {
+    key.split_once('\0').map(|(host, _)| host).unwrap_or(key)
 }
 
 /// Encode a PowerShell script as UTF-16LE base64 for `-EncodedCommand`.
@@ -1349,13 +1722,28 @@ mod tests {
     }
 
     #[test]
-    fn powershell_encoded_command_and_backend_error_helpers() {
+    fn powershell_encoded_command_and_connection_error_classification() {
         // UTF-16LE base64 of "hi" -> "aABpAA==" and "a" -> "YQA="
         assert_eq!(encode_powershell_command("hi"), "aABpAA==");
         assert_eq!(encode_powershell_command("a"), "YQA=");
-        assert!(is_permanent_backend_error("protocol mismatch: expected 5, got 3"));
-        assert!(is_permanent_backend_error("yard-agent closed stdout"));
-        assert!(is_permanent_backend_error("yard-agent: not found"));
-        assert!(!is_permanent_backend_error("temporary timeout"));
+        assert!(is_connection_lost_error(
+            "hc RPC `terminal.list`: connection closed"
+        ));
+        assert!(is_connection_lost_error("hc connection lost"));
+        assert!(!is_connection_lost_error(
+            "hc RPC `terminal.list` timed out"
+        ));
+        assert!(is_timeout_error("hc RPC `terminal.list` timed out"));
+        assert!(is_connection_lost_error(
+            "no active SSH connection for host `vps`"
+        ));
+        assert!(is_connection_lost_error("channel writer closed"));
+        assert!(!is_connection_lost_error(
+            "yard-agent unavailable on host `vps`: protocol mismatch"
+        ));
+        assert!(!is_connection_lost_error(
+            "yard-agent unavailable on host `vps`: yard-agent closed stdout"
+        ));
+        assert!(!is_connection_lost_error("invalid params"));
     }
 }

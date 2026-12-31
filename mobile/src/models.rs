@@ -40,6 +40,17 @@ pub enum PanelMode {
     Terminal,
 }
 
+/// Lifecycle of the active live terminal attachment (Terminal mode only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalStatus {
+    Idle,
+    Connecting,
+    Attached,
+    Ended(String),
+    Lost,
+    Error(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeMode {
     Diff,
@@ -54,7 +65,7 @@ pub enum InboxFilter {
     Working,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AgentStatus {
     Blocked,
     Done,
@@ -63,7 +74,7 @@ pub enum AgentStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ToolStatus {
     Running,
     Done,
@@ -99,7 +110,7 @@ pub enum MotionMode {
     Off,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Machine {
     pub id: String,
     pub name: String,
@@ -124,7 +135,7 @@ pub struct Machine {
     pub tofu_mismatch: Option<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ChatItem {
     User {
         id: String,
@@ -174,7 +185,7 @@ impl ChatItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TermTone {
     Default,
     Green,
@@ -185,7 +196,7 @@ pub enum TermTone {
     Red,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TermLine {
     pub text: String,
     pub tone: TermTone,
@@ -712,7 +723,32 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Whether the remote `.jsonl` transcript for a live session is currently
+/// attached, or why it is not. Distinguishes a brand-new session that has not
+/// written its first line yet from a transport failure or a missing agent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TranscriptStatus {
+    /// First match attempt has not completed yet.
+    Pending,
+    /// Match succeeded but no acceptable transcript file exists yet.
+    Waiting,
+    /// A transcript file is attached and being tailed.
+    Found,
+    /// `yard-agent` could not be attached or returned a non-transport error.
+    Unavailable(String),
+    /// The SSH / `hc` / `yard-agent` transport dropped; reconnect pending.
+    TransportLost(String),
+    /// A known transcript exists but the last tail/read attempt failed.
+    ReadFailed(String),
+}
+
+impl TranscriptStatus {
+    pub fn is_found(&self) -> bool {
+        matches!(self, Self::Found)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentSession {
     pub id: String,
     pub project_badge: String,
@@ -725,10 +761,16 @@ pub struct AgentSession {
     pub updated_at: String,
     /// Epoch milliseconds of the last observed activity (status/creation/exit).
     pub last_activity_ms: u64,
+    /// Epoch milliseconds when the remote terminal/session was created (0 when
+    /// unknown). Used to disambiguate `.jsonl` logs in the same working dir.
+    #[serde(default)]
+    pub created_at_ms: u64,
     pub pinned: bool,
     pub progress: Option<f32>,
     pub blocked_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat: Vec<ChatItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal: Vec<TermLine>,
     pub turn: u32,
     pub seen_turn: u32,
@@ -742,8 +784,62 @@ pub struct AgentSession {
     pub pid_hint: Option<u32>,
     /// True after the initial transcript.match attempt completed (found or not).
     pub transcript_checked: bool,
+    /// Detailed transcript sync state used to choose honest UI copy.
+    #[serde(default = "default_transcript_status")]
+    pub transcript_status: TranscriptStatus,
     /// Latest observed context window usage from `yard-agent` transcript tail.
     pub context_usage: Option<yard_core::ContextUsage>,
+    /// True when this session is shown from local cache while its host is not
+    /// connected. Cached sessions remain browsable but read-only.
+    #[serde(default)]
+    pub stale: bool,
+    /// False while the session's metadata came from `cache/index.json` but its
+    /// chat/terminal blob has not been lazy-loaded yet.
+    #[serde(skip)]
+    pub cache_hydrated: bool,
+}
+
+impl AgentSession {
+    /// Copy only the lightweight metadata persisted in the cache index (no
+    /// chat/terminal clone).
+    pub fn metadata_clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            project_badge: self.project_badge.clone(),
+            badge_color: self.badge_color.clone(),
+            title: self.title.clone(),
+            machine_name: self.machine_name.clone(),
+            cwd: self.cwd.clone(),
+            status: self.status,
+            summary: self.summary.clone(),
+            updated_at: self.updated_at.clone(),
+            last_activity_ms: self.last_activity_ms,
+            created_at_ms: self.created_at_ms,
+            pinned: self.pinned,
+            progress: self.progress,
+            blocked_prompt: self.blocked_prompt.clone(),
+            chat: Vec::new(),
+            terminal: Vec::new(),
+            turn: self.turn,
+            seen_turn: self.seen_turn,
+            machine_id: self.machine_id.clone(),
+            terminal_address: self.terminal_address.clone(),
+            is_live: self.is_live,
+            transcript_path: self.transcript_path.clone(),
+            transcript_cursor: self.transcript_cursor.clone(),
+            app_hint: self.app_hint.clone(),
+            pid_hint: self.pid_hint,
+            transcript_checked: self.transcript_checked,
+            transcript_status: self.transcript_status.clone(),
+            context_usage: self.context_usage.clone(),
+            stale: self.stale,
+            cache_hydrated: false,
+        }
+    }
+}
+
+fn default_transcript_status() -> TranscriptStatus {
+    TranscriptStatus::Pending
 }
 
 /// Sort sessions newest-activity first; live and pinned only break ties.
@@ -978,7 +1074,11 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            transcript_status: TranscriptStatus::Pending,
             context_usage: None,
+            stale: false,
+            created_at_ms: 0,
+            cache_hydrated: true,
         },
         AgentSession {
             id: "a2".into(),
@@ -1029,7 +1129,11 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            transcript_status: TranscriptStatus::Pending,
             context_usage: None,
+            stale: false,
+            created_at_ms: 0,
+            cache_hydrated: true,
         },
         AgentSession {
             id: "a3".into(),
@@ -1082,7 +1186,11 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            transcript_status: TranscriptStatus::Pending,
             context_usage: None,
+            stale: false,
+            created_at_ms: 0,
+            cache_hydrated: true,
         },
         AgentSession {
             id: "a4".into(),
@@ -1129,7 +1237,11 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            transcript_status: TranscriptStatus::Pending,
             context_usage: None,
+            stale: false,
+            created_at_ms: 0,
+            cache_hydrated: true,
         },
         AgentSession {
             id: "a5".into(),
@@ -1163,7 +1275,11 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            transcript_status: TranscriptStatus::Pending,
             context_usage: None,
+            stale: false,
+            created_at_ms: 0,
+            cache_hydrated: true,
         },
     ]
 }

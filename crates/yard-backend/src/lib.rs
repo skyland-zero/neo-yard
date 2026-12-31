@@ -16,8 +16,10 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// Detected remote SSH target OS family (cached per SSH target to avoid redundant probes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,9 +429,14 @@ impl HostBackend for LocalBackend {
     }
 }
 
+/// Deadline for one `yard-agent` request/response round trip (including the
+/// initial ping handshake). A timed-out backend is marked closed instead of
+/// blocking every later call on the same stuck pipe.
+const AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct AgentIo {
     stdin: Box<dyn Write + Send>,
-    stdout: Box<dyn BufRead + Send>,
+    lines: Receiver<Result<String, String>>,
 }
 
 /// Backend speaking line-delimited JSON-RPC to `yard-agent` over a dedicated
@@ -439,6 +446,7 @@ pub struct StdioAgentBackend {
     child: Mutex<Option<Child>>,
     io: Mutex<AgentIo>,
     next_id: AtomicU64,
+    poisoned: std::sync::Arc<AtomicBool>,
 }
 
 impl StdioAgentBackend {
@@ -484,14 +492,52 @@ impl StdioAgentBackend {
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
+        let (line_tx, line_rx) = mpsc::sync_channel::<Result<String, String>>(16);
+        let poisoned = std::sync::Arc::new(AtomicBool::new(false));
+        let reader_poisoned = std::sync::Arc::clone(&poisoned);
+        let spawned = std::thread::Builder::new()
+            .name("yard-agent-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(reader);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            reader_poisoned.store(true, Ordering::SeqCst);
+                            let _ = line_tx.send(Err("yard-agent closed stdout".into()));
+                            break;
+                        }
+                        Ok(_) => {
+                            if line_tx.send(Ok(line)).is_err() {
+                                reader_poisoned.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            reader_poisoned.store(true, Ordering::SeqCst);
+                            let _ = line_tx
+                                .send(Err(format!("yard-agent read failed: {err}")));
+                            break;
+                        }
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(format!("failed to start yard-agent reader: {err}"));
+        }
         let backend = Self {
             host,
             child: Mutex::new(child),
             io: Mutex::new(AgentIo {
                 stdin: Box::new(writer),
-                stdout: Box::new(BufReader::new(reader)),
+                lines: line_rx,
             }),
             next_id: AtomicU64::new(1),
+            poisoned,
         };
         let info = backend.ping()?;
         if info.protocol_version != AGENT_PROTOCOL_VERSION {
@@ -501,6 +547,12 @@ impl StdioAgentBackend {
             ));
         }
         Ok(backend)
+    }
+
+    /// Whether this backend hit a transport/protocol error and must be
+    /// reattached instead of reused.
+    pub fn is_closed(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
     }
 
     fn ssh_command(ssh_target: &str, remote_cmd: &str) -> Command {
@@ -566,28 +618,51 @@ impl StdioAgentBackend {
     }
 
     fn call(&self, request: AgentRequest) -> Result<AgentResponse, String> {
+        if self.is_closed() {
+            return Err("yard-agent connection closed".into());
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let envelope = AgentEnvelope { id, request };
         let mut wire = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
         wire.push('\n');
 
         let mut io = self.io.lock().map_err(|_| "agent io lock poisoned".to_owned())?;
-        io.stdin
+        if let Err(err) = io
+            .stdin
             .write_all(wire.as_bytes())
             .and_then(|_| io.stdin.flush())
-            .map_err(|e| format!("yard-agent write failed: {e}"))?;
-
-        let mut line = String::new();
-        let n = io
-            .stdout
-            .read_line(&mut line)
-            .map_err(|e| format!("yard-agent read failed: {e}"))?;
-        if n == 0 {
-            return Err("yard-agent closed stdout".into());
+        {
+            self.poisoned.store(true, Ordering::SeqCst);
+            return Err(format!("yard-agent write failed: {err}"));
         }
-        let reply: AgentReply =
-            serde_json::from_str(&line).map_err(|e| format!("bad yard-agent reply: {e}"))?;
+
+        let line = match io.lines.recv_timeout(AGENT_RPC_TIMEOUT) {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => {
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err(format!(
+                    "yard-agent RPC timed out after {}s",
+                    AGENT_RPC_TIMEOUT.as_secs()
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err("yard-agent connection closed".into());
+            }
+        };
+        let reply: AgentReply = match serde_json::from_str(&line) {
+            Ok(reply) => reply,
+            Err(err) => {
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err(format!("bad yard-agent reply: {err}"));
+            }
+        };
         if reply.id != id {
+            self.poisoned.store(true, Ordering::SeqCst);
             return Err(format!(
                 "yard-agent reply id mismatch: expected {id}, got {}",
                 reply.id
@@ -938,6 +1013,57 @@ mod tests {
         assert_eq!(info.hostname.as_deref(), Some("pipe"));
         drop(backend);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn from_io_marks_backend_closed_after_remote_exit() {
+        use std::io::{BufRead, BufReader};
+
+        let (client_to_server_reader, client_to_server_writer) =
+            std::io::pipe().expect("c2s pipe");
+        let (server_to_client_reader, server_to_client_writer) =
+            std::io::pipe().expect("s2c pipe");
+
+        let server = std::thread::spawn(move || {
+            let mut reader = BufReader::new(client_to_server_reader);
+            let mut writer = server_to_client_writer;
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read handshake");
+            assert!(n > 0);
+            let env: AgentEnvelope = serde_json::from_str(&line).expect("parse envelope");
+            let reply = AgentReply {
+                id: env.id,
+                result: Ok(AgentResponse::Pong(PingInfo {
+                    protocol_version: AGENT_PROTOCOL_VERSION,
+                    agent_version: "test".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    hostname: Some("pipe".into()),
+                })),
+            };
+            writing_reply(&mut writer, &reply);
+            // Return: both pipe ends close, simulating yard-agent exiting.
+        });
+
+        let backend = StdioAgentBackend::from_io(
+            HostId::new("pipe"),
+            server_to_client_reader,
+            client_to_server_writer,
+        )
+        .expect("from_io handshake");
+        server.join().expect("server thread");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !backend.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(backend.ping().is_err());
+        assert!(backend.is_closed());
+    }
+
+    fn writing_reply(writer: &mut impl Write, reply: &AgentReply) {
+        let wire = format!("{}\n", serde_json::to_string(reply).unwrap());
+        writer.write_all(wire.as_bytes()).expect("write reply");
+        writer.flush().expect("flush reply");
     }
 
     #[test]

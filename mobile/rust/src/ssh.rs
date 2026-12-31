@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, mpsc as std_mpsc};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::{Handle as TokioHandle, Runtime};
@@ -43,6 +43,82 @@ pub const BACKOFF_BASE_MS: u64 = 500;
 pub const BACKOFF_MAX_MS: u64 = 30_000;
 /// Handshake timeout for [`SshConnection::connect`].
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for SSH publickey authentication after the transport handshake.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for opening/exec'ing a remote SSH channel.
+pub const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Run a blocking transport handshake/RPC with a watchdog that closes `io` if
+/// it does not finish within `timeout`, unblocking reads/writes immediately.
+pub fn run_with_channel_timeout<T>(
+    io: &ChannelIo,
+    timeout: Duration,
+    label: &str,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&timed_out);
+    let io_watch = io.clone();
+    let (cancel_tx, cancel_rx) = std_mpsc::channel::<()>();
+    let watcher = std::thread::Builder::new()
+        .name("yard-transport-timeout".into())
+        .spawn(move || {
+            if cancel_rx.recv_timeout(timeout).is_err() {
+                flag.store(true, Ordering::SeqCst);
+                io_watch.close();
+            }
+        })
+        .ok();
+    let result = work();
+    let _ = cancel_tx.send(());
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
+    if timed_out.load(Ordering::SeqCst) {
+        Err(format!("{label} timed out after {}s", timeout.as_secs()))
+    } else {
+        result
+    }
+}
+
+/// Whether an error message indicates the SSH / `hc` transport itself is gone
+/// (as opposed to a slow RPC, remote command or protocol problem).
+pub fn is_connection_lost_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("yard-agent") {
+        return false;
+    }
+    [
+        "no active ssh connection",
+        "ssh connection is closed",
+        "hc connection lost",
+        "hc connection closed",
+        "hc writer closed",
+        "channel is closed",
+        "channel closed",
+        "channel writer closed",
+        "broken pipe",
+        "connection reset",
+        "connection aborted",
+        "connection is closed",
+        "connection closed",
+        "connection lost",
+        "not connected",
+        "unexpected eof",
+        "closed stdout during hello",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// Whether an error is a deadline timeout (a slow/hung operation rather than
+/// proof that the underlying connection is dead).
+pub fn is_timeout_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
 
 /// Exponential reconnect delay: `base * 2^attempt`, capped at [`BACKOFF_MAX_MS`].
 pub fn backoff_delay(attempt: u32) -> Duration {
@@ -52,6 +128,21 @@ pub fn backoff_delay(attempt: u32) -> Duration {
         .saturating_mul(factor)
         .min(BACKOFF_MAX_MS);
     Duration::from_millis(millis)
+}
+
+/// Jittered exponential reconnect delay (±20%) so several offline hosts do
+/// not retry in lockstep.
+pub fn backoff_delay_jittered(attempt: u32, seed: u64) -> Duration {
+    let base = backoff_delay(attempt).as_millis() as u64;
+    let mut x = seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let pct = 80 + (x % 41) as u64; // 80..=120
+    let millis = (base.saturating_mul(pct) / 100).min(BACKOFF_MAX_MS);
+    Duration::from_millis(millis.max(1))
 }
 
 /// Resolve the stable pool key for a host configuration.
@@ -93,14 +184,35 @@ enum WriteCmd {
     Close,
 }
 
+/// Bound queued outbound bytes so a stalled network cannot grow memory without
+/// limit; writers block until the pump catches up or the channel closes.
+const MAX_QUEUED_WRITE_BYTES: usize = 4 * 1024 * 1024;
+
+struct WriteQueue {
+    bytes: usize,
+}
+
 struct ChannelShared {
     closed: AtomicBool,
+    reader_done: AtomicBool,
     read_tx: StdMutex<std_mpsc::Sender<ReadEvent>>,
     write_tx: tokio_mpsc::UnboundedSender<WriteCmd>,
+    write_queue: StdMutex<WriteQueue>,
+    write_ready: Condvar,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
+    reader_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
 impl ChannelShared {
+    fn notify_write_ready(&self) {
+        let state = self
+            .write_queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.write_ready.notify_all();
+        drop(state);
+    }
+
     fn close(&self) {
         let was_closed = self.closed.swap(true, Ordering::SeqCst);
         if was_closed {
@@ -110,18 +222,32 @@ impl ChannelShared {
             let _ = sender.send(ReadEvent::Eof);
         }
         let _ = self.write_tx.send(WriteCmd::Close);
+        self.notify_write_ready();
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.drain(..) {
                 task.abort();
             }
         }
+        if let Ok(mut reader) = self.reader_task.lock() {
+            if let Some(task) = reader.take() {
+                task.abort();
+            }
+        }
     }
 
-    fn fail(&self) {
+    /// Writer pump failed: the channel is dead. Unblock readers/writers and
+    /// stop the reader task; the writer task returns on its own right after.
+    fn fail_from_writer(&self) {
         let was_closed = self.closed.swap(true, Ordering::SeqCst);
         if !was_closed {
             if let Ok(sender) = self.read_tx.lock() {
                 let _ = sender.send(ReadEvent::Eof);
+            }
+        }
+        self.notify_write_ready();
+        if let Ok(mut reader) = self.reader_task.lock() {
+            if let Some(task) = reader.take() {
+                task.abort();
             }
         }
     }
@@ -196,21 +322,60 @@ pub struct ChannelWriter {
 
 impl Write for ChannelWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.shared.closed.load(Ordering::SeqCst) {
+        if self.shared.closed.load(Ordering::SeqCst)
+            || self.shared.reader_done.load(Ordering::SeqCst)
+        {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"));
         }
         if buf.is_empty() {
             return Ok(0);
         }
-        self.shared
+        {
+            let mut queue = self
+                .shared
+                .write_queue
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            while queue.bytes >= MAX_QUEUED_WRITE_BYTES
+                && !self.shared.closed.load(Ordering::SeqCst)
+                && !self.shared.reader_done.load(Ordering::SeqCst)
+            {
+                queue = self
+                    .shared
+                    .write_ready
+                    .wait(queue)
+                    .unwrap_or_else(|err| err.into_inner());
+            }
+            if self.shared.closed.load(Ordering::SeqCst)
+                || self.shared.reader_done.load(Ordering::SeqCst)
+            {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"));
+            }
+            queue.bytes = queue.bytes.saturating_add(buf.len());
+        }
+        if self
+            .shared
             .write_tx
             .send(WriteCmd::Data(buf.to_vec()))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "channel writer closed"))?;
+            .is_err()
+        {
+            let mut queue = self
+                .shared
+                .write_queue
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            queue.bytes = queue.bytes.saturating_sub(buf.len());
+            drop(queue);
+            self.shared.notify_write_ready();
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel writer closed"));
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.shared.closed.load(Ordering::SeqCst) {
+        if self.shared.closed.load(Ordering::SeqCst)
+            || self.shared.reader_done.load(Ordering::SeqCst)
+        {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"));
         }
         // Every queued chunk is flushed by the writer task; nothing else to wait on.
@@ -237,16 +402,25 @@ impl ChannelIo {
 
         let shared = Arc::new(ChannelShared {
             closed: AtomicBool::new(false),
+            reader_done: AtomicBool::new(false),
             read_tx: StdMutex::new(read_tx.clone()),
             write_tx: write_tx.clone(),
+            write_queue: StdMutex::new(WriteQueue { bytes: 0 }),
+            write_ready: Condvar::new(),
             tasks: StdMutex::new(Vec::new()),
+            reader_task: StdMutex::new(None),
         });
 
+        let reader_weak = Arc::downgrade(&shared);
         let reader_task = runtime.spawn(async move {
             let mut buf = vec![0u8; 32 * 1024];
             loop {
                 match read_half.read(&mut buf).await {
                     Ok(0) => {
+                        if let Some(shared) = reader_weak.upgrade() {
+                            shared.reader_done.store(true, Ordering::SeqCst);
+                            shared.notify_write_ready();
+                        }
                         let _ = read_tx.send(ReadEvent::Eof);
                         break;
                     }
@@ -256,6 +430,10 @@ impl ChannelIo {
                         }
                     }
                     Err(_) => {
+                        if let Some(shared) = reader_weak.upgrade() {
+                            shared.reader_done.store(true, Ordering::SeqCst);
+                            shared.notify_write_ready();
+                        }
                         let _ = read_tx.send(ReadEvent::Eof);
                         break;
                     }
@@ -269,9 +447,21 @@ impl ChannelIo {
             while let Some(cmd) = write_rx.recv().await {
                 match cmd {
                     WriteCmd::Data(bytes) => {
-                        if write_half.write_all(&bytes).await.is_err()
-                            || write_half.flush().await.is_err()
-                        {
+                        let result = async {
+                            write_half.write_all(&bytes).await?;
+                            write_half.flush().await
+                        }
+                        .await;
+                        if let Some(shared) = writer_weak.upgrade() {
+                            let mut queue = shared
+                                .write_queue
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner());
+                            queue.bytes = queue.bytes.saturating_sub(bytes.len());
+                            drop(queue);
+                            shared.notify_write_ready();
+                        }
+                        if result.is_err() {
                             failed = true;
                             break;
                         }
@@ -282,13 +472,14 @@ impl ChannelIo {
             let _ = write_half.shutdown().await;
             if failed {
                 if let Some(shared) = writer_weak.upgrade() {
-                    shared.fail();
+                    shared.fail_from_writer();
                 }
             }
         });
-
+        if let Ok(mut reader) = shared.reader_task.lock() {
+            *reader = Some(reader_task);
+        }
         if let Ok(mut tasks) = shared.tasks.lock() {
-            tasks.push(reader_task);
             tasks.push(writer_task);
         }
 
@@ -311,9 +502,11 @@ impl ChannelIo {
         self.shared.close();
     }
 
-    /// Whether [`ChannelIo::close`] has been called (or the writer failed).
+    /// Whether the channel was closed, the writer failed, or the remote side
+    /// reached EOF.
     pub fn is_closed(&self) -> bool {
         self.shared.closed.load(Ordering::SeqCst)
+            || self.shared.reader_done.load(Ordering::SeqCst)
     }
 }
 
@@ -451,6 +644,7 @@ fn build_runtime() -> Result<Runtime, String> {
 pub struct SshConnection {
     runtime: Arc<Runtime>,
     handle: TokioMutex<russh::client::Handle<TofuClientHandler>>,
+    instance_id: u64,
     host_id: String,
     endpoint: String,
     fingerprint: String,
@@ -505,8 +699,10 @@ impl SshConnection {
         };
         let config = Arc::new(russh::client::Config {
             inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(30)),
-            keepalive_max: 3,
+            // Detect dead mobile links sooner; foreground/network transitions
+            // also trigger an immediate liveness check.
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 2,
             nodelay: true,
             ..Default::default()
         });
@@ -518,7 +714,7 @@ impl SshConnection {
                 (host.as_str(), port),
                 handler,
             );
-            let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connect_fut).await {
+            let handle = match tokio::time::timeout(CONNECT_TIMEOUT, connect_fut).await {
                 Ok(Ok(handle)) => handle,
                 Ok(Err(err)) => {
                     return Err(format!("SSH handshake with {host}:{port} failed: {err}"));
@@ -527,13 +723,27 @@ impl SshConnection {
                     return Err(format!("SSH handshake with {host}:{port} timed out"));
                 }
             };
-            let auth = handle
-                .authenticate_publickey(
+            let mut handle = handle;
+            let auth = tokio::time::timeout(
+                AUTH_TIMEOUT,
+                handle.authenticate_publickey(
                     user,
                     PrivateKeyWithHashAlg::new(private_key, None),
-                )
-                .await
-                .map_err(|err| format!("SSH publickey authentication failed: {err}"))?;
+                ),
+            )
+            .await;
+            let auth = match auth {
+                Ok(Ok(auth)) => auth,
+                Ok(Err(err)) => {
+                    return Err(format!("SSH publickey authentication failed: {err}"));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "SSH publickey authentication timed out after {}s",
+                        AUTH_TIMEOUT.as_secs()
+                    ));
+                }
+            };
             if !auth.success() {
                 return Err(
                     "SSH publickey authentication rejected; authorize the device public key on the remote host"
@@ -556,6 +766,7 @@ impl SshConnection {
         Ok(Arc::new(Self {
             runtime,
             handle: TokioMutex::new(handle),
+            instance_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             host_id,
             endpoint,
             fingerprint,
@@ -568,6 +779,12 @@ impl SshConnection {
     /// Stable host id used by [`SshPool`].
     pub fn host_id(&self) -> &str {
         &self.host_id
+    }
+
+    /// Unique id for this concrete SSH session (used to reject stale errors
+    /// from an older connection that must not invalidate a newer one).
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Human-readable endpoint (`user@host:port`).
@@ -585,9 +802,20 @@ impl SshConnection {
         &self.host_key_status
     }
 
-    /// Whether this connection has not been explicitly disconnected.
+    /// Whether this connection has not been explicitly disconnected and the
+    /// underlying russh session handle has not been closed by keepalive/EOF.
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
+        if !self.connected.load(Ordering::SeqCst) {
+            return false;
+        }
+        let alive = match self.handle.try_lock() {
+            Ok(handle) => !handle.is_closed(),
+            Err(_) => true,
+        };
+        if !alive {
+            self.connected.store(false, Ordering::SeqCst);
+        }
+        alive
     }
 
     /// Open an SSH exec channel and bridge it into blocking IO handles.
@@ -602,18 +830,35 @@ impl SshConnection {
         if command.is_empty() {
             return Err("remote command must not be empty".to_owned());
         }
-        let channel_stream = self.runtime.block_on(async {
-            let handle = self.handle.lock().await;
-            let channel = handle
-                .channel_open_session()
-                .await
-                .map_err(|err| format!("failed to open SSH session channel: {err}"))?;
-            channel
-                .exec(true, command.as_bytes().to_vec())
-                .await
-                .map_err(|err| format!("failed to exec remote command: {err}"))?;
-            Ok::<_, String>(channel.into_stream())
-        })?;
+        let channel_stream = match self.runtime.block_on(async {
+            tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, async {
+                let handle = self.handle.lock().await;
+                let channel = handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|err| format!("failed to open SSH session channel: {err}"))?;
+                channel
+                    .exec(true, command.as_bytes().to_vec())
+                    .await
+                    .map_err(|err| format!("failed to exec remote command: {err}"))?;
+                Ok::<_, String>(channel.into_stream())
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "opening SSH channel timed out after {}s",
+                    CHANNEL_OPEN_TIMEOUT.as_secs()
+                ))
+            })
+        }) {
+            Ok(stream) => stream,
+            Err(err) => {
+                if is_connection_lost_error(&err) || err.contains("timed out") {
+                    self.connected.store(false, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+        };
 
         let (reader, writer, io) =
             ChannelIo::from_stream(channel_stream, &self.runtime.handle());
@@ -718,14 +963,17 @@ impl SshConnection {
         }
         if was_connected {
             self.runtime.block_on(async {
-                let handle = self.handle.lock().await;
-                let _ = handle
-                    .disconnect(
-                        russh::Disconnect::ByApplication,
-                        "yard-mobile-core disconnect",
-                        "en",
-                    )
-                    .await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                    let handle = self.handle.lock().await;
+                    let _ = handle
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "yard-mobile-core disconnect",
+                            "en",
+                        )
+                        .await;
+                })
+                .await;
             });
         }
     }
@@ -745,6 +993,7 @@ impl Drop for SshConnection {
 pub struct SshPool {
     runtime: Arc<Runtime>,
     connections: StdMutex<HashMap<String, Arc<SshConnection>>>,
+    connect_locks: StdMutex<HashMap<String, Arc<StdMutex<()>>>>,
 }
 
 impl SshPool {
@@ -753,10 +1002,25 @@ impl SshPool {
         Ok(Self {
             runtime,
             connections: StdMutex::new(HashMap::new()),
+            connect_locks: StdMutex::new(HashMap::new()),
         })
     }
 
+    fn connect_lock(&self, key: &str) -> Arc<StdMutex<()>> {
+        if let Ok(mut locks) = self.connect_locks.lock() {
+            return Arc::clone(
+                locks
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Arc::new(StdMutex::new(()))),
+            );
+        }
+        Arc::new(StdMutex::new(()))
+    }
+
     /// Connect to `host_cfg` (or return the cached live connection) and cache it.
+    ///
+    /// Concurrent connects for the same host are serialized so two callers
+    /// cannot race and disconnect each other's freshly established session.
     pub fn connect(
         &self,
         host_cfg: &HostConfig,
@@ -764,6 +1028,10 @@ impl SshPool {
         tofu: &TofuStore,
     ) -> Result<Arc<SshConnection>, String> {
         let key = connection_key(host_cfg);
+        let lock = self.connect_lock(&key);
+        let _guard = lock
+            .lock()
+            .map_err(|_| "SSH connect lock poisoned".to_owned())?;
         if let Ok(guard) = self.connections.lock() {
             if let Some(existing) = guard.get(&key) {
                 if existing.is_connected() {
@@ -789,6 +1057,32 @@ impl SshPool {
             old.disconnect();
         }
         Ok(connection)
+    }
+
+    /// Disconnect `host_id` only if the cached connection is still the
+    /// instance `connection_id` (stale errors must not tear down a newer one).
+    pub fn disconnect_if(&self, host_id: &str, connection_id: u64) -> bool {
+        let removed = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                if guard
+                    .get(host_id)
+                    .is_some_and(|connection| connection.instance_id() == connection_id)
+                {
+                    guard.remove(host_id)
+                } else {
+                    None
+                }
+            });
+        match removed {
+            Some(connection) => {
+                connection.disconnect();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Get a cached connection by host id / [`connection_key`].
@@ -1035,6 +1329,44 @@ mod tests {
             other => panic!("unexpected read result after close: {other:?}"),
         }
         thread.join().expect("reader thread joined");
+    }
+
+    #[test]
+    fn channel_io_reader_eof_marks_closed() {
+        let runtime = test_runtime();
+        let (client, server) = tokio::io::duplex(64);
+        let (mut reader, mut writer, io) = ChannelIo::from_stream(client, runtime.handle());
+        drop(server);
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !io.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(io.is_closed());
+        assert!(writer.write(b"late").is_err());
+    }
+
+    #[test]
+    fn channel_timeout_closes_stalled_work() {
+        let runtime = test_runtime();
+        let (client, _server) = tokio::io::duplex(64);
+        let (mut reader, _writer, io) = ChannelIo::from_stream(client, runtime.handle());
+        let result = run_with_channel_timeout(
+            &io,
+            Duration::from_millis(60),
+            "stalled read",
+            move || {
+                let mut bytes = Vec::new();
+                reader
+                    .read_to_end(&mut bytes)
+                    .map(|_| ())
+                    .map_err(|err| format!("read failed: {err}"))
+            },
+        );
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(io.is_closed());
     }
 
     #[test]

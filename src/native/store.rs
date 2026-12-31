@@ -484,11 +484,13 @@ impl HcHub {
                 std::thread::Builder::new()
                     .name("yard-hc-events".into())
                     .spawn(move || {
+                        let mut reported_lost = false;
                         for item in event_rx {
                             match item {
                                 StreamEvent::Data(bytes) => {
                                     let len = bytes.len();
                                     if ev_tx.unbounded_send(HubEvent::EventBytes(bytes)).is_err() {
+                                        reported_lost = true;
                                         break;
                                     }
                                     reader_client.send_credit(event_ch, len);
@@ -497,15 +499,25 @@ impl HcHub {
                                     let _ = ev_tx.unbounded_send(HubEvent::Lost(format!(
                                         "events stream closed: {info}"
                                     )));
+                                    reported_lost = true;
                                     break;
                                 }
                                 StreamEvent::Lost => {
                                     let _ = ev_tx.unbounded_send(HubEvent::Lost(
                                         "herdr-core connection lost".into(),
                                     ));
+                                    reported_lost = true;
                                     break;
                                 }
                             }
+                        }
+                        if !reported_lost {
+                            // The bounded stream queue overflowed/lost its
+                            // sender; tell the hub so it reconnects and
+                            // resynchronizes from a fresh snapshot.
+                            let _ = ev_tx.unbounded_send(HubEvent::Lost(
+                                "events stream ended".into(),
+                            ));
                         }
                     })
                     .ok();
@@ -1322,11 +1334,13 @@ impl LiveTerm {
         std::thread::Builder::new()
             .name(format!("yard-rx-{}", self.session_id))
             .spawn(move || {
+                let mut reported = false;
                 for ev in stream_rx {
                     match ev {
                         StreamEvent::Data(bytes) => {
                             let len = bytes.len();
                             if tx.unbounded_send(bytes).is_err() {
+                                reported = true;
                                 break;
                             }
                             reader_client.send_credit(ch, len);
@@ -1337,13 +1351,18 @@ impl LiveTerm {
                                 .and_then(Value::as_str)
                                 .unwrap_or("ended");
                             let _ = closed_tx.unbounded_send(format!("closed:{reason}"));
+                            reported = true;
                             break;
                         }
                         StreamEvent::Lost => {
                             let _ = closed_tx.unbounded_send("hc connection lost".into());
+                            reported = true;
                             break;
                         }
                     }
+                }
+                if !reported {
+                    let _ = closed_tx.unbounded_send("terminal stream ended".into());
                 }
             })
             .ok();

@@ -41,6 +41,9 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .iter()
                 .any(|agent| agent.id == id && agent.is_live);
             *last_key.borrow_mut() = id.clone();
+            if is_live {
+                st.hydrate_cached_session(&id);
+            }
             if is_live && st.runtime_available {
                 st.refresh_live_agent(&id, true);
             }
@@ -84,6 +87,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             let badge = agent.project_badge.clone();
             let title = agent.title.clone();
             let status = agent.status;
+            let stale = agent.stale;
             let mut row = view()
                 .flex_row()
                 .items_center()
@@ -104,6 +108,14 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                         .number_of_lines(1)
                         .text_color(move || st_arrow.palette.get().foreground),
                 );
+            if stale {
+                row = row.child(
+                    text("离线缓存")
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(move || st_arrow.palette.get().fg_dim),
+                );
+            }
             if !has_ctx {
                 row = row.child(icon(IconName::ChevronDown, 13.0, move || {
                     st_arrow.palette.get().fg_dim
@@ -486,12 +498,9 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         })
         .child(chat_view(state));
 
-    // Measure the floating bottom dock (ComposeBar + KeyStrip) so the
-    // terminal card ends right above the KeyStrip instead of leaving a fixed
-    // gap sized for the tallest possible multiline input.
-    let dock_h = signal(66.0_f32);
+    // Terminal mode has no persistent ComposeBar: the card ends just above
+    // the terminal KeyStrip (which itself sits above the software keyboard).
     let key_wrap_h = signal(46.0_f32);
-    let st_term_pb_dock = dock_h;
     let st_term_pb_key = key_wrap_h;
 
     let st_term_pe = state.clone();
@@ -499,7 +508,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .absolute()
         .inset_0()
         .pt(px(62.0))
-        .pb(move || px(st_term_pb_dock.get() + st_term_pb_key.get() + 8.0))
+        .pb(move || px(st_term_pb_key.get() + 8.0))
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
@@ -510,14 +519,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 PointerEvents::None
             }
         })
-        .child(dynamic({
-            let st = state.clone();
-            move || {
-                st.active_agent
-                    .get()
-                    .map(|a| terminal_view(&st, a, tablet))
-            }
-        }));
+        .child(terminal_view(state, tablet));
 
     // --- Bottom floating dock ---
     let st_approval_pe = state.clone();
@@ -578,7 +580,14 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         })
         .child(key_strip(state));
 
-    let st_dock_measure = dock_h;
+    let st_compose_mode = state.clone();
+    let chat_compose = dynamic(move || {
+        if st_compose_mode.panel_mode.get() == PanelMode::Chat {
+            Some(compose_bar(&st_compose_mode))
+        } else {
+            None
+        }
+    });
     let bottom_dock = view()
         .absolute()
         .left_0()
@@ -590,19 +599,13 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .pointer_events(PointerEvents::BoxNone)
         .bind_opacity(&anim.agent_visible)
         .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
-        .on_layout(move |frame: &Bounds<Points>| {
-            let h = frame.size.height.0;
-            if (st_dock_measure.get_untracked() - h).abs() > 0.01 {
-                st_dock_measure.set(h);
-            }
-        })
         .child(
             view()
                 .relative()
                 .pointer_events(PointerEvents::BoxNone)
                 .child(approval_wrap)
                 .child(key_wrap)
-                .child(compose_bar(state)),
+                .child(chat_compose),
         );
 
     let st_swipe = state.clone();

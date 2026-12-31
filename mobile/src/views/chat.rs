@@ -3,7 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use crate::models::{ChatItem, PanelMode, ToolStatus};
+use crate::models::{ChatItem, PanelMode, ToolStatus, TranscriptStatus};
 use crate::state::AppState;
 use crate::theme::{
     FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
@@ -444,20 +444,60 @@ fn chat_block(state: &AppState, item: &ChatItem, animate: bool) -> View {
     }
 }
 
-fn live_transcript_hint(state: &AppState, transcript_checked: bool) -> View {
+fn short_reason(err: &str) -> String {
+    let trimmed = err.trim();
+    let mut out: String = trimmed.chars().take(120).collect();
+    if trimmed.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn live_transcript_hint(
+    state: &AppState,
+    status: &TranscriptStatus,
+    stale: bool,
+    hydrating_cache: bool,
+) -> View {
     let st_title = state.clone();
     let st_body = state.clone();
     let st_switch = state.clone();
-    let (title, body) = if transcript_checked {
+    let (title, body): (String, String) = if hydrating_cache {
         (
-            "未找到远端 .jsonl 对话日志",
-            "已降级读取终端实时文本，可一键切到「终端」查看完整输出。",
+            "正在载入缓存对话…".to_owned(),
+            "正在读取本地缓存的聊天记录与终端快照。".to_owned(),
+        )
+    } else if stale {
+        (
+            "离线缓存 · 正在重连".to_owned(),
+            "当前显示上次同步的会话内容；主机恢复后会自动刷新并可继续操作。".to_owned(),
         )
     } else {
-        (
-            "正在同步远端对话流…",
-            "正在通过 yard-agent 匹配 .jsonl 会话日志；不可用时自动降级为终端文本。",
-        )
+        match status {
+            TranscriptStatus::Found => (
+                "正在刷新会话".to_owned(),
+                "已连接远端对话流。".to_owned(),
+            ),
+            TranscriptStatus::Pending | TranscriptStatus::Waiting => (
+                "正在等待远端 .jsonl 对话日志".to_owned(),
+                "尚未匹配到会话日志（新会话可能还没写出首条记录），会自动重试；暂以终端实时文本降级。".to_owned(),
+            ),
+            TranscriptStatus::Unavailable(err) => (
+                "远端 yard-agent 不可用".to_owned(),
+                format!(
+                    "{} · 自动重试中，已降级读取终端实时文本。",
+                    short_reason(err)
+                ),
+            ),
+            TranscriptStatus::TransportLost(_) => (
+                "连接已断开，正在重连".to_owned(),
+                "重连成功后会自动恢复对话流；当前保留已缓存内容。".to_owned(),
+            ),
+            TranscriptStatus::ReadFailed(err) => (
+                "读取对话日志失败，重试中".to_owned(),
+                format!("已保留上次同步的内容 · {}", short_reason(err)),
+            ),
+        }
     };
     content_card(
         state,
@@ -519,16 +559,28 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     let hint_state = computed(move || {
         let id = st_hint.active_agent_id.get();
         let list = st_hint.agents.get();
-        let agent = list.iter().find(|a| a.id == id).or_else(|| list.first());
-        agent
-            .filter(|a| a.is_live && a.transcript_path.is_none())
-            .map(|a| a.transcript_checked)
+        let agent = list.iter().find(|a| a.id == id).or_else(|| list.first())?;
+        if !agent.is_live {
+            return None;
+        }
+        if !agent.cache_hydrated {
+            return Some((agent.transcript_status.clone(), agent.stale, true));
+        }
+        if agent.stale {
+            return Some((TranscriptStatus::TransportLost(String::new()), true, false));
+        }
+        if agent.transcript_status.is_found() {
+            return None;
+        }
+        Some((agent.transcript_status.clone(), false, false))
     });
     let st_hint_view = state.clone();
     let header = dynamic(move || {
         hint_state
             .get()
-            .map(|checked| live_transcript_hint(&st_hint_view, checked).into_element())
+            .map(|(status, stale, hydrating)| {
+                live_transcript_hint(&st_hint_view, &status, stale, hydrating).into_element()
+            })
     });
 
     let st_list = state.clone();

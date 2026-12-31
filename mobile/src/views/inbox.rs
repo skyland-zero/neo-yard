@@ -22,6 +22,18 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let machine_name = a.machine_name.clone();
     let machine_label = machine_name.clone();
     let updated_at = a.updated_at.clone();
+    let stale = a.stale;
+    let trailing_label = if compact {
+        if stale {
+            format!("{machine_name} · 缓存")
+        } else {
+            machine_name.clone()
+        }
+    } else if stale {
+        format!("缓存 · {updated_at}")
+    } else {
+        updated_at.clone()
+    };
     let badge = a.project_badge.clone();
     let badge_color = crate::ui::badge_color_from_hex(&a.badge_color);
     let status = a.status;
@@ -130,11 +142,7 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
                         }),
                 )
                 .child(
-                    text(if compact {
-                        machine_name.clone()
-                    } else {
-                        updated_at.clone()
-                    })
+                    text(trailing_label)
                     .font_family(FONT_MONO)
                     .flex_shrink_0()
                     .text_size(px(11.0))

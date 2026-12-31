@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -339,14 +339,98 @@ impl EventLines {
     }
 }
 
+/// Bounded per-stream queue. A consumer that falls this far behind loses its
+/// stream (drains what is queued, then sees the sender disconnect) so one slow
+/// stream cannot grow memory or block other streams on the same connection.
+const STREAM_QUEUE_CAP: usize = 128;
+/// Bounded buffer for frames that arrive between a channel's RPC reply and
+/// the registration of its stream.
+const EARLY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const EARLY_MAX_EVENTS: usize = 512;
+
 #[derive(Default)]
 struct Routes {
     closed: bool,
     replies: HashMap<u64, Sender<Result<Value, String>>>,
-    streams: HashMap<u32, Sender<StreamEvent>>,
+    streams: HashMap<u32, SyncSender<StreamEvent>>,
     /// Frames that arrived for a channel before its attach/subscribe reply registered it.
     early: HashMap<u32, Vec<StreamEvent>>,
+    early_bytes: usize,
+    early_events: usize,
+    /// Channels whose early buffer overflowed; registering them yields `Lost`.
+    early_overflow: HashSet<u32>,
+    /// Channels detached/closed; late frames for them are dropped instead of
+    /// accumulating forever in `early`.
+    closed_streams: HashSet<u32>,
     automatic_input: HashSet<u32>,
+}
+
+impl Routes {
+    fn mark_stream_closed(&mut self, channel: u32) {
+        self.streams.remove(&channel);
+        self.automatic_input.remove(&channel);
+        if let Some(dropped) = self.early.remove(&channel) {
+            let bytes: usize = dropped
+                .iter()
+                .map(|event| match event {
+                    StreamEvent::Data(data) => data.len(),
+                    _ => 0,
+                })
+                .sum();
+            self.early_bytes = self.early_bytes.saturating_sub(bytes);
+            self.early_events = self.early_events.saturating_sub(dropped.len());
+        }
+        if self.closed_streams.len() >= 4096 {
+            self.closed_streams.clear();
+        }
+        self.closed_streams.insert(channel);
+    }
+
+    fn fail_all(&mut self, reason: &str) {
+        self.closed = true;
+        for (_, waiter) in self.replies.drain() {
+            let _ = waiter.send(Err(reason.to_owned()));
+        }
+        for (_, stream) in self.streams.drain() {
+            let _ = stream.try_send(StreamEvent::Lost);
+        }
+        self.early.clear();
+        self.early_bytes = 0;
+        self.early_events = 0;
+        self.early_overflow.clear();
+        self.automatic_input.clear();
+    }
+
+    fn push_early(&mut self, channel: u32, event: StreamEvent) {
+        let bytes = match &event {
+            StreamEvent::Data(data) => data.len(),
+            _ => 0,
+        };
+        let events = 1usize;
+        if self.early_bytes.saturating_add(bytes) > EARLY_MAX_BYTES
+            || self.early_events.saturating_add(events) > EARLY_MAX_EVENTS
+        {
+            if let Some(dropped) = self.early.remove(&channel) {
+                let dropped_bytes: usize = dropped
+                    .iter()
+                    .map(|item| match item {
+                        StreamEvent::Data(data) => data.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                self.early_bytes = self.early_bytes.saturating_sub(dropped_bytes);
+                self.early_events = self.early_events.saturating_sub(dropped.len());
+            }
+            if self.early_overflow.len() >= 4096 {
+                self.early_overflow.clear();
+            }
+            self.early_overflow.insert(channel);
+            return;
+        }
+        self.early_bytes = self.early_bytes.saturating_add(bytes);
+        self.early_events = self.early_events.saturating_add(events);
+        self.early.entry(channel).or_default().push(event);
+    }
 }
 
 /// Full parameter set for `terminal.run` launches (shell, agent argv, or line).
@@ -367,7 +451,7 @@ pub struct TerminalRunSpec {
 /// Active connection to `herdr-core` via `hc connect`.
 pub struct HcClient {
     hello: Value,
-    tx: Mutex<Option<Sender<Vec<u8>>>>,
+    tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     routes: Arc<Mutex<Routes>>,
     next_id: AtomicU64,
     child: Mutex<Option<Child>>,
@@ -471,15 +555,30 @@ impl HcClient {
         }
         let hello = hello_msg.get("result").cloned().unwrap_or(Value::Null);
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        // Bounded outbound queue: a stalled transport fails fast instead of
+        // growing memory without limit.
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(512);
+        let tx_slot = Arc::new(Mutex::new(Some(tx)));
         let routes = Arc::new(Mutex::new(Routes::default()));
 
+        let writer_slot = Arc::clone(&tx_slot);
+        let writer_routes = Arc::clone(&routes);
         if let Err(e) = thread::Builder::new()
             .name("yard-hc-writer".into())
             .spawn(move || {
+                let mut failed = false;
                 for frame in rx {
                     if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                        failed = true;
                         break;
+                    }
+                }
+                if failed {
+                    if let Ok(mut slot) = writer_slot.lock() {
+                        slot.take();
+                    }
+                    if let Ok(mut routes) = writer_routes.lock() {
+                        routes.fail_all("hc writer closed");
                     }
                 }
             })
@@ -519,27 +618,24 @@ impl HcClient {
                         _ => continue,
                     };
                     let mut guard = reader_routes.lock().unwrap();
-                    match guard.streams.get(&channel) {
-                        Some(st) => {
-                            let dead = st.send(ev).is_err();
-                            if dead || closing {
-                                guard.automatic_input.remove(&channel);
-                                guard.streams.remove(&channel);
-                            }
+                    if guard.closed || guard.closed_streams.contains(&channel) {
+                        continue;
+                    }
+                    if let Some(st) = guard.streams.get(&channel) {
+                        let outcome = st.try_send(ev);
+                        let lost = match outcome {
+                            Ok(()) => closing,
+                            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => true,
+                        };
+                        if lost {
+                            guard.mark_stream_closed(channel);
                         }
-                        None => {
-                            guard.early.entry(channel).or_default().push(ev);
-                        }
+                    } else {
+                        guard.push_early(channel, ev);
                     }
                 }
                 let mut guard = reader_routes.lock().unwrap();
-                guard.closed = true;
-                for (_, waiter) in guard.replies.drain() {
-                    let _ = waiter.send(Err("hc connection lost".into()));
-                }
-                for (_, st) in guard.streams.drain() {
-                    let _ = st.send(StreamEvent::Lost);
-                }
+                guard.fail_all("hc connection lost");
             })
         {
             kill_child(child);
@@ -548,17 +644,33 @@ impl HcClient {
 
         Ok(Arc::new(Self {
             hello,
-            tx: Mutex::new(Some(tx)),
+            tx: tx_slot,
             routes,
             next_id: AtomicU64::new(1),
             child: Mutex::new(child),
         }))
     }
 
+    fn fail_writer(&self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.fail_all("hc writer closed");
+        }
+    }
+
     fn send_frame(&self, frame: Vec<u8>) -> bool {
-        match self.tx.lock() {
-            Ok(guard) => guard.as_ref().is_some_and(|tx| tx.send(frame).is_ok()),
-            Err(_) => false,
+        let outcome = match self.tx.lock() {
+            Ok(guard) => guard.as_ref().map(|tx| tx.try_send(frame)),
+            Err(_) => None,
+        };
+        match outcome {
+            Some(Ok(())) => true,
+            Some(Err(_)) | None => {
+                self.fail_writer();
+                false
+            }
         }
     }
 
@@ -566,15 +678,9 @@ impl HcClient {
     /// terminate an owned child process (when constructed via [`Self::connect`]).
     pub fn close(&self) {
         if let Ok(mut guard) = self.routes.lock() {
-            guard.closed = true;
-            for (_, waiter) in guard.replies.drain() {
-                let _ = waiter.send(Err("hc connection closed".into()));
-            }
-            for (_, st) in guard.streams.drain() {
-                let _ = st.send(StreamEvent::Lost);
-            }
-            guard.early.clear();
-            guard.automatic_input.clear();
+            guard.fail_all("hc connection closed");
+            guard.closed_streams.clear();
+            guard.early_overflow.clear();
         }
         if let Ok(mut guard) = self.tx.lock() {
             guard.take();
@@ -586,6 +692,19 @@ impl HcClient {
 
     pub fn hello(&self) -> &Value {
         &self.hello
+    }
+
+    /// Whether the reader or writer side has closed (or been closed explicitly).
+    pub fn is_closed(&self) -> bool {
+        if let Ok(routes) = self.routes.lock() {
+            if routes.closed {
+                return true;
+            }
+        }
+        self.tx
+            .lock()
+            .map(|guard| guard.is_none())
+            .unwrap_or(true)
     }
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -620,11 +739,35 @@ impl HcClient {
     }
 
     fn register_stream(&self, channel: u32, automatic_input: bool) -> Receiver<StreamEvent> {
-        let (stx, srx) = mpsc::channel();
+        let (stx, srx) = mpsc::sync_channel(STREAM_QUEUE_CAP);
         let mut guard = self.routes.lock().unwrap();
+        if guard.closed || guard.closed_streams.contains(&channel) {
+            let _ = stx.try_send(StreamEvent::Lost);
+            return srx;
+        }
+        if guard.early_overflow.remove(&channel) {
+            guard.mark_stream_closed(channel);
+            let _ = stx.try_send(StreamEvent::Lost);
+            return srx;
+        }
         if let Some(early) = guard.early.remove(&channel) {
+            let bytes: usize = early
+                .iter()
+                .map(|event| match event {
+                    StreamEvent::Data(data) => data.len(),
+                    _ => 0,
+                })
+                .sum();
+            guard.early_bytes = guard.early_bytes.saturating_sub(bytes);
+            guard.early_events = guard.early_events.saturating_sub(early.len());
             for item in early {
-                let _ = stx.send(item);
+                if let Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) =
+                    stx.try_send(item)
+                {
+                    guard.mark_stream_closed(channel);
+                    let _ = stx.try_send(StreamEvent::Lost);
+                    return srx;
+                }
             }
         }
         guard.streams.insert(channel, stx);
@@ -638,55 +781,57 @@ impl HcClient {
         srx
     }
 
-    pub fn send_data(&self, channel: u32, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            let _ = self.send_frame(encode_frame(channel, FRAME_DATA, bytes));
+    pub fn send_data(&self, channel: u32, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
         }
+        self.send_frame(encode_frame(channel, FRAME_DATA, bytes))
     }
 
-    pub fn send_automatic_input(&self, channel: u32, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            let kind = if self.routes.lock().unwrap().automatic_input.contains(&channel) {
-                FRAME_AUTOMATIC_INPUT
-            } else {
-                FRAME_DATA
-            };
-            let _ = self.send_frame(encode_frame(channel, kind, bytes));
+    pub fn send_automatic_input(&self, channel: u32, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
         }
+        let kind = if self.routes.lock().unwrap().automatic_input.contains(&channel) {
+            FRAME_AUTOMATIC_INPUT
+        } else {
+            FRAME_DATA
+        };
+        self.send_frame(encode_frame(channel, kind, bytes))
     }
 
-    pub fn send_credit(&self, channel: u32, n: usize) {
-        let _ = self.send_frame(encode_frame(
+    pub fn send_credit(&self, channel: u32, n: usize) -> bool {
+        self.send_frame(encode_frame(
             channel,
             FRAME_CREDIT,
             &(n as u32).to_le_bytes(),
-        ));
+        ))
     }
 
-    pub fn send_resize(&self, channel: u32, cols: u16, rows: u16) {
+    pub fn send_resize(&self, channel: u32, cols: u16, rows: u16) -> bool {
         let mut p = [0u8; 4];
         p[0..2].copy_from_slice(&cols.to_le_bytes());
         p[2..4].copy_from_slice(&rows.to_le_bytes());
-        let _ = self.send_frame(encode_frame(channel, FRAME_RESIZE, &p));
+        self.send_frame(encode_frame(channel, FRAME_RESIZE, &p))
     }
 
-    pub fn send_focus(&self, channel: u32, focused: bool) {
-        let _ = self.send_frame(encode_frame(channel, FRAME_FOCUS, &[u8::from(focused)]));
+    pub fn send_focus(&self, channel: u32, focused: bool) -> bool {
+        self.send_frame(encode_frame(channel, FRAME_FOCUS, &[u8::from(focused)]))
     }
 
-    pub fn send_facts(&self, channel: u32, display: &Value) {
-        let _ = self.send_frame(encode_frame(
+    pub fn send_facts(&self, channel: u32, display: &Value) -> bool {
+        self.send_frame(encode_frame(
             channel,
             FRAME_FACTS,
             display.to_string().as_bytes(),
-        ));
+        ))
     }
 
     pub fn close_stream(&self, channel: u32) {
-        let mut guard = self.routes.lock().unwrap();
-        guard.streams.remove(&channel);
-        guard.automatic_input.remove(&channel);
-        drop(guard);
+        {
+            let mut guard = self.routes.lock().unwrap();
+            guard.mark_stream_closed(channel);
+        }
         let _ = self.send_frame(encode_frame(channel, FRAME_CLOSE, &[]));
     }
 

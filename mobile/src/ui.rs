@@ -772,6 +772,7 @@ pub fn bottom_sheet_sized(
                 .flex_1()
                 .min_h(px(0.0))
                 .scrollbar(false)
+                .keyboard_taps(KeyboardTaps::Handled)
                 .child(
                     view()
                         .px(px(20.0))
@@ -796,8 +797,12 @@ pub fn bottom_sheet_sized(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
+        .mb_keyboard()
         .z_index(2)
-        .h(move || px((window().height.0 * height_frac).clamp(300.0, 740.0)))
+        .h(move || {
+            let visible = (window().height.0 - keyboard_height().0).max(240.0);
+            px((visible * height_frac).clamp(240.0, 740.0))
+        })
         .max_h(relative(0.88))
         .flex_col()
         .bind_translate_y(&progress.interpolate(&[0.0, 1.0], &[820.0, 0.0]))
@@ -982,6 +987,7 @@ pub fn overlay_open(state: &AppState) -> bool {
         || state.model_switch_open.get()
         || state.context_sheet_open.get()
         || state.commit_open.get()
+        || state.terminal_compose_open.get()
 }
 
 /// A frosted glass circle/pill button with press feedback.

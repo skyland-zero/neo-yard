@@ -198,7 +198,9 @@ pub fn approval_bar(state: &AppState, prompt: &str) -> View {
     .py(px(10.0))
 }
 
-const KEYS: [&str; 10] = ["Esc", "Ctrl", "Alt", "Tab", "↑", "↓", "←", "→", "^C", "粘贴"];
+const KEYS: [&str; 11] = [
+    "输入", "Esc", "Ctrl", "Alt", "Tab", "↑", "↓", "←", "→", "^C", "粘贴",
+];
 
 pub fn key_strip(state: &AppState) -> View {
     let mut keys: Vec<View> = Vec::with_capacity(KEYS.len());
@@ -267,6 +269,7 @@ pub fn key_strip(state: &AppState) -> View {
         scroll()
             .horizontal()
             .scrollbar(false)
+            .keyboard_taps(KeyboardTaps::Handled)
             .child(view().flex_row().items_center().gap(px(6.0)).children(keys)),
     )
     .px(px(6.0))

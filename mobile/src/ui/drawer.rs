@@ -94,8 +94,8 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
         .rounded(px(14.0))
         .border_1()
         .on_press(move || {
-            let mode = st_press.panel_mode.get_untracked();
-            st_press.open_agent(&id, mode);
+            // Chat is the primary surface; Terminal stays one tap away.
+            st_press.open_agent(&id, crate::models::PanelMode::Chat);
             st_press.drawer_open.set(false);
         })
         .style_with(move |s| {

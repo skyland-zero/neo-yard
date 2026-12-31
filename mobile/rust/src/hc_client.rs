@@ -5,7 +5,9 @@
 //! ...). Methods such as `terminal.send` / `terminal.keys` /
 //! `terminal.interrupt` are forwarded through `HcClient::call`.
 
-use crate::ssh::{ChannelIo, SshConnection, DEFAULT_HC_COMMAND};
+use crate::ssh::{
+    ChannelIo, SshConnection, DEFAULT_HC_COMMAND, run_with_channel_timeout,
+};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -15,11 +17,14 @@ use yard_hc::{Attached, HcClient, StreamEvent};
 
 /// Default timeout for forwarded JSON-RPC calls.
 pub const DEFAULT_HC_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for the framed `hello` handshake over a fresh SSH exec channel.
+pub const HC_HELLO_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Mobile-facing wrapper around a framed `hc connect` client.
 pub struct MobileHcClient {
     client: Arc<HcClient>,
     channel: Option<ChannelIo>,
+    connection_id: Option<u64>,
 }
 
 impl MobileHcClient {
@@ -30,10 +35,13 @@ impl MobileHcClient {
             .filter(|cmd| !cmd.is_empty())
             .unwrap_or(DEFAULT_HC_COMMAND);
         let (reader, writer, channel) = ssh.open_exec_io(command)?;
-        match HcClient::from_io(reader, writer) {
+        match run_with_channel_timeout(&channel, HC_HELLO_TIMEOUT, "hc connect hello", || {
+            HcClient::from_io(reader, writer)
+        }) {
             Ok(client) => Ok(Self {
                 client,
                 channel: Some(channel),
+                connection_id: Some(ssh.instance_id()),
             }),
             Err(err) => {
                 channel.close();
@@ -52,6 +60,7 @@ impl MobileHcClient {
         Self {
             client,
             channel: None,
+            connection_id: None,
         }
     }
 
@@ -65,6 +74,7 @@ impl MobileHcClient {
         Ok(Self {
             client,
             channel: None,
+            connection_id: None,
         })
     }
 
@@ -82,6 +92,7 @@ impl MobileHcClient {
             Ok(client) => Ok(Self {
                 client,
                 channel: Some(channel),
+                connection_id: None,
             }),
             Err(err) => {
                 channel.close();
@@ -93,6 +104,20 @@ impl MobileHcClient {
     /// Underlying framed client.
     pub fn inner(&self) -> &Arc<HcClient> {
         &self.client
+    }
+
+    /// SSH connection instance that owns this client, if attached over SSH.
+    pub fn connection_id(&self) -> Option<u64> {
+        self.connection_id
+    }
+
+    /// Whether the framed client or its SSH exec channel has closed.
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+            || self
+                .channel
+                .as_ref()
+                .is_some_and(crate::ssh::ChannelIo::is_closed)
     }
 
     /// Hello metadata returned during the framed handshake.
@@ -297,6 +322,7 @@ mod tests {
         });
 
         let client = MobileHcClient::from_io(reader, writer).expect("from_io");
+        assert!(!client.is_closed());
         assert_eq!(client.hello()["server"], "hc-test");
         assert_eq!(client.list().expect("list")["method"], "terminal.list");
         assert_eq!(client.status().expect("status")["method"], "server.status");
@@ -351,6 +377,7 @@ mod tests {
         assert_eq!(run["params"]["no_parent"], true);
 
         client.close();
+        assert!(client.is_closed());
         io.close();
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(2), server_task)

@@ -232,7 +232,7 @@ pub fn badge_color_for_badge(badge: &str) -> &'static str {
     COLORS[(sum as usize) % COLORS.len()]
 }
 
-fn format_epoch_age(ms: Option<u64>) -> String {
+pub(crate) fn format_epoch_age(ms: Option<u64>) -> String {
     let Some(ms) = ms else {
         return "now".to_owned();
     };
@@ -415,6 +415,7 @@ pub fn map_hc_terminal_record(
         summary,
         updated_at,
         last_activity_ms,
+        created_at_ms: record["created_ms"].as_u64().unwrap_or(0),
         pinned,
         progress,
         blocked_prompt,
@@ -433,7 +434,10 @@ pub fn map_hc_terminal_record(
         app_hint,
         pid_hint,
         transcript_checked: false,
+        transcript_status: crate::models::TranscriptStatus::Pending,
         context_usage: None,
+        stale: false,
+        cache_hydrated: true,
     })
 }
 
@@ -474,9 +478,16 @@ pub fn merge_live_sessions(
             fresh.transcript_path = old.transcript_path;
             fresh.transcript_cursor = old.transcript_cursor;
             fresh.transcript_checked = old.transcript_checked;
+            fresh.transcript_status = if fresh.transcript_path.is_some() {
+                crate::models::TranscriptStatus::Found
+            } else {
+                old.transcript_status
+            };
             fresh.context_usage = old.context_usage;
+            fresh.cache_hydrated = old.cache_hydrated;
         }
         fresh.machine_name = machine_name.to_owned();
+        fresh.stale = false;
         out.push(fresh);
     }
 

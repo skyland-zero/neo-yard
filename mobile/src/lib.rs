@@ -4,6 +4,7 @@
 //! zero-serialization `yard-mobile-core` integration.
 
 pub mod anim;
+pub mod cache;
 pub mod core;
 pub mod models;
 pub mod state;
@@ -196,6 +197,19 @@ pub fn App() -> impl IntoElement {
     let state = AppState::new();
     let anim = anim::install(&state);
 
+    // App lifecycle / network path / wake transitions: pause work in the
+    // background, revalidate and reconnect immediately on foreground or route
+    // changes instead of waiting for keepalive/backoff timers.
+    {
+        let st = state.clone();
+        effect(move || {
+            let lifecycle = nsh_core::element::lifecycle();
+            let network = nsh_core::element::network();
+            let wake = nsh_core::element::wake_count();
+            st.schedule_environment_update(lifecycle, network.online(), network.kind, wake);
+        });
+    }
+
     // Keep system color scheme (DWM Mica Alt + nsh/base editor/diff themes)
     // in sync with the theme preference.
     {
@@ -225,6 +239,10 @@ pub fn App() -> impl IntoElement {
             }
             if st.context_sheet_open.get_untracked() {
                 st.context_sheet_open.set(false);
+                return true;
+            }
+            if st.terminal_compose_open.get_untracked() {
+                st.close_terminal_compose();
                 return true;
             }
             if st.new_session_open.get_untracked() {
@@ -285,6 +303,7 @@ pub fn App() -> impl IntoElement {
     let st_settings = state.clone();
     let st_model = state.clone();
     let st_context = state.clone();
+    let st_term_compose = state.clone();
     let st_commit = state.clone();
     let st_regen_confirm = state.clone();
     let st_toast = state.clone();
@@ -326,6 +345,10 @@ pub fn App() -> impl IntoElement {
         .child(settings_sheet(&st_settings, anim.settings_sheet))
         .child(model_switch_sheet(&st_model, anim.model_sheet))
         .child(context_sheet(&st_context, anim.context_sheet))
+        .child(crate::views::terminal::terminal_compose_sheet(
+            &st_term_compose,
+            anim.term_compose,
+        ))
         .child(commit_sheet(&st_commit, anim))
         .child(regen_key_confirm_dialog(&st_regen_confirm, anim.regen_confirm))
         .child(toast::toast(&st_toast, anim))

@@ -4,18 +4,24 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nsh_core::platform::{HttpCache, HttpRequest};
+use nsh_core::platform::{HttpCache, HttpRequest, Lifecycle, NetworkKind};
 use nsh_core::{LayoutAnimation, LayoutTransition};
 use nsh_core::prelude::*;
 use yard_core::{TranscriptCandidate, TranscriptCursor, TranscriptTailResult};
-use yard_mobile_core::{HostConfig, MobileCore, parse_ssh_target};
+use yard_mobile_core::{
+    EventStreamState, HostConfig, MobileCore, MobileEventSession, MobileTerminalSession,
+    TerminalStreamState, backoff_delay_jittered, is_connection_lost_error, is_timeout_error,
+    parse_ssh_target,
+};
 
+use crate::cache;
 use crate::core as core_io;
 use crate::models::*;
 use crate::theme::{Palette, get_palette, motion_enabled, spring_for};
@@ -137,6 +143,40 @@ pub struct AppState {
     pub alt_latched: Signal<bool>,
     pub compose_draft: Signal<String>,
 
+    /// Active live-terminal attachment (Terminal mode only).
+    pub terminal_status: Signal<TerminalStatus>,
+    /// Bumped by the feed pump whenever unread terminal output is waiting.
+    pub terminal_feed_seq: Signal<u64>,
+    /// Bumped whenever the emulator must be reset (new attachment / detach).
+    pub terminal_reset_seq: Signal<u64>,
+    /// Bumped when the terminal view should take keyboard focus (compose closed).
+    pub terminal_focus_seq: Signal<u64>,
+    /// Secondary compose sheet for long terminal replies.
+    pub terminal_compose_open: Signal<bool>,
+    pub terminal_compose_draft: Signal<String>,
+    /// Current `MobileTerminalSession` handle (non-reactive; feed pump + UI read it).
+    pub terminal_session: Rc<RefCell<Option<Arc<MobileTerminalSession>>>>,
+    /// `(host_id, terminal_address)` of the current attachment.
+    pub terminal_target: Rc<RefCell<Option<(String, String)>>>,
+    /// Generation to discard in-flight attaches and stop stale feed pumps.
+    pub terminal_attach_gen: Rc<Cell<u64>>,
+    pub terminal_feed_gen: Rc<Cell<u64>>,
+    /// Last grid size reported by `nsh-base::Terminal::on_resize`.
+    pub terminal_size: Rc<Cell<(u16, u16)>>,
+    /// Whether the attach currently in flight for `terminal_failed_key`.
+    pub terminal_attach_inflight: Rc<Cell<bool>>,
+    /// A target that failed to attach; automatic retries wait until
+    /// `terminal_retry_at` / the next host recovery instead of retrying hot.
+    pub terminal_failed_key: Rc<RefCell<Option<String>>>,
+    pub terminal_retry_at: Rc<RefCell<Option<Instant>>>,
+    pub terminal_retry_attempts: Rc<Cell<u32>>,
+    /// Last display facts sent to the attached core (theme/font change sync).
+    pub terminal_facts_sent: Rc<RefCell<Option<String>>>,
+    /// Coalesces repeated attach/detach sync requests from effects.
+    pub terminal_sync_pending: Rc<Cell<bool>>,
+    /// Tracks DEC mode 2004 from output so key-bar paste can bracket safely.
+    pub terminal_paste_mode: Rc<RefCell<BracketedPasteTracker>>,
+
     pub is_dark: Memo<bool>,
     pub palette: Memo<Palette>,
     pub glass_on: Memo<bool>,
@@ -165,6 +205,43 @@ pub struct AppState {
     /// Root reactive owner so async tasks started from transient buttons,
     /// cards, or drawers are not cancelled when that child unmounts.
     pub app_owner: Owner,
+    /// App data directory used for the last-known-good session cache.
+    pub data_dir: Option<PathBuf>,
+    /// Hosts the supervisor must not auto-reconnect (manual disconnect or a
+    /// permanent connect failure such as TOFU mismatch / auth rejection).
+    pub auto_paused: Rc<RefCell<HashSet<String>>>,
+    /// Consecutive auto-reconnect attempts per host (exponential backoff).
+    pub connect_attempts: Rc<RefCell<HashMap<String, u32>>>,
+    /// Earliest next auto-reconnect time per host.
+    pub retry_at: Rc<RefCell<HashMap<String, Instant>>>,
+    /// Hosts with an in-flight scheduled session sync.
+    pub sync_inflight: Rc<RefCell<HashSet<String>>>,
+    /// Last session sync start per host (supervisor cadence).
+    pub last_sync: Rc<RefCell<HashMap<String, Instant>>>,
+    /// Sessions whose chat/terminal blob changed and need a per-session flush.
+    pub dirty_sessions: Rc<RefCell<HashSet<String>>>,
+    /// Set when the lightweight metadata index needs a flush.
+    pub cache_index_dirty: Rc<Cell<bool>>,
+    /// Session ids with an in-flight lazy cache blob load.
+    pub hydrating_sessions: Rc<RefCell<HashSet<String>>>,
+    /// Last cache flush instant.
+    pub cache_last_save: Rc<RefCell<Instant>>,
+    /// Per-host connection epoch: bumps on every reconnect/disconnect/delete
+    /// intent so late results from an older connection are discarded.
+    pub host_epochs: Rc<RefCell<HashMap<String, u64>>>,
+    /// Ambient app lifecycle/network snapshot updated by the root effect.
+    pub app_lifecycle: Rc<Cell<Lifecycle>>,
+    pub network_online: Rc<Cell<bool>>,
+    pub network_kind: Rc<Cell<NetworkKind>>,
+    pub last_wake_count: Rc<Cell<u32>>,
+    /// Per-host `events.subscribe` attach guard and last applied version.
+    pub events_attach_inflight: Rc<RefCell<HashSet<String>>>,
+    pub event_retry_at: Rc<RefCell<HashMap<String, Instant>>>,
+    pub event_attach_attempts: Rc<RefCell<HashMap<String, u32>>>,
+    pub event_versions: Rc<RefCell<HashMap<String, u64>>>,
+    pub event_loss_handled: Rc<RefCell<HashMap<String, u64>>>,
+    /// Per-AppState startup guard (survives AppState recreation in-process).
+    pub bootstrap_started: Rc<Cell<bool>>,
 }
 
 /// Parse `expected <fp>, got <fp>` from a TOFU host-key mismatch error string.
@@ -273,6 +350,98 @@ pub fn hc_key_name(key: &str, ctrl_latched: bool, alt_latched: bool) -> String {
     out
 }
 
+fn is_permanent_connect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("host key mismatch")
+        || lower.contains("publickey authentication rejected")
+        || lower.contains("authentication rejected")
+        || lower.contains("permission denied (publickey")
+}
+
+/// Tracks DEC private mode 2004 (bracketed paste) from terminal output.
+#[derive(Debug, Default)]
+pub struct BracketedPasteTracker {
+    tail: Vec<u8>,
+    pub enabled: bool,
+}
+
+impl BracketedPasteTracker {
+    const ON: &'static [u8] = b"\x1b[?2004h";
+    const OFF: &'static [u8] = b"\x1b[?2004l";
+
+    pub fn reset(&mut self) {
+        self.tail.clear();
+        self.enabled = false;
+    }
+
+    /// Feed a chunk of program output; sequences split across chunks work
+    /// because the last bytes of the previous chunk are kept.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut combined = std::mem::take(&mut self.tail);
+        combined.extend_from_slice(bytes);
+        let mut latest: Option<(usize, bool)> = None;
+        let on = Self::ON;
+        let off = Self::OFF;
+        for index in 0..combined.len() {
+            if combined[index..].starts_with(on) {
+                latest = Some((index, true));
+            } else if combined[index..].starts_with(off) {
+                latest = Some((index, false));
+            }
+        }
+        if let Some((_, enabled)) = latest {
+            self.enabled = enabled;
+        }
+        let keep = on.len().saturating_sub(1);
+        let cut = combined.len().saturating_sub(keep);
+        self.tail = combined[cut..].to_vec();
+    }
+}
+
+/// Apply pending Ctrl/Alt latches to raw terminal input bytes.
+///
+/// ASCII control characters map the way a terminal expects (`Ctrl+C` → 0x03,
+/// `Ctrl+?` → 0x7f); Alt prefixes the sequence with ESC. Non-ASCII input is
+/// forwarded unchanged (still with Alt's ESC prefix when latched).
+pub fn apply_terminal_latches(data: &[u8], ctrl: bool, alt: bool) -> Vec<u8> {
+    if !ctrl && !alt {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len() + 1);
+    let mut rest = data;
+    let mut ctrl_byte = None;
+    if ctrl
+        && let Some((&first, tail)) = rest.split_first()
+    {
+        let control = if first.is_ascii_lowercase() || (b'@'..=b'_').contains(&first) {
+            Some(first.to_ascii_uppercase() & 0x1f)
+        } else if first == b'?' {
+            Some(0x7f)
+        } else {
+            None
+        };
+        if let Some(byte) = control {
+            ctrl_byte = Some(byte);
+            rest = tail;
+        }
+    }
+    if alt {
+        out.push(0x1b);
+    }
+    if let Some(byte) = ctrl_byte {
+        out.push(byte);
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+fn terminal_session_key(host_id: &str, address: &str) -> String {
+    format!("{host_id}\0{address}")
+}
+
 /// Return `(host_id, terminal_address)` only for real live sessions.
 pub fn live_target(session: &AgentSession) -> Option<(String, String)> {
     if !session.is_live {
@@ -314,9 +483,7 @@ enum ConnectResult {
     Connected {
         latency_ms: u32,
         fingerprint: String,
-        hc_version: String,
-        agent_version: String,
-        probe_error: Option<String>,
+        connection_id: u64,
         sessions: Vec<AgentSession>,
         sync_error: Option<String>,
     },
@@ -331,10 +498,12 @@ enum ConnectResult {
 struct LiveRefreshRequest {
     agent_id: String,
     host_id: String,
+    host_epoch: u64,
     address: String,
     cwd: String,
     app_hint: Option<String>,
     pid_hint: Option<u32>,
+    start_ts_ms: Option<u64>,
     transcript_path: Option<String>,
     transcript_cursor: Option<TranscriptCursor>,
     transcript_checked: bool,
@@ -342,33 +511,81 @@ struct LiveRefreshRequest {
     read_terminal: bool,
 }
 
+#[derive(Debug, Clone)]
+enum TranscriptFailure {
+    Transport(String),
+    Unavailable(String),
+    NoMatch,
+    ReadFailed(String),
+}
+
 struct LiveRefreshResult {
     agent_id: String,
+    host_id: String,
+    host_epoch: u64,
     transcript_path: Option<String>,
     tail: Option<TranscriptTailResult>,
-    transcript_failed: bool,
+    transcript_failure: Option<TranscriptFailure>,
     terminal_text: Option<String>,
     terminal_err: Option<String>,
+}
+
+/// Normalize an `app`/program hint the same way `yard-backend` does so the
+/// mobile picker and the remote matcher agree on agent families.
+pub(crate) fn normalize_agent_hint(hint: Option<&str>) -> String {
+    let lower = hint.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.contains("codex") {
+        "codex".to_owned()
+    } else if lower.contains("claude") {
+        "claude".to_owned()
+    } else if lower.contains("opencode") {
+        "opencode".to_owned()
+    } else if lower.contains("antigravity") || lower == "agy" || lower.contains("agy ") {
+        "antigravity".to_owned()
+    } else if lower == "pi" || lower.starts_with("pi ") || lower.contains("pi-coding") {
+        "pi".to_owned()
+    } else {
+        lower
+    }
+}
+
+fn transcript_candidate_is_strong(candidate: &TranscriptCandidate) -> bool {
+    use yard_core::TranscriptSource;
+    let reason = candidate.reason.to_ascii_lowercase();
+    reason.contains("session cwd matches")
+        || reason.contains("open .jsonl fd")
+        || reason.contains("opencode cmdline -s")
+        || matches!(
+            candidate.source,
+            TranscriptSource::Antigravity | TranscriptSource::Unknown
+        )
 }
 
 fn pick_transcript_candidate<'a>(
     candidates: &'a [TranscriptCandidate],
     app_hint: Option<&str>,
+    start_ts_ms: Option<u64>,
 ) -> Option<&'a TranscriptCandidate> {
-    use yard_core::TranscriptSource;
-    let hint = app_hint.unwrap_or("").trim().to_ascii_lowercase();
-    let cwd_scoped = hint.starts_with("claude")
-        || hint.starts_with("codex")
-        || hint == "pi"
-        || hint.starts_with("pi ")
-        || hint.starts_with("opencode");
-    let strong = |candidate: &TranscriptCandidate| {
-        candidate.reason.contains("session cwd matches")
-            || candidate.reason.contains("open .jsonl fd")
-            || matches!(
-                candidate.source,
-                TranscriptSource::Antigravity | TranscriptSource::Unknown
-            )
+    let hint = normalize_agent_hint(app_hint);
+    let cwd_scoped = matches!(
+        hint.as_str(),
+        "claude" | "codex" | "pi" | "opencode"
+    );
+    let too_old_for_session = |candidate: &TranscriptCandidate| -> bool {
+        if !cwd_scoped {
+            return false;
+        }
+        let reason = candidate.reason.to_ascii_lowercase();
+        // An open `.jsonl` file descriptor on the process (or an explicit
+        // `opencode -s` session id) is definitive even for a resumed session
+        // whose file mtime predates this terminal.
+        if reason.contains("open .jsonl fd") || reason.contains("opencode cmdline -s") {
+            return false;
+        }
+        match (start_ts_ms, candidate.mtime_ms) {
+            (Some(start), Some(mtime)) if start > 0 => mtime.saturating_add(120_000) < start,
+            _ => false,
+        }
     };
     let mut best_strong: Option<&TranscriptCandidate> = None;
     let mut best_any: Option<&TranscriptCandidate> = None;
@@ -379,15 +596,17 @@ fn pick_transcript_candidate<'a>(
         if best_any.is_none_or(|current| candidate.score > current.score) {
             best_any = Some(candidate);
         }
-        if strong(candidate)
+        if transcript_candidate_is_strong(candidate)
+            && !too_old_for_session(candidate)
             && best_strong.is_none_or(|current| candidate.score > current.score)
         {
             best_strong = Some(candidate);
         }
     }
     // For cwd-scoped agents, never attach another directory's conversation
-    // just because its file is recent: a new session shows the syncing hint
-    // until its own transcript file exists.
+    // (or a stale session from the same directory created before this terminal
+    // existed) just because its file is recent: a new session shows the
+    // waiting hint until its own transcript file exists.
     if best_strong.is_some() {
         best_strong
     } else if cwd_scoped {
@@ -469,6 +688,34 @@ fn merge_transcript_items(
     (changed, chat_changed)
 }
 
+/// Merge a lazily loaded cache blob's older chat with items already in memory
+/// (for example newer live transcript tail or an optimistic local message).
+/// Cached items keep their original order; newer in-memory versions win when
+/// ids collide; genuinely new in-memory items are appended.
+fn merge_cached_chat(cached: Vec<ChatItem>, current: &[ChatItem]) -> Vec<ChatItem> {
+    let mut current_by_id: HashMap<&str, &ChatItem> = current
+        .iter()
+        .map(|item| (item.id(), item))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(cached.len() + current.len());
+    let mut out = Vec::with_capacity(cached.len() + current.len());
+    for item in cached {
+        let id = item.id().to_owned();
+        if let Some(fresh) = current_by_id.remove(id.as_str()) {
+            out.push(fresh.clone());
+        } else {
+            out.push(item);
+        }
+        seen.insert(id);
+    }
+    for item in current {
+        if !seen.contains(item.id()) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
 fn sync_sessions_blocking(
     core: &MobileCore,
     host_id: &str,
@@ -496,48 +743,29 @@ fn connect_worker(core: Arc<MobileCore>, host_id: &str, machine_name: &str) -> C
     };
     let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
 
-    let (hc_version, agent_version, probe_error) = match core.probe_host(Some(host_id)) {
-        Ok(probe) => (
-            clean_tool_version(probe.hc.version.as_deref(), &["hc "]),
-            clean_tool_version(
-                probe.yard_agent.version.as_deref(),
-                &["yard-agent ", "yard_agent "],
-            ),
-            None,
-        ),
-        Err(err) => (String::new(), String::new(), Some(err)),
-    };
-
     if let Some(mut stored) = core.hosts().get(host_id) {
         if !info.fingerprint.is_empty() {
             stored.fingerprint = info.fingerprint.clone();
-        }
-        if !hc_version.is_empty() {
-            stored.hc_version = hc_version.clone();
-        }
-        if !agent_version.is_empty() {
-            stored.agent_version = agent_version.clone();
         }
         stored.last_seen = "刚刚".to_owned();
         let _ = core.hosts().update(stored);
     }
 
+    // Critical path is SSH auth -> hc hello -> terminal.list. Optional tool
+    // version probing runs afterwards off the critical path, so a slow/hung
+    // probe cannot keep the host offline or hide its sessions.
     match sync_sessions_blocking(&core, host_id, machine_name) {
         Ok(sessions) => ConnectResult::Connected {
             latency_ms,
             fingerprint: info.fingerprint,
-            hc_version,
-            agent_version,
-            probe_error,
+            connection_id: info.connection_id,
             sessions,
             sync_error: None,
         },
         Err(err) => ConnectResult::Connected {
             latency_ms,
             fingerprint: info.fingerprint,
-            hc_version,
-            agent_version,
-            probe_error,
+            connection_id: info.connection_id,
             sessions: Vec::new(),
             sync_error: Some(err),
         },
@@ -547,9 +775,11 @@ fn connect_worker(core: Arc<MobileCore>, host_id: &str, machine_name: &str) -> C
 fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> LiveRefreshResult {
     let mut result = LiveRefreshResult {
         agent_id: request.agent_id.clone(),
+        host_id: request.host_id.clone(),
+        host_epoch: request.host_epoch,
         transcript_path: None,
         tail: None,
-        transcript_failed: false,
+        transcript_failure: None,
         terminal_text: None,
         terminal_err: None,
     };
@@ -584,8 +814,12 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
                 result.transcript_path = Some(path);
                 result.tail = Some(tail);
             }
-            Err(_) => {
-                result.transcript_failed = true;
+            Err(err) => {
+                result.transcript_failure = Some(if is_connection_lost_error(&err) {
+                    TranscriptFailure::Transport(err)
+                } else {
+                    TranscriptFailure::ReadFailed(err)
+                });
             }
         }
     } else if request.allow_match || !request.transcript_checked {
@@ -594,42 +828,52 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
             &request.cwd,
             request.app_hint.as_deref(),
             request.pid_hint,
-            None,
+            request.start_ts_ms,
         ) {
             Ok(candidates) => {
-                if let Some(candidate) =
-                    pick_transcript_candidate(&candidates, request.app_hint.as_deref())
-                {
+                if let Some(candidate) = pick_transcript_candidate(
+                    &candidates,
+                    request.app_hint.as_deref(),
+                    request.start_ts_ms,
+                ) {
                     let path = candidate.path.clone();
                     match try_tail(&path, None) {
                         Ok(tail) => {
                             result.transcript_path = Some(path);
                             result.tail = Some(tail);
                         }
-                        Err(_) => {
-                            result.transcript_failed = true;
+                        Err(err) => {
+                            result.transcript_failure = Some(if is_connection_lost_error(&err) {
+                                TranscriptFailure::Transport(err)
+                            } else {
+                                TranscriptFailure::ReadFailed(err)
+                            });
                         }
                     }
                 } else {
-                    result.transcript_failed = true;
+                    result.transcript_failure = Some(TranscriptFailure::NoMatch);
                 }
             }
-            Err(_) => {
-                result.transcript_failed = true;
+            Err(err) => {
+                result.transcript_failure = Some(if is_connection_lost_error(&err) {
+                    TranscriptFailure::Transport(err)
+                } else {
+                    TranscriptFailure::Unavailable(err)
+                });
             }
         }
-    } else {
-        result.transcript_failed = true;
     }
 
     if result.terminal_text.is_none()
         && result.terminal_err.is_none()
         && result.tail.is_none()
     {
-        if let Ok(client) = core.hc_client_for(Some(&request.host_id)) {
-            if let Ok(text) = client.read_text(&request.address) {
-                result.terminal_text = Some(text);
-            }
+        match core.hc_client_for(Some(&request.host_id)) {
+            Ok(client) => match client.read_text(&request.address) {
+                Ok(text) => result.terminal_text = Some(text),
+                Err(err) => result.terminal_err = Some(err),
+            },
+            Err(err) => result.terminal_err = Some(err),
         }
     }
     result
@@ -662,6 +906,7 @@ impl AppState {
             pubkey,
             fingerprint,
             nsh_core::element::try_os().is_some(),
+            handle.data_dir.clone(),
         )
     }
 
@@ -680,6 +925,7 @@ impl AppState {
             INITIAL_PUBKEY.to_owned(),
             "SHA256:test".to_owned(),
             false,
+            None,
         );
         // Unit tests exercise state transitions against preview fixtures;
         // production `AppState::new()` starts completely empty with no mock data.
@@ -701,6 +947,7 @@ impl AppState {
         pubkey: String,
         fingerprint: String,
         runtime_available: bool,
+        data_dir: Option<PathBuf>,
     ) -> Self {
         let theme_pref = signal(ThemePref::Light);
         let interface_style = signal(InterfaceStyle::Glass);
@@ -712,8 +959,55 @@ impl AppState {
         let palette = computed(move || get_palette(is_dark.get()));
         let glass_on = computed(move || interface_style.get() == InterfaceStyle::Glass);
 
-        let machines = signal(core_io::machines_with_core(core));
-        let agents: Signal<Vec<AgentSession>> = signal(Vec::new());
+        let mut initial_machines = core_io::machines_with_core(core);
+        let mut initial_agents: Vec<AgentSession> = Vec::new();
+        if let Some(dir) = data_dir.as_deref() {
+            if let Some(cached) = cache::load_index(dir) {
+                for machine in &mut initial_machines {
+                    if let Some(cached_machine) =
+                        cached.machines.iter().find(|cached| cached.id == machine.id)
+                    {
+                        if !cached_machine.hc_version.is_empty() && cached_machine.hc_version != "—"
+                        {
+                            machine.hc_version = cached_machine.hc_version.clone();
+                        }
+                        if !cached_machine.agent_version.is_empty()
+                            && cached_machine.agent_version != "—"
+                        {
+                            machine.agent_version = cached_machine.agent_version.clone();
+                        }
+                        if !cached_machine.fingerprint.is_empty() {
+                            machine.fingerprint = cached_machine.fingerprint.clone();
+                        }
+                        machine.last_seen = cached_machine.last_seen.clone();
+                        machine.last_error = cached_machine.last_error.clone();
+                    }
+                }
+                let valid_ids: HashSet<&str> = initial_machines
+                    .iter()
+                    .filter(|machine| machine.saved)
+                    .map(|machine| machine.id.as_str())
+                    .collect();
+                initial_agents = cached
+                    .sessions
+                    .into_iter()
+                    .filter(|agent| {
+                        agent
+                            .machine_id
+                            .as_deref()
+                            .is_some_and(|id| valid_ids.contains(id))
+                    })
+                    .collect();
+            }
+            let keep_ids: HashSet<String> = initial_agents
+                .iter()
+                .map(|agent| agent.id.clone())
+                .collect();
+            cache::cleanup_orphans(dir, &keep_ids);
+        }
+
+        let machines = signal(initial_machines);
+        let agents: Signal<Vec<AgentSession>> = signal(initial_agents);
         let active_agent_id = signal(String::new());
 
         let active_agent = computed(move || {
@@ -800,6 +1094,24 @@ impl AppState {
             ctrl_latched: signal(false),
             alt_latched: signal(false),
             compose_draft: signal(String::new()),
+            terminal_status: signal(TerminalStatus::Idle),
+            terminal_feed_seq: signal(0),
+            terminal_reset_seq: signal(0),
+            terminal_focus_seq: signal(0),
+            terminal_compose_open: signal(false),
+            terminal_compose_draft: signal(String::new()),
+            terminal_session: Rc::new(RefCell::new(None)),
+            terminal_target: Rc::new(RefCell::new(None)),
+            terminal_attach_gen: Rc::new(Cell::new(0)),
+            terminal_feed_gen: Rc::new(Cell::new(0)),
+            terminal_size: Rc::new(Cell::new((80, 24))),
+            terminal_attach_inflight: Rc::new(Cell::new(false)),
+            terminal_failed_key: Rc::new(RefCell::new(None)),
+            terminal_retry_at: Rc::new(RefCell::new(None)),
+            terminal_retry_attempts: Rc::new(Cell::new(0)),
+            terminal_facts_sent: Rc::new(RefCell::new(None)),
+            terminal_sync_pending: Rc::new(Cell::new(false)),
+            terminal_paste_mode: Rc::new(RefCell::new(BracketedPasteTracker::default())),
             is_dark,
             palette,
             glass_on,
@@ -817,6 +1129,27 @@ impl AppState {
             chat_anim_agent: Rc::new(RefCell::new(String::new())),
             chat_anim_seen: Rc::new(RefCell::new(HashSet::new())),
             app_owner: Owner::current(),
+            data_dir,
+            auto_paused: Rc::new(RefCell::new(HashSet::new())),
+            connect_attempts: Rc::new(RefCell::new(HashMap::new())),
+            retry_at: Rc::new(RefCell::new(HashMap::new())),
+            sync_inflight: Rc::new(RefCell::new(HashSet::new())),
+            last_sync: Rc::new(RefCell::new(HashMap::new())),
+            dirty_sessions: Rc::new(RefCell::new(HashSet::new())),
+            cache_index_dirty: Rc::new(Cell::new(false)),
+            hydrating_sessions: Rc::new(RefCell::new(HashSet::new())),
+            cache_last_save: Rc::new(RefCell::new(Instant::now())),
+            host_epochs: Rc::new(RefCell::new(HashMap::new())),
+            app_lifecycle: Rc::new(Cell::new(Lifecycle::Active)),
+            network_online: Rc::new(Cell::new(true)),
+            network_kind: Rc::new(Cell::new(NetworkKind::Unknown)),
+            last_wake_count: Rc::new(Cell::new(0)),
+            events_attach_inflight: Rc::new(RefCell::new(HashSet::new())),
+            event_retry_at: Rc::new(RefCell::new(HashMap::new())),
+            event_attach_attempts: Rc::new(RefCell::new(HashMap::new())),
+            event_versions: Rc::new(RefCell::new(HashMap::new())),
+            event_loss_handled: Rc::new(RefCell::new(HashMap::new())),
+            bootstrap_started: Rc::new(Cell::new(false)),
         }
     }
 
@@ -824,6 +1157,41 @@ impl AppState {
         let n = self.seq.get().wrapping_add(1);
         self.seq.set(n);
         n
+    }
+
+    fn host_epoch(&self, host_id: &str) -> u64 {
+        self.host_epochs
+            .borrow()
+            .get(host_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_host_epoch(&self, host_id: &str) -> u64 {
+        let mut epochs = self.host_epochs.borrow_mut();
+        let next = epochs.get(host_id).copied().unwrap_or(0).wrapping_add(1);
+        epochs.insert(host_id.to_owned(), next);
+        next
+    }
+
+    fn epoch_is_current(&self, host_id: &str, epoch: u64) -> bool {
+        self.host_epoch(host_id) == epoch
+    }
+
+    fn agent_always_visible(&self) -> bool {
+        self.runtime_available && window().width.0 >= 700.0
+    }
+
+    fn terminal_host_active(&self, host_id: &str) -> bool {
+        self.terminal_target
+            .borrow()
+            .as_ref()
+            .is_some_and(|(host, _)| host == host_id)
+            || self
+                .active_agent
+                .get_untracked()
+                .and_then(|agent| live_target(&agent))
+                .is_some_and(|(host, _)| host == host_id)
     }
 
     pub fn set_inbox_filter(&self, filter: InboxFilter) {
@@ -883,13 +1251,293 @@ impl AppState {
         });
     }
 
-    fn remove_live_sessions_for_host(&self, host_id: &str) {
-        self.agents.update(|list| {
-            list.retain(|a| !(a.is_live && a.machine_id.as_deref() == Some(host_id)));
+    /// Like [`Self::run_background`], but runs `cleanup` when the blocking task
+    /// panics/cancels so in-flight guards cannot stay stuck forever.
+    fn run_background_guarded<T, F, C, A>(&self, work: F, cleanup: C, apply: A)
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        C: FnOnce(&AppState) + 'static,
+        A: FnOnce(&AppState, T) + 'static,
+    {
+        if !self.runtime_available {
+            let value = work();
+            apply(self, value);
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            match blocking(work).await {
+                Ok(value) => apply(&st, value),
+                Err(err) => {
+                    cleanup(&st);
+                    st.show_toast(format!("后台任务失败：{err}"));
+                }
+            }
         });
     }
 
-    fn apply_connect_result(&self, host_id: &str, machine_name: &str, result: ConnectResult) {
+    fn remove_live_sessions_for_host(&self, host_id: &str) {
+        self.event_versions.borrow_mut().remove(host_id);
+        self.event_loss_handled.borrow_mut().remove(host_id);
+        let mut removed: Vec<String> = Vec::new();
+        self.agents.update(|list| {
+            list.retain(|a| {
+                let keep = !(a.is_live && a.machine_id.as_deref() == Some(host_id));
+                if !keep {
+                    removed.push(a.id.clone());
+                }
+                keep
+            });
+        });
+        if self.terminal_host_active(host_id) {
+            self.exit_agent_terminal_only();
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let removed_set: HashSet<String> = removed.iter().cloned().collect();
+        if removed_set.contains(&self.active_agent_id.get_untracked()) {
+            self.stop_live_poll();
+            self.active_agent_id.set(String::new());
+        }
+        self.live_inflight
+            .borrow_mut()
+            .retain(|id| !removed_set.contains(id));
+        self.dirty_sessions
+            .borrow_mut()
+            .retain(|id| !removed_set.contains(id));
+        self.hydrating_sessions
+            .borrow_mut()
+            .retain(|id| !removed_set.contains(id));
+        if let Some(dir) = self.data_dir.clone() {
+            if self.runtime_available {
+                self.spawn_app(async move {
+                    let _ = blocking(move || cache::remove_session_blobs(&dir, &removed)).await;
+                });
+            } else {
+                cache::remove_session_blobs(&dir, &removed);
+            }
+        }
+    }
+
+    /// Close just the terminal/compose state without touching navigation.
+    fn exit_agent_terminal_only(&self) {
+        self.close_terminal_session();
+        self.terminal_compose_open.set(false);
+    }
+
+    fn mark_cache_dirty(&self) {
+        self.cache_index_dirty.set(true);
+    }
+
+    fn mark_session_dirty(&self, agent_id: &str) {
+        self.dirty_sessions
+            .borrow_mut()
+            .insert(agent_id.to_owned());
+    }
+
+    fn apply_hydrated_session(&self, agent_id: &str, blob: Option<cache::SessionBlob>) {
+        let Some(mut agent) = self
+            .agents
+            .with_untracked(|list| list.iter().find(|a| a.id == agent_id).cloned())
+        else {
+            return;
+        };
+        if !agent.is_live {
+            return;
+        }
+        let mut changed = false;
+        if !agent.cache_hydrated {
+            agent.cache_hydrated = true;
+            changed = true;
+        }
+        if let Some(blob) = blob {
+            if !blob.chat.is_empty() {
+                let merged = merge_cached_chat(blob.chat, &agent.chat);
+                if agent.chat != merged {
+                    agent.chat = merged;
+                    changed = true;
+                }
+            }
+            let placeholder = agent.terminal.is_empty()
+                || (agent.terminal.len() == 1
+                    && agent.terminal[0].text.starts_with("已连接远端终端 "));
+            if placeholder && !blob.terminal.is_empty() && agent.terminal != blob.terminal {
+                agent.terminal = blob.terminal;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.agents.update(|list| {
+            if let Some(slot) = list.iter_mut().find(|a| a.id == agent_id) {
+                *slot = agent;
+            }
+        });
+        self.mark_session_dirty(agent_id);
+    }
+
+    /// Lazy-load the cached chat/terminal blob for a session whose metadata
+    /// came from the lightweight index at startup.
+    pub fn hydrate_cached_session(&self, agent_id: &str) {
+        let Some((is_live, cache_hydrated)) = self.agents.with_untracked(|list| {
+            list.iter()
+                .find(|a| a.id == agent_id)
+                .map(|a| (a.is_live, a.cache_hydrated))
+        }) else {
+            return;
+        };
+        if !is_live || cache_hydrated {
+            return;
+        }
+        let Some(dir) = self.data_dir.clone() else {
+            self.agents.update(|list| {
+                for a in list.iter_mut() {
+                    if a.id == agent_id {
+                        a.cache_hydrated = true;
+                    }
+                }
+            });
+            return;
+        };
+        if !self
+            .hydrating_sessions
+            .borrow_mut()
+            .insert(agent_id.to_owned())
+        {
+            return;
+        }
+        let id_owned = agent_id.to_owned();
+        if !self.runtime_available {
+            let blob = cache::load_session_blob(&dir, &id_owned);
+            self.hydrating_sessions.borrow_mut().remove(&id_owned);
+            self.apply_hydrated_session(&id_owned, blob);
+            return;
+        }
+        let st = self.clone();
+        let id_for_work = id_owned.clone();
+        let id_for_apply = id_owned;
+        self.spawn_app(async move {
+            let loaded = blocking(move || cache::load_session_blob(&dir, &id_for_work)).await;
+            st.hydrating_sessions.borrow_mut().remove(&id_for_apply);
+            match loaded {
+                Ok(blob) => st.apply_hydrated_session(&id_for_apply, blob),
+                Err(_) => st.apply_hydrated_session(&id_for_apply, None),
+            }
+        });
+    }
+
+    fn mark_host_sessions_stale(&self, host_id: &str, stale: bool) {
+        self.agents.update(|list| {
+            for agent in list.iter_mut() {
+                if agent.is_live && agent.machine_id.as_deref() == Some(host_id) {
+                    agent.stale = stale;
+                }
+            }
+        });
+    }
+
+    fn reset_reconnect(&self, host_id: &str) {
+        self.connect_attempts.borrow_mut().remove(host_id);
+        self.retry_at.borrow_mut().remove(host_id);
+    }
+
+    fn schedule_reconnect(&self, host_id: &str) {
+        // While the phone is known offline, don't consume backoff attempts:
+        // the network-online transition reconnects immediately.
+        if !self.network_online.get() {
+            self.retry_at.borrow_mut().remove(host_id);
+            return;
+        }
+        let attempt = {
+            let mut attempts = self.connect_attempts.borrow_mut();
+            let entry = attempts.entry(host_id.to_owned()).or_insert(0);
+            let attempt = *entry;
+            *entry = entry.saturating_add(1);
+            attempt
+        };
+        let seed = host_id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let delay = backoff_delay_jittered(attempt, seed);
+        self.retry_at
+            .borrow_mut()
+            .insert(host_id.to_owned(), Instant::now() + delay);
+    }
+
+    /// Mark a host disconnected (keeping cached sessions browsable) and
+    /// schedule an automatic reconnect with exponential backoff.
+    fn handle_host_transport_loss(&self, host_id: &str, err: &str, announce: bool) {
+        let terminal_here = self.terminal_host_active(host_id);
+        if terminal_here {
+            self.close_terminal_session();
+            self.terminal_status.set(TerminalStatus::Lost);
+        }
+        self.bump_host_epoch(host_id);
+        self.event_versions.borrow_mut().remove(host_id);
+        self.event_loss_handled.borrow_mut().remove(host_id);
+        self.event_retry_at.borrow_mut().remove(host_id);
+        self.event_attach_attempts.borrow_mut().remove(host_id);
+        let machine = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .find(|m| m.id == host_id);
+        let can_reconnect = machine
+            .as_ref()
+            .is_some_and(|m| m.saved)
+            && !self.auto_paused.borrow().contains(host_id)
+            && !machine.as_ref().is_some_and(|m| m.tofu_mismatch.is_some());
+        let brief: String = err.chars().take(80).collect();
+        let friendly = format!("连接已断开，正在自动重连…（{brief}）");
+        self.machines.update(|list| {
+            for m in list.iter_mut() {
+                if m.id == host_id {
+                    m.connecting = false;
+                    m.online = false;
+                    m.latency_ms = None;
+                    m.active_agents = 0;
+                    m.tofu_mismatch = None;
+                    m.last_error = Some(friendly.clone());
+                }
+            }
+        });
+        self.mark_host_sessions_stale(host_id, true);
+        if can_reconnect {
+            self.schedule_reconnect(host_id);
+        }
+        self.mark_cache_dirty();
+        if self.core_status.core_available {
+            if let Some(core) = core_io::core() {
+                let id_owned = host_id.to_owned();
+                let instance_id = core.connection_instance_id(host_id);
+                if self.runtime_available {
+                    self.spawn_app(async move {
+                        let _ = blocking(move || {
+                            core.invalidate_host_instance(&id_owned, instance_id)
+                        })
+                        .await;
+                    });
+                } else {
+                    let _ = core.invalidate_host_instance(host_id, instance_id);
+                }
+            }
+        }
+        if announce {
+            self.show_toast(format!("主机连接已断开：{err}"));
+        }
+    }
+
+    fn apply_connect_result(
+        &self,
+        host_id: &str,
+        machine_name: &str,
+        epoch: u64,
+        result: ConnectResult,
+        announce: bool,
+    ) {
         if !self
             .machines
             .get_untracked()
@@ -899,18 +1547,59 @@ impl AppState {
             self.remove_live_sessions_for_host(host_id);
             return;
         }
+        if !self.epoch_is_current(host_id, epoch) {
+            // A late connect from an older intent must not leave a live SSH
+            // session behind; close only that exact instance.
+            if let ConnectResult::Connected { connection_id, .. } = &result
+                && let Some(core) = core_io::core()
+            {
+                let host_owned = host_id.to_owned();
+                let instance_id = *connection_id;
+                if self.runtime_available {
+                    self.spawn_app(async move {
+                        let _ = blocking(move || {
+                            core.invalidate_host_instance(&host_owned, Some(instance_id))
+                        })
+                        .await;
+                    });
+                } else {
+                    let _ = core.invalidate_host_instance(host_id, Some(instance_id));
+                }
+            }
+            return;
+        }
         match result {
             ConnectResult::Connected {
                 latency_ms,
                 fingerprint,
-                hc_version,
-                agent_version,
-                probe_error,
+                connection_id: _,
                 sessions,
                 sync_error,
             } => {
+                if let Some(err) = sync_error
+                    .as_deref()
+                    .filter(|err| is_connection_lost_error(err))
+                {
+                    let err = err.to_owned();
+                    if !fingerprint.is_empty() {
+                        self.machines.update(|list| {
+                            for m in list.iter_mut() {
+                                if m.id == host_id {
+                                    m.fingerprint = fingerprint.clone();
+                                }
+                            }
+                        });
+                    }
+                    self.handle_host_transport_loss(host_id, &err, false);
+                    if announce {
+                        self.show_toast(format!(
+                            "已连接 {machine_name}，但同步会话失败：{err}"
+                        ));
+                    }
+                    return;
+                }
                 let count = sessions.len() as u32;
-                let warning = sync_error.clone().or_else(|| probe_error.clone());
+                let warning = sync_error.clone();
                 self.machines.update(|list| {
                     for m in list.iter_mut() {
                         if m.id == host_id {
@@ -923,32 +1612,67 @@ impl AppState {
                             if !fingerprint.is_empty() {
                                 m.fingerprint = fingerprint.clone();
                             }
-                            if !hc_version.is_empty() {
-                                m.hc_version = hc_version.clone();
+                            if sync_error.is_none() {
+                                m.active_agents = count;
                             }
-                            if !agent_version.is_empty() {
-                                m.agent_version = agent_version.clone();
-                            }
-                            m.active_agents = count;
                         }
                     }
                 });
-                self.agents.update(|list| {
-                    let existing = std::mem::take(list);
-                    *list = core_io::merge_live_sessions(existing, host_id, machine_name, sessions);
-                });
-                if let Some(err) = sync_error {
-                    self.show_toast(format!(
-                        "已连接 {machine_name}，但同步会话失败：{err}"
-                    ));
-                } else if let Some(err) = probe_error {
-                    self.show_toast(format!(
-                        "已连接 {machine_name}，但探测远端工具失败：{err}"
-                    ));
+                if sync_error.is_none() {
+                    self.agents.update(|list| {
+                        let existing = std::mem::take(list);
+                        *list = core_io::merge_live_sessions(
+                            existing,
+                            host_id,
+                            machine_name,
+                            sessions,
+                        );
+                    });
+                    self.mark_host_sessions_stale(host_id, false);
+                    self.reset_reconnect(host_id);
+                    self.last_sync
+                        .borrow_mut()
+                        .insert(host_id.to_owned(), Instant::now());
+                    self.mark_cache_dirty();
                 } else {
-                    self.show_toast(format!(
-                        "已连接 {machine_name} · {count} 个会话 · {latency_ms}ms"
-                    ));
+                    self.last_sync
+                        .borrow_mut()
+                        .insert(host_id.to_owned(), Instant::now());
+                    self.mark_cache_dirty();
+                }
+                self.event_retry_at.borrow_mut().remove(host_id);
+                self.event_attach_attempts.borrow_mut().remove(host_id);
+                self.start_host_tool_probe(host_id, epoch);
+                self.start_event_stream(host_id, epoch);
+                self.reset_terminal_failure();
+                if self.panel_mode.get_untracked() == PanelMode::Terminal
+                    && self.terminal_surface_active()
+                    && self
+                        .active_agent
+                        .get_untracked()
+                        .and_then(|agent| live_target(&agent))
+                        .is_some_and(|(host, _)| host == host_id)
+                {
+                    self.request_terminal_sync();
+                }
+                if let Some(agent) = self.active_agent.get_untracked()
+                    && agent
+                        .machine_id
+                        .as_deref()
+                        .is_some_and(|id| id == host_id)
+                {
+                    self.refresh_live_agent(&agent.id, false);
+                }
+                if announce {
+                    if let Some(err) = sync_error {
+                        self.show_toast(format!(
+                            "已连接 {machine_name}，但同步会话失败：{err}"
+                        ));
+                    } else {
+                        self.show_toast(format!(
+                            "已连接 {machine_name} · {count} 个会话 · {latency_ms}ms"
+                        ));
+                    }
                 }
             }
             ConnectResult::TofuMismatch { expected, actual } => {
@@ -964,10 +1688,15 @@ impl AppState {
                         }
                     }
                 });
-                self.remove_live_sessions_for_host(host_id);
-                self.show_toast(format!(
-                    "主机指纹已变更，请在主机卡片上重置指纹（{expected} → {actual}）"
-                ));
+                self.auto_paused.borrow_mut().insert(host_id.to_owned());
+                self.retry_at.borrow_mut().remove(host_id);
+                self.mark_host_sessions_stale(host_id, true);
+                self.mark_cache_dirty();
+                if announce {
+                    self.show_toast(format!(
+                        "主机指纹已变更，请在主机卡片上重置指纹（{expected} → {actual}）"
+                    ));
+                }
             }
             ConnectResult::Failed(err) => {
                 self.machines.update(|list| {
@@ -982,18 +1711,163 @@ impl AppState {
                         }
                     }
                 });
-                self.remove_live_sessions_for_host(host_id);
-                self.show_toast(format!("连接 {machine_name} 失败：{err}"));
+                self.mark_host_sessions_stale(host_id, true);
+                if is_permanent_connect_error(&err) {
+                    self.auto_paused.borrow_mut().insert(host_id.to_owned());
+                    self.retry_at.borrow_mut().remove(host_id);
+                } else {
+                    self.schedule_reconnect(host_id);
+                }
+                self.mark_cache_dirty();
+                if announce {
+                    self.show_toast(format!("连接 {machine_name} 失败：{err}"));
+                }
             }
         }
     }
 
+    /// Optional tool-version probe, run after the host is already online and
+    /// bounded so a slow probe never blocks sessions or reconnection.
+    fn start_host_tool_probe(&self, host_id: &str, epoch: u64) {
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let host_work = host_id.to_owned();
+        let host_apply = host_id.to_owned();
+        let work = move || core.probe_host(Some(&host_work));
+        self.run_background(work, move |st, result| {
+            if !st.epoch_is_current(&host_apply, epoch) {
+                return;
+            }
+            match result {
+                Ok(probe) => {
+                    let hc_version = clean_tool_version(probe.hc.version.as_deref(), &["hc "]);
+                    let agent_version = clean_tool_version(
+                        probe.yard_agent.version.as_deref(),
+                        &["yard-agent ", "yard_agent "],
+                    );
+                    st.machines.update(|list| {
+                        for m in list.iter_mut() {
+                            if m.id == host_apply {
+                                if !hc_version.is_empty() {
+                                    m.hc_version = hc_version.clone();
+                                }
+                                if !agent_version.is_empty() {
+                                    m.agent_version = agent_version.clone();
+                                }
+                            }
+                        }
+                    });
+                    if let Some(core) = core_io::core()
+                        && let Some(mut stored) = core.hosts().get(&host_apply)
+                    {
+                        if !hc_version.is_empty() {
+                            stored.hc_version = hc_version;
+                        }
+                        if !agent_version.is_empty() {
+                            stored.agent_version = agent_version;
+                        }
+                        let _ = core.hosts().update(stored);
+                    }
+                    st.mark_cache_dirty();
+                }
+                Err(err) => {
+                    if is_connection_lost_error(&err) {
+                        st.handle_host_transport_loss(&host_apply, &err, false);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Start a background liveness check plus environment refresh for all
+    /// hosts after the app returns to foreground or the network path changes.
+    fn revalidate_after_resume(&self) {
+        if !self.runtime_available && self.core_status.core_available {
+            // Tests exercise logic inline; avoid spawning on no runtime.
+        }
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let now = Instant::now();
+        let machines = self.machines.get_untracked();
+        for machine in machines {
+            if !machine.saved || self.auto_paused.borrow().contains(&machine.id) {
+                continue;
+            }
+            if !self.network_online.get() {
+                continue;
+            }
+            if machine.online && !machine.connecting {
+                let host_id = machine.id.clone();
+                let epoch = self.host_epoch(&host_id);
+                self.reset_reconnect(&host_id);
+                let host_work = host_id.clone();
+                let host_apply = host_id.clone();
+                let core_work = Arc::clone(&core);
+                let work = move || {
+                    core_work.hc_call(
+                        Some(&host_work),
+                        "server.status",
+                        serde_json::json!({}),
+                        Some(Duration::from_secs(3)),
+                    )
+                };
+                self.run_background(work, move |st, result| {
+                    if !st.epoch_is_current(&host_apply, epoch) {
+                        return;
+                    }
+                    let machine_exists = st
+                        .machines
+                        .get_untracked()
+                        .iter()
+                        .any(|m| m.id == host_apply);
+                    if !machine_exists {
+                        return;
+                    }
+                    match result {
+                        Ok(_) => {
+                            st.sync_host_sessions_impl(&host_apply, false);
+                            st.start_event_stream(&host_apply, epoch);
+                            st.reset_terminal_failure();
+                            if st.panel_mode.get_untracked() == PanelMode::Terminal
+                                && st.terminal_surface_active()
+                                && st.terminal_host_active(&host_apply)
+                            {
+                                st.request_terminal_sync();
+                            }
+                            if let Some(agent) = st.active_agent.get_untracked()
+                                && agent.machine_id.as_deref() == Some(host_apply.as_str())
+                            {
+                                st.refresh_live_agent(&agent.id, false);
+                            }
+                        }
+                        Err(err) => {
+                            let dead = is_connection_lost_error(&err) || is_timeout_error(&err);
+                            if dead {
+                                st.handle_host_transport_loss(&host_apply, &err, false);
+                            }
+                        }
+                    }
+                });
+            } else if !machine.online && !machine.connecting {
+                self.retry_at.borrow_mut().remove(&machine.id);
+                if self.network_online.get() {
+                    self.connect_and_sync_host_inner(&machine.id, false);
+                }
+            }
+        }
+        // Re-arm delayed starts whose timers may have fired while suspended.
+        self.retry_at.borrow_mut().retain(|_, due| *due > now);
+    }
+
     fn apply_live_refresh(&self, result: LiveRefreshResult) {
+        if !self.epoch_is_current(&result.host_id, result.host_epoch) {
+            return;
+        }
         let Some(original) = self
             .agents
-            .get_untracked()
-            .into_iter()
-            .find(|a| a.id == result.agent_id)
+            .with_untracked(|list| list.iter().find(|a| a.id == result.agent_id).cloned())
         else {
             return;
         };
@@ -1001,8 +1875,16 @@ impl AppState {
             return;
         }
         let mut agent = original;
+        let host_id = result.host_id.clone();
         let mut changed = false;
         let mut chat_changed = false;
+        let mut terminal_changed = false;
+        let mut transport_error: Option<String> = None;
+        let old_transcript_path = agent.transcript_path.clone();
+        let old_transcript_cursor = agent.transcript_cursor.clone();
+        let old_transcript_status = agent.transcript_status.clone();
+        let old_transcript_checked = agent.transcript_checked;
+        let old_context_usage = agent.context_usage.clone();
 
         if let Some(path) = &result.transcript_path {
             if agent.transcript_path.as_deref() != Some(path.as_str()) {
@@ -1011,6 +1893,10 @@ impl AppState {
             }
             if !agent.transcript_checked {
                 agent.transcript_checked = true;
+                changed = true;
+            }
+            if agent.transcript_status != TranscriptStatus::Found {
+                agent.transcript_status = TranscriptStatus::Found;
                 changed = true;
             }
             if let Some(tail) = &result.tail {
@@ -1028,7 +1914,10 @@ impl AppState {
                     agent.transcript_cursor = Some(tail.cursor.clone());
                     changed = true;
                 }
-                if tail.truncated_reset && tail.context_usage.is_none() && agent.context_usage.is_some() {
+                if tail.truncated_reset
+                    && tail.context_usage.is_none()
+                    && agent.context_usage.is_some()
+                {
                     agent.context_usage = None;
                     changed = true;
                 } else if let Some(usage) = &tail.context_usage
@@ -1038,17 +1927,32 @@ impl AppState {
                     changed = true;
                 }
             }
-        } else if result.transcript_failed
-            && (agent.transcript_path.is_some()
-                || agent.transcript_cursor.is_some()
-                || agent.context_usage.is_some()
-                || !agent.transcript_checked)
-        {
-            agent.transcript_path = None;
-            agent.transcript_cursor = None;
-            agent.context_usage = None;
-            agent.transcript_checked = true;
-            changed = true;
+        }
+
+        if let Some(failure) = &result.transcript_failure {
+            let next_status = match failure {
+                TranscriptFailure::Transport(err) => {
+                    transport_error = Some(err.clone());
+                    TranscriptStatus::TransportLost(err.clone())
+                }
+                TranscriptFailure::Unavailable(err) => {
+                    TranscriptStatus::Unavailable(err.clone())
+                }
+                TranscriptFailure::NoMatch => TranscriptStatus::Waiting,
+                TranscriptFailure::ReadFailed(err) => {
+                    TranscriptStatus::ReadFailed(err.clone())
+                }
+            };
+            if agent.transcript_status != next_status {
+                agent.transcript_status = next_status;
+                changed = true;
+            }
+            if !agent.transcript_checked {
+                agent.transcript_checked = true;
+                changed = true;
+            }
+            // Transport/read failures deliberately keep the previously matched
+            // transcript path, cursor, context usage and chat history intact.
         }
 
         if let Some(text) = &result.terminal_text {
@@ -1056,41 +1960,63 @@ impl AppState {
             if !lines.is_empty() && agent.terminal != lines {
                 agent.terminal = lines;
                 changed = true;
+                terminal_changed = true;
             }
         } else if let Some(err) = &result.terminal_err {
-            let only_placeholder = agent.terminal.len() == 1
-                && agent.terminal[0].text.starts_with("已连接远端终端 ");
-            if only_placeholder {
-                let next = vec![TermLine {
-                    text: format!("读取远端终端失败：{err}"),
-                    tone: TermTone::Red,
-                }];
-                if agent.terminal != next {
-                    agent.terminal = next;
-                    changed = true;
+            if is_connection_lost_error(err) {
+                if transport_error.is_none() {
+                    transport_error = Some(err.clone());
+                }
+            } else {
+                let only_placeholder = agent.terminal.len() == 1
+                    && agent.terminal[0].text.starts_with("已连接远端终端 ");
+                if only_placeholder {
+                    let next = vec![TermLine {
+                        text: format!("读取远端终端失败：{err}"),
+                        tone: TermTone::Red,
+                    }];
+                    if agent.terminal != next {
+                        agent.terminal = next;
+                        changed = true;
+                        terminal_changed = true;
+                    }
                 }
             }
         }
 
         // Skip the signal update entirely when nothing changed: polling the
         // same snapshot must not rebuild the whole AgentPanel/chat every tick.
-        if !changed {
-            return;
-        }
-        if chat_changed && motion_enabled(self.motion_mode.get_untracked()) {
-            let mode = self.motion_mode.get_untracked();
-            animate_layout(LayoutAnimation {
-                create: None,
-                update: Some(LayoutTransition::spring(spring_for(mode, "gentle"))),
-                delete: None,
-            });
-        }
-        let id = agent.id.clone();
-        self.agents.update(|list| {
-            if let Some(slot) = list.iter_mut().find(|a| a.id == id) {
-                *slot = agent;
+        if changed {
+            if chat_changed && motion_enabled(self.motion_mode.get_untracked()) {
+                let mode = self.motion_mode.get_untracked();
+                animate_layout(LayoutAnimation {
+                    create: None,
+                    update: Some(LayoutTransition::spring(spring_for(mode, "gentle"))),
+                    delete: None,
+                });
             }
-        });
+            let metadata_changed = agent.transcript_path != old_transcript_path
+                || agent.transcript_cursor != old_transcript_cursor
+                || agent.transcript_status != old_transcript_status
+                || agent.transcript_checked != old_transcript_checked
+                || agent.context_usage != old_context_usage;
+            let id = agent.id.clone();
+            let id_for_update = id.clone();
+            self.agents.update(|list| {
+                if let Some(slot) = list.iter_mut().find(|a| a.id == id_for_update) {
+                    *slot = agent;
+                }
+            });
+            if metadata_changed {
+                self.mark_cache_dirty();
+            }
+            if chat_changed || terminal_changed {
+                self.mark_session_dirty(&id);
+            }
+        }
+        if let Some(err) = transport_error {
+            self.handle_host_transport_loss(&host_id, &err, false);
+        }
     }
 
     /// Background refresh for one live session: transcript tail (or match on
@@ -1098,15 +2024,24 @@ impl AppState {
     pub fn refresh_live_agent(&self, agent_id: &str, allow_match: bool) {
         let Some(agent) = self
             .agents
-            .get_untracked()
-            .into_iter()
-            .find(|a| a.id == agent_id)
+            .with_untracked(|list| list.iter().find(|a| a.id == agent_id).cloned())
         else {
             return;
         };
         let Some((host_id, address)) = live_target(&agent) else {
             return;
         };
+        // While a host is offline/connecting the session is shown from cache
+        // (read-only); don't hammer a dead connection until the supervisor
+        // restores it.
+        let host_online = self
+            .machines
+            .get_untracked()
+            .iter()
+            .any(|m| m.id == host_id && m.online && !m.connecting);
+        if !host_online {
+            return;
+        }
         let Some(core) = core_io::core() else {
             return;
         };
@@ -1132,18 +2067,23 @@ impl AppState {
                 allow_match = true;
             }
         }
+        let host_epoch = self.host_epoch(&host_id);
         let request = LiveRefreshRequest {
             agent_id: agent_id.to_owned(),
             host_id,
+            host_epoch,
             address,
             cwd: agent.cwd.clone(),
             app_hint: agent.app_hint.clone(),
             pid_hint: agent.pid_hint,
+            start_ts_ms: (agent.created_at_ms > 0).then_some(agent.created_at_ms),
             transcript_path: agent.transcript_path.clone(),
             transcript_cursor: agent.transcript_cursor.clone(),
             transcript_checked: agent.transcript_checked,
             allow_match,
-            read_terminal: self.panel_mode.get_untracked() == PanelMode::Terminal,
+            // Terminal mode is driven by the live attach stream; the
+            // `terminal.read` snapshot is only a Chat transcript fallback.
+            read_terminal: false,
         };
         let apply_id = agent_id.to_owned();
         if !self.runtime_available {
@@ -1238,6 +2178,8 @@ impl AppState {
         if let Some(main) = MainTab::from_mobile(cur) {
             self.last_main_tab.set(main);
         }
+        self.close_terminal_session();
+        self.terminal_compose_open.set(false);
         self.active_agent_id.set(id.to_owned());
         self.panel_mode.set(mode);
         *self.chat_anim_agent.borrow_mut() = id.to_owned();
@@ -1253,6 +2195,7 @@ impl AppState {
                 }
             }
         });
+        self.mark_cache_dirty();
         let is_live = self
             .agents
             .get_untracked()
@@ -1260,8 +2203,12 @@ impl AppState {
             .find(|a| a.id == id)
             .is_some_and(|a| a.is_live);
         if is_live {
+            self.hydrate_cached_session(id);
             self.refresh_live_agent(id, true);
             self.start_live_poll(id);
+            if mode == PanelMode::Terminal {
+                self.request_terminal_sync();
+            }
         } else {
             self.stop_live_poll();
         }
@@ -1271,7 +2218,11 @@ impl AppState {
         if self.runtime_available {
             dismiss_keyboard();
         }
-        self.stop_live_poll();
+        if !self.agent_always_visible() {
+            self.stop_live_poll();
+            self.close_terminal_session();
+            self.terminal_compose_open.set(false);
+        }
         self.active_tab.set(self.last_main_tab.get_untracked().to_mobile());
     }
 
@@ -1279,7 +2230,13 @@ impl AppState {
         if self.runtime_available {
             dismiss_keyboard();
         }
-        self.stop_live_poll();
+        // On tablet the AgentPanel stays visible beside the sidebar; switching
+        // sidebar tabs must not tear down its poll/terminal stream.
+        if !self.agent_always_visible() {
+            self.stop_live_poll();
+            self.close_terminal_session();
+            self.terminal_compose_open.set(false);
+        }
         self.last_main_tab.set(tab);
         self.active_tab.set(tab.to_mobile());
     }
@@ -1298,12 +2255,571 @@ impl AppState {
             });
         }
         self.panel_mode.set(mode);
-        if mode == PanelMode::Terminal
-            && let Some(agent) = self.active_agent.get_untracked()
-            && agent.is_live
-        {
-            self.refresh_live_agent(&agent.id, false);
+        if mode == PanelMode::Terminal {
+            if let Some(agent) = self.active_agent.get_untracked()
+                && agent.is_live
+            {
+                self.refresh_live_agent(&agent.id, false);
+            }
+            self.request_terminal_sync();
+        } else {
+            self.terminal_compose_open.set(false);
+            self.close_terminal_session();
         }
+    }
+
+    /// Whether the Agent panel (and its Terminal pane) is currently on screen.
+    pub fn terminal_surface_active(&self) -> bool {
+        if self.active_tab.get_untracked() == MobileTab::Agent {
+            return true;
+        }
+        if self.runtime_available {
+            window().width.0 >= 700.0
+        } else {
+            false
+        }
+    }
+
+    /// Detach the current terminal stream and reset terminal UI state. Safe to
+    /// call when no attachment exists; invalidates in-flight attaches.
+    pub fn close_terminal_session(&self) {
+        self.terminal_attach_gen
+            .set(self.terminal_attach_gen.get().wrapping_add(1));
+        self.terminal_feed_gen
+            .set(self.terminal_feed_gen.get().wrapping_add(1));
+        self.terminal_attach_inflight.set(false);
+        self.terminal_sync_pending.set(false);
+        let target = self.terminal_target.borrow_mut().take();
+        let session = self.terminal_session.borrow_mut().take();
+        let had_session = session.is_some();
+        if let Some(session) = session {
+            // UI owns this concrete attachment; detaching it directly avoids
+            // racing/replacing a newer attach cached under the same address.
+            session.detach();
+        }
+        self.terminal_paste_mode.borrow_mut().reset();
+        self.reset_terminal_failure();
+        self.terminal_facts_sent.borrow_mut().take();
+        self.terminal_status.set(TerminalStatus::Idle);
+        if had_session || target.is_some() {
+            self.terminal_reset_seq
+                .update(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    fn reset_terminal_failure(&self) {
+        self.terminal_failed_key.borrow_mut().take();
+        self.terminal_retry_at.borrow_mut().take();
+        self.terminal_retry_attempts.set(0);
+    }
+
+    /// Coalesce attach/detach requests triggered from reactive effects so state
+    /// writes happen in a spawned task rather than inside `effect(...)`.
+    pub fn request_terminal_sync(&self) {
+        if self.terminal_sync_pending.replace(true) {
+            return;
+        }
+        if !self.runtime_available {
+            self.terminal_sync_pending.set(false);
+            self.ensure_terminal_attached();
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            timer(Duration::from_millis(0)).await;
+            st.terminal_sync_pending.set(false);
+            st.ensure_terminal_attached();
+        });
+    }
+
+    /// Attach the active live terminal if Terminal mode is visible and the
+    /// target is not already attached.
+    pub fn ensure_terminal_attached(&self) {
+        if self.app_lifecycle.get() == Lifecycle::Background
+            || !self.terminal_surface_active()
+            || self.panel_mode.get_untracked() != PanelMode::Terminal
+        {
+            return;
+        }
+        let Some(agent) = self.active_agent.get_untracked() else {
+            return;
+        };
+        if !agent.is_live {
+            return;
+        }
+        let Some((host, address)) = live_target(&agent) else {
+            return;
+        };
+        if let Some(session) = self.terminal_session.borrow().clone() {
+            let same = self
+                .terminal_target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(h, a)| h == &host && a == &address);
+            if same {
+                match session.state() {
+                    TerminalStreamState::Open => {
+                        let (cols, rows) = self.terminal_size.get();
+                        session.resize(cols, rows);
+                        return;
+                    }
+                    TerminalStreamState::Closed { reason } => {
+                        if !matches!(self.terminal_status.get_untracked(), TerminalStatus::Ended(_)) {
+                            self.terminal_status.set(TerminalStatus::Ended(reason));
+                        }
+                        return;
+                    }
+                    TerminalStreamState::Lost | TerminalStreamState::Detached => {
+                        self.close_terminal_session();
+                    }
+                }
+            } else {
+                self.close_terminal_session();
+            }
+        }
+        if self.terminal_attach_inflight.get() {
+            return;
+        }
+        let key = terminal_session_key(&host, &address);
+        if self
+            .terminal_failed_key
+            .borrow()
+            .as_ref()
+            .is_some_and(|failed| failed == &key)
+        {
+            let now = Instant::now();
+            let pending = self
+                .terminal_retry_at
+                .borrow()
+                .is_some_and(|at| now < at);
+            if pending {
+                return;
+            }
+            if self.terminal_retry_attempts.get() >= 5 {
+                return;
+            }
+            self.terminal_failed_key.borrow_mut().take();
+            self.terminal_retry_at.borrow_mut().take();
+        }
+        if !self.runtime_available {
+            return;
+        }
+        if !self.network_online.get() {
+            return;
+        }
+        let host_online = self
+            .machines
+            .get_untracked()
+            .iter()
+            .any(|m| m.id == host && m.online && !m.connecting);
+        if !host_online {
+            return;
+        }
+        let Some(core) = core_io::core() else {
+            self.terminal_status
+                .set(TerminalStatus::Error("核心不可用".to_owned()));
+            return;
+        };
+        let host_epoch = self.host_epoch(&host);
+        let attach_gen = self.terminal_attach_gen.get().wrapping_add(1);
+        self.terminal_attach_gen.set(attach_gen);
+        self.terminal_attach_inflight.set(true);
+        self.terminal_status.set(TerminalStatus::Connecting);
+        let (cols, rows) = self.terminal_size.get();
+        let display = self.terminal_display_facts();
+        let display_text = display.to_string();
+        let host_for = host.clone();
+        let address_for = address.clone();
+        let st = self.clone();
+        self.spawn_app(async move {
+            let res = blocking(move || {
+                core.terminal_attach(Some(&host_for), &address_for, cols, rows, 2000, display)
+            })
+            .await;
+            let result = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(format!("终端连接任务失败：{err}")),
+            };
+            if st.terminal_attach_gen.get() != attach_gen
+                || !st.epoch_is_current(&host, host_epoch)
+            {
+                if let Ok(session) = result {
+                    session.detach();
+                }
+                return;
+            }
+            st.terminal_attach_inflight.set(false);
+            match result {
+                Ok(session) => {
+                    let still_wanted = st.terminal_surface_active()
+                        && st.panel_mode.get_untracked() == PanelMode::Terminal
+                        && st
+                            .active_agent
+                            .get_untracked()
+                            .and_then(|agent| live_target(&agent))
+                            .is_some_and(|(h, a)| h == host && a == address);
+                    if !still_wanted {
+                        session.detach();
+                        return;
+                    }
+                    let (cur_cols, cur_rows) = st.terminal_size.get();
+                    if (cur_cols, cur_rows) != (cols, rows) {
+                        session.resize(cur_cols, cur_rows);
+                    }
+                    *st.terminal_target.borrow_mut() = Some((host, address));
+                    *st.terminal_session.borrow_mut() = Some(Arc::clone(&session));
+                    st.reset_terminal_failure();
+                    st.terminal_paste_mode.borrow_mut().reset();
+                    *st.terminal_facts_sent.borrow_mut() = Some(display_text);
+                    st.terminal_status.set(TerminalStatus::Attached);
+                    st.terminal_reset_seq.update(|n| *n = n.wrapping_add(1));
+                    st.start_terminal_feed(attach_gen, host_epoch, Arc::clone(&session));
+                }
+                Err(err) => {
+                    if is_connection_lost_error(&err) {
+                        st.handle_host_transport_loss(&host, &err, false);
+                        return;
+                    }
+                    st.terminal_failed_key.borrow_mut().replace(key.clone());
+                    st.terminal_status.set(TerminalStatus::Error(err));
+                    let attempts = st.terminal_retry_attempts.get().saturating_add(1);
+                    st.terminal_retry_attempts.set(attempts);
+                    if attempts <= 5 {
+                        let delay = Duration::from_millis(
+                            (500u64.saturating_mul(1u64 << (attempts - 1).min(4))).min(8_000),
+                        );
+                        st.terminal_retry_at
+                            .borrow_mut()
+                            .replace(Instant::now() + delay);
+                        if st.runtime_available {
+                            let retry_st = st.clone();
+                            let retry_host = host.clone();
+                            let retry_key = key.clone();
+                            st.spawn_app(async move {
+                                timer(delay + Duration::from_millis(20)).await;
+                                if retry_st.terminal_attach_gen.get() != attach_gen
+                                    || !retry_st.epoch_is_current(&retry_host, host_epoch)
+                                {
+                                    return;
+                                }
+                                if retry_st
+                                    .terminal_failed_key
+                                    .borrow()
+                                    .as_ref()
+                                    .is_none_or(|failed| failed != &retry_key)
+                                {
+                                    return;
+                                }
+                                if retry_st.app_lifecycle.get() != Lifecycle::Active
+                                    || !retry_st.network_online.get()
+                                {
+                                    return;
+                                }
+                                retry_st.terminal_retry_at.borrow_mut().take();
+                                retry_st.request_terminal_sync();
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// User-requested retry after an attach error or lost connection.
+    pub fn retry_terminal(&self) {
+        self.reset_terminal_failure();
+        self.close_terminal_session();
+        self.request_terminal_sync();
+    }
+
+    fn start_terminal_feed(
+        &self,
+        attach_gen: u64,
+        host_epoch: u64,
+        session: Arc<MobileTerminalSession>,
+    ) {
+        if !self.runtime_available {
+            return;
+        }
+        let feed_gen = self.terminal_feed_gen.get().wrapping_add(1);
+        self.terminal_feed_gen.set(feed_gen);
+        let st = self.clone();
+        self.spawn_app(async move {
+            loop {
+                timer(Duration::from_millis(16)).await;
+                if st.terminal_attach_gen.get() != attach_gen
+                    || st.terminal_feed_gen.get() != feed_gen
+                {
+                    break;
+                }
+                if session.pending_len() > 0 {
+                    st.terminal_feed_seq.update(|n| *n = n.wrapping_add(1));
+                }
+                match session.state() {
+                    TerminalStreamState::Open => {}
+                    TerminalStreamState::Closed { reason } => {
+                        st.terminal_status.set(TerminalStatus::Ended(reason));
+                        break;
+                    }
+                    TerminalStreamState::Lost => {
+                        let target_host = st
+                            .terminal_target
+                            .borrow()
+                            .as_ref()
+                            .map(|(host, _)| host.clone())
+                            .unwrap_or_default();
+                        if st.terminal_attach_gen.get() != attach_gen {
+                            break;
+                        }
+                        if st.epoch_is_current(&target_host, host_epoch) {
+                            st.terminal_status.set(TerminalStatus::Lost);
+                        }
+                        if !target_host.is_empty() {
+                            st.handle_host_transport_loss(
+                                &target_host,
+                                "终端连接已断开",
+                                false,
+                            );
+                            if st.terminal_host_active(&target_host) {
+                                st.terminal_status.set(TerminalStatus::Lost);
+                            }
+                        }
+                        break;
+                    }
+                    TerminalStreamState::Detached => {
+                        if st.terminal_attach_gen.get() == attach_gen
+                            && st.epoch_is_current(
+                                &st.terminal_target
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|(host, _)| host.clone())
+                                    .unwrap_or_default(),
+                                host_epoch,
+                            )
+                        {
+                            // Detached externally (e.g. host-level cleanup):
+                            // treat as lost and reattach automatically if the
+                            // host is still online.
+                            st.terminal_status.set(TerminalStatus::Lost);
+                            st.reset_terminal_failure();
+                            let host_online = st
+                                .terminal_target
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|(host, _)| {
+                                    st.machines.get_untracked().iter().any(|m| {
+                                        m.id == *host && m.online && !m.connecting
+                                    })
+                                });
+                            st.close_terminal_session();
+                            st.terminal_status.set(TerminalStatus::Lost);
+                            if host_online {
+                                st.request_terminal_sync();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Report the grid size measured by `nsh-base::Terminal::on_resize`.
+    pub fn on_terminal_resized(&self, cols: u32, rows: u32) {
+        let next = (
+            cols.clamp(1, 1000) as u16,
+            rows.clamp(1, 500) as u16,
+        );
+        if self.terminal_size.replace(next) == next {
+            return;
+        }
+        if let Some(session) = self.terminal_session.borrow().as_ref() {
+            session.resize(next.0, next.1);
+        } else if !self.terminal_attach_inflight.get() {
+            self.request_terminal_sync();
+        }
+    }
+
+    /// Feed user-typed/pasted bytes into the live attachment, applying
+    /// Ctrl/Alt latches.
+    pub fn send_terminal_input(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let Some(session) = self.terminal_session.borrow().clone() else {
+            return;
+        };
+        let ctrl = self.ctrl_latched.get_untracked();
+        let alt = self.alt_latched.get_untracked();
+        if !ctrl && !alt {
+            session.write(data);
+            return;
+        }
+        self.ctrl_latched.set(false);
+        self.alt_latched.set(false);
+        let bytes = apply_terminal_latches(data, ctrl, alt);
+        session.write(&bytes);
+    }
+
+    /// Feed emulator-generated query replies (DA/DSR/color queries) directly
+    /// as automatic input, never through user latches or user-input framing.
+    pub fn send_terminal_automatic_input(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let Some(session) = self.terminal_session.borrow().clone() else {
+            return;
+        };
+        session.write_automatic(data);
+    }
+
+    /// Re-send display facts when theme/font changes on an attached terminal.
+    pub fn sync_terminal_facts(&self) {
+        let Some(session) = self.terminal_session.borrow().clone() else {
+            return;
+        };
+        if session.state() != TerminalStreamState::Open {
+            return;
+        }
+        let facts = self.terminal_display_facts();
+        let text = facts.to_string();
+        let changed = self
+            .terminal_facts_sent
+            .borrow()
+            .as_deref()
+            .is_none_or(|sent| sent != text);
+        if changed {
+            session.facts(&facts);
+            *self.terminal_facts_sent.borrow_mut() = Some(text);
+        }
+    }
+
+    /// Track DEC mode 2004 from output so paste can wrap when the program asked.
+    pub fn observe_terminal_output(&self, bytes: &[u8]) {
+        self.terminal_paste_mode.borrow_mut().feed(bytes);
+    }
+
+    /// Paste clipboard text into the live terminal (bracketed when enabled).
+    pub fn send_terminal_paste(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(session) = self.terminal_session.borrow().clone() else {
+            self.show_toast("终端尚未连接");
+            return;
+        };
+        let bracketed = self.terminal_paste_mode.borrow().enabled;
+        if bracketed {
+            let mut payload = Vec::with_capacity(text.len() + 12);
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(text.as_bytes());
+            payload.extend_from_slice(b"\x1b[201~");
+            session.write(&payload);
+        } else {
+            session.write(text.as_bytes());
+        }
+    }
+
+    /// Read the clipboard off the UI thread and paste it into the terminal.
+    pub fn paste_into_terminal(&self) {
+        if !self.runtime_available {
+            self.show_toast("当前环境无法读取剪贴板");
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            let text = clipboard_text().await;
+            if text.is_empty() {
+                st.show_toast("剪贴板没有文本");
+                return;
+            }
+            st.send_terminal_paste(&text);
+        });
+    }
+
+    /// Send the terminal compose sheet as one paste + Enter via `terminal.send`
+    /// (the same path Chat uses; herdr-core handles bracketed paste safely).
+    pub fn send_terminal_compose(&self, text: &str) {
+        let payload = text.trim_end_matches(['\r', '\n']);
+        if payload.trim().is_empty() {
+            self.show_toast("请输入要发送到终端的内容");
+            return;
+        }
+        let Some(target) = self.active_agent.get_untracked() else {
+            return;
+        };
+        if !self.session_is_writable(&target) {
+            return;
+        }
+        let Some((host_id, address)) = live_target(&target) else {
+            self.show_toast("当前会话未连接到远端终端");
+            return;
+        };
+        let Some(core) = core_io::core() else {
+            self.show_toast("核心不可用，无法发送到终端");
+            return;
+        };
+        let text_owned = payload.to_owned();
+        let draft_for_retry = text_owned.clone();
+        let host_epoch = self.host_epoch(&host_id);
+        let host_for_work = host_id.clone();
+        let work = move || -> Result<(), String> {
+            let client = core.hc_client_for(Some(&host_for_work))?;
+            client.send(&address, &text_owned)?;
+            Ok(())
+        };
+        self.terminal_compose_open.set(false);
+        self.terminal_compose_draft.set(String::new());
+        self.terminal_focus_seq
+            .update(|n| *n = n.wrapping_add(1));
+        self.run_background(work, move |st, result| {
+            if let Err(err) = result {
+                if is_connection_lost_error(&err) && st.epoch_is_current(&host_id, host_epoch) {
+                    st.handle_host_transport_loss(&host_id, &err, false);
+                }
+                st.terminal_compose_draft.set(draft_for_retry);
+                if st.panel_mode.get_untracked() == PanelMode::Terminal
+                    && st.terminal_surface_active()
+                    && st.app_lifecycle.get() != Lifecycle::Background
+                {
+                    st.terminal_compose_open.set(true);
+                }
+                st.show_toast(format!("发送到终端失败：{err}"));
+            }
+        });
+    }
+
+    /// Close the terminal compose sheet and give keyboard focus back to the terminal.
+    pub fn close_terminal_compose(&self) {
+        if !self.terminal_compose_open.get_untracked() {
+            return;
+        }
+        self.terminal_compose_open.set(false);
+        self.terminal_focus_seq
+            .update(|n| *n = n.wrapping_add(1));
+    }
+
+    fn terminal_display_facts(&self) -> serde_json::Value {
+        let p = self.palette.get_untracked();
+        let font = self.term_font_size.get_untracked().max(8.0);
+        let hex = |color: Hsla| -> String {
+            let rgba = color.to_rgb();
+            format!(
+                "#{:02x}{:02x}{:02x}",
+                (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8
+            )
+        };
+        serde_json::json!({
+            "fg": hex(p.foreground),
+            "bg": hex(p.island),
+            "cursor": hex(p.primary),
+            "cell": [
+                (font * 0.6).round().max(1.0) as u32,
+                (font * 1.55).round().max(1.0) as u32,
+            ]
+        })
     }
 
     pub fn toggle_pin_agent(&self, id: &str) {
@@ -1315,6 +2831,9 @@ impl AppState {
         else {
             return;
         };
+        if !self.session_is_writable(&agent) {
+            return;
+        }
         let new_pinned = !agent.pinned;
         self.agents.update(|list| {
             for a in list.iter_mut() {
@@ -1323,6 +2842,7 @@ impl AppState {
                 }
             }
         });
+        self.mark_cache_dirty();
         let Some((host_id, address)) = live_target(&agent) else {
             return;
         };
@@ -1366,6 +2886,9 @@ impl AppState {
         else {
             return;
         };
+        if !self.session_is_writable(&agent) {
+            return;
+        }
         let previous_status = agent.status;
         let previous_seen = agent.seen_turn;
         let seen_value = agent.turn.saturating_sub(1);
@@ -1377,6 +2900,7 @@ impl AppState {
                 }
             }
         });
+        self.mark_cache_dirty();
         let Some((host_id, address)) = live_target(&agent) else {
             self.show_toast("已标记为未读（herdr.seen）");
             return;
@@ -1515,6 +3039,17 @@ impl AppState {
             self.model_list.set(ModelListState::default());
             return;
         };
+        if agent.stale {
+            self.model_list.set(ModelListState {
+                agent_id: agent.id.clone(),
+                kind: Some(kind),
+                loading: false,
+                loaded: true,
+                models: Vec::new(),
+                error: Some("主机离线，正在显示缓存内容，重连后可切换模型".to_owned()),
+            });
+            return;
+        }
 
         let existing = self.model_list.get_untracked();
         let same_session = existing.agent_id == agent.id && existing.kind == Some(kind);
@@ -1637,6 +3172,31 @@ impl AppState {
         });
     }
 
+    fn host_is_online(&self, host_id: &str) -> bool {
+        self.machines
+            .get_untracked()
+            .iter()
+            .any(|m| m.id == host_id && m.online && !m.connecting)
+    }
+
+    /// Cached sessions from an offline host stay browsable but must not accept
+    /// write actions until the supervisor reconnects.
+    fn session_is_writable(&self, target: &AgentSession) -> bool {
+        if !target.is_live {
+            return true;
+        }
+        let online = target
+            .machine_id
+            .as_deref()
+            .is_some_and(|host_id| self.host_is_online(host_id));
+        if online && !target.stale {
+            true
+        } else {
+            self.show_toast("主机离线，正在显示缓存内容，重连后可操作");
+            false
+        }
+    }
+
     /// Send an official Agent CLI slash command (for example `/model` or
     /// `/models`) to the active live terminal via `terminal.send`.
     ///
@@ -1658,6 +3218,9 @@ impl AppState {
             self.show_toast("当前没有活动会话");
             return false;
         };
+        if !self.session_is_writable(&target) {
+            return false;
+        }
         let Some((host_id, address)) = live_target(&target) else {
             self.show_toast("当前会话未连接到远端终端");
             return false;
@@ -1697,6 +3260,9 @@ impl AppState {
         let Some(target) = self.active_agent.get_untracked() else {
             return;
         };
+        if !self.session_is_writable(&target) {
+            return;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1734,6 +3300,10 @@ impl AppState {
                 }
             }
         });
+        if target.is_live {
+            self.mark_session_dirty(&target_id);
+            self.mark_cache_dirty();
+        }
         self.compose_draft.set(String::new());
 
         if let Some((host_id, address)) = live_target(&target) {
@@ -1753,6 +3323,8 @@ impl AppState {
             };
             let text_to_send = trimmed_owned.clone();
             let id_for_apply = target_id.clone();
+            let host_for_err = host_id.clone();
+            let host_epoch = self.host_epoch(&host_id);
             let work = move || -> Result<(), String> {
                 let client = core.hc_client_for(Some(&host_id))?;
                 client.send(&address, &text_to_send)?;
@@ -1769,6 +3341,8 @@ impl AppState {
                             }
                         }
                     });
+                    st.mark_session_dirty(&id_for_apply);
+                    st.mark_cache_dirty();
                     st.refresh_live_agent(&id_for_apply, false);
                 }
                 Err(err) => {
@@ -1787,7 +3361,14 @@ impl AppState {
                             }
                         }
                     });
+                    st.mark_session_dirty(&id_for_apply);
+                    st.mark_cache_dirty();
                     st.show_toast(format!("发送失败：{err}"));
+                    if is_connection_lost_error(&err)
+                        && st.epoch_is_current(&host_for_err, host_epoch)
+                    {
+                        st.handle_host_transport_loss(&host_for_err, &err, false);
+                    }
                 }
             });
             return;
@@ -1806,6 +3387,9 @@ impl AppState {
         let Some(target) = self.active_agent.get_untracked() else {
             return;
         };
+        if !self.session_is_writable(&target) {
+            return;
+        }
         let previous_status = target.status;
         let previous_summary = target.summary.clone();
         let previous_updated = target.updated_at.clone();
@@ -1833,6 +3417,7 @@ impl AppState {
                     }
                 }
             });
+            self.mark_cache_dirty();
             let Some(core) = core_io::core() else {
                 self.agents.update(|list| {
                     for a in list.iter_mut() {
@@ -1936,9 +3521,24 @@ impl AppState {
             self.alt_latched.update(|v| *v = !*v);
             return;
         }
+        if key == "输入" {
+            self.ctrl_latched.set(false);
+            self.alt_latched.set(false);
+            self.terminal_compose_open.set(true);
+            return;
+        }
+        if key == "粘贴" {
+            self.ctrl_latched.set(false);
+            self.alt_latched.set(false);
+            self.paste_into_terminal();
+            return;
+        }
         let Some(target) = self.active_agent.get_untracked() else {
             return;
         };
+        if !self.session_is_writable(&target) {
+            return;
+        }
         let ctrl = self.ctrl_latched.get_untracked();
         let alt = self.alt_latched.get_untracked();
         let combo = format!(
@@ -1951,10 +3551,6 @@ impl AppState {
         let target_id = target.id.clone();
 
         if let Some((host_id, address)) = live_target(&target) {
-            if key == "粘贴" {
-                self.show_toast("请使用输入框粘贴文本后发送");
-                return;
-            }
             let hc_key = hc_key_name(key, ctrl, alt);
             let interrupt = hc_key == "ctrl+c" || key == "^C";
             let Some(core) = core_io::core() else {
@@ -2153,6 +3749,14 @@ impl AppState {
             .iter()
             .find(|m| m.id == id)
             .is_some_and(|m| m.saved);
+        self.bump_host_epoch(id);
+        self.event_versions.borrow_mut().remove(id);
+        self.event_loss_handled.borrow_mut().remove(id);
+        self.event_retry_at.borrow_mut().remove(id);
+        self.event_attach_attempts.borrow_mut().remove(id);
+        if self.terminal_host_active(id) {
+            self.exit_agent_terminal_only();
+        }
         if saved && self.core_status.core_available {
             if let Some(core) = core_io::core() {
                 let id_owned = id.to_owned();
@@ -2165,7 +3769,12 @@ impl AppState {
                 self.run_background(work, move |st, result| match result {
                     Ok(_) => {
                         st.remove_live_sessions_for_host(&id_for_apply);
+                        st.auto_paused.borrow_mut().remove(&id_for_apply);
+                        st.connect_attempts.borrow_mut().remove(&id_for_apply);
+                        st.retry_at.borrow_mut().remove(&id_for_apply);
+                        st.last_sync.borrow_mut().remove(&id_for_apply);
                         st.refresh_machines();
+                        st.mark_cache_dirty();
                         st.show_toast(format!("已删除主机 {name_for_apply}"));
                     }
                     Err(err) => {
@@ -2177,6 +3786,11 @@ impl AppState {
         }
         self.machines.update(|list| list.retain(|m| m.id != id));
         self.remove_live_sessions_for_host(id);
+        self.auto_paused.borrow_mut().remove(id);
+        self.connect_attempts.borrow_mut().remove(id);
+        self.retry_at.borrow_mut().remove(id);
+        self.last_sync.borrow_mut().remove(id);
+        self.mark_cache_dirty();
         self.show_toast(format!("已移除主机 {name}"));
     }
 
@@ -2227,8 +3841,18 @@ impl AppState {
 
     /// Real background SSH connect -> probe -> `terminal.list` sync flow.
     pub fn connect_and_sync_host(&self, host_id: &str) {
+        self.connect_and_sync_host_inner(host_id, true);
+    }
+
+    fn connect_and_sync_host_inner(&self, host_id: &str, announce: bool) {
         let host_id = host_id.trim();
         if host_id.is_empty() {
+            return;
+        }
+        if !self.network_online.get() && self.runtime_available {
+            if announce {
+                self.show_toast("当前网络已断开，联网后会自动重连");
+            }
             return;
         }
         if self
@@ -2237,17 +3861,26 @@ impl AppState {
             .iter()
             .any(|m| m.id == host_id && m.connecting)
         {
-            self.show_toast("正在连接中…");
+            if announce {
+                self.show_toast("正在连接中…");
+            }
             return;
         }
         let Some(core) = core_io::core() else {
-            self.show_toast("核心不可用，无法发起 SSH 连接");
+            if announce {
+                self.show_toast("核心不可用，无法发起 SSH 连接");
+            }
             return;
         };
         let Some(cfg) = core.hosts().get(host_id) else {
-            self.show_toast(format!("主机 `{host_id}` 配置不存在"));
+            if announce {
+                self.show_toast(format!("主机 `{host_id}` 配置不存在"));
+            }
             return;
         };
+        if announce {
+            self.auto_paused.borrow_mut().remove(host_id);
+        }
         let machine_name = self
             .machines
             .get_untracked()
@@ -2261,6 +3894,17 @@ impl AppState {
                     cfg.name.clone()
                 }
             });
+        let epoch = self.bump_host_epoch(host_id);
+        self.event_versions.borrow_mut().remove(host_id);
+        self.event_loss_handled.borrow_mut().remove(host_id);
+        self.event_retry_at.borrow_mut().remove(host_id);
+        self.event_attach_attempts.borrow_mut().remove(host_id);
+        if self.terminal_host_active(host_id) {
+            self.close_terminal_session();
+            if self.panel_mode.get_untracked() == PanelMode::Terminal {
+                self.terminal_status.set(TerminalStatus::Connecting);
+            }
+        }
         self.machines.update(|list| {
             for m in list.iter_mut() {
                 if m.id == host_id {
@@ -2270,7 +3914,9 @@ impl AppState {
                 }
             }
         });
-        self.show_toast(format!("正在连接 {machine_name}…"));
+        if announce {
+            self.show_toast(format!("正在连接 {machine_name}…"));
+        }
 
         let host_id_owned = host_id.to_owned();
         let name_for_work = machine_name.clone();
@@ -2279,7 +3925,13 @@ impl AppState {
         let host_for_apply = host_id_owned;
         let name_for_apply = machine_name;
         self.run_background(work, move |st, result| {
-            st.apply_connect_result(&host_for_apply, &name_for_apply, result);
+            st.apply_connect_result(
+                &host_for_apply,
+                &name_for_apply,
+                epoch,
+                result,
+                announce,
+            );
         });
     }
 
@@ -2312,6 +3964,15 @@ impl AppState {
             return;
         }
         let name = machine.name.clone();
+        self.bump_host_epoch(id);
+        self.event_versions.borrow_mut().remove(id);
+        self.event_loss_handled.borrow_mut().remove(id);
+        self.event_retry_at.borrow_mut().remove(id);
+        self.event_attach_attempts.borrow_mut().remove(id);
+        if self.terminal_host_active(id) {
+            self.close_terminal_session();
+            self.terminal_status.set(TerminalStatus::Lost);
+        }
         self.machines.update(|list| {
             for m in list.iter_mut() {
                 if m.id == id {
@@ -2324,7 +3985,10 @@ impl AppState {
                 }
             }
         });
-        self.remove_live_sessions_for_host(id);
+        self.auto_paused.borrow_mut().insert(id.to_owned());
+        self.retry_at.borrow_mut().remove(id);
+        self.mark_host_sessions_stale(id, true);
+        self.mark_cache_dirty();
         self.show_toast(format!("已断开 {name}"));
         if let Some(core) = core_io::core() {
             let id_owned = id.to_owned();
@@ -2375,6 +4039,8 @@ impl AppState {
                         }
                     }
                 });
+                st.auto_paused.borrow_mut().insert(id_for_apply.clone());
+                st.mark_cache_dirty();
                 st.show_toast(format!("已重置 {name_for_apply} 的主机指纹，请重新连接"));
             }
             Err(err) => {
@@ -2383,19 +4049,372 @@ impl AppState {
         });
     }
 
+    /// Schedule an environment update from the root lifecycle/network effect
+    /// off the effect body (signal writes must not happen synchronously there).
+    pub fn schedule_environment_update(
+        &self,
+        lifecycle: Lifecycle,
+        online: bool,
+        kind: NetworkKind,
+        wake: u32,
+    ) {
+        let st = self.clone();
+        if !self.runtime_available {
+            st.apply_environment(lifecycle, online, kind, wake);
+            return;
+        }
+        self.spawn_app(async move {
+            timer(Duration::from_millis(0)).await;
+            st.apply_environment(lifecycle, online, kind, wake);
+        });
+    }
+
+    pub fn apply_environment(
+        &self,
+        lifecycle: Lifecycle,
+        online: bool,
+        kind: NetworkKind,
+        wake: u32,
+    ) {
+        let prev_lifecycle = self.app_lifecycle.replace(lifecycle);
+        let prev_online = self.network_online.replace(online);
+        let prev_kind = self.network_kind.replace(kind);
+        let prev_wake = self.last_wake_count.replace(wake);
+
+        if lifecycle == Lifecycle::Background {
+            if prev_lifecycle != Lifecycle::Background {
+                self.stop_live_poll();
+                self.exit_agent_terminal_only();
+                self.detach_all_events();
+            }
+            return;
+        }
+        if lifecycle != Lifecycle::Active {
+            return;
+        }
+        if !online {
+            self.detach_all_events();
+            return;
+        }
+        let route_changed = prev_online
+            && prev_kind != NetworkKind::Unknown
+            && kind != NetworkKind::Unknown
+            && prev_kind != kind;
+        let restored = !prev_online && online;
+        let foreground = prev_lifecycle != Lifecycle::Active;
+        let woke = wake != prev_wake;
+        if route_changed || restored {
+            self.reconnect_all_after_network_change();
+        } else if foreground || woke {
+            self.revalidate_after_resume();
+        }
+        // Resuming from background while in Terminal mode should reattach.
+        if foreground {
+            if self.panel_mode.get_untracked() == PanelMode::Terminal {
+                self.reset_terminal_failure();
+                self.request_terminal_sync();
+            }
+            if (self.active_tab.get_untracked() == MobileTab::Agent || self.agent_always_visible())
+                && let Some(agent) = self.active_agent.get_untracked()
+                && agent.is_live
+            {
+                self.start_live_poll(&agent.id);
+            }
+        }
+    }
+
+    fn detach_all_events(&self) {
+        self.event_versions.borrow_mut().clear();
+        self.event_loss_handled.borrow_mut().clear();
+        self.event_retry_at.borrow_mut().clear();
+        self.event_attach_attempts.borrow_mut().clear();
+        if let Some(core) = core_io::core() {
+            for host in self.host_epochs.borrow().keys().cloned().collect::<Vec<_>>() {
+                core.events_detach(Some(&host));
+            }
+        }
+    }
+
+    fn reconnect_all_after_network_change(&self) {
+        let hosts: Vec<String> = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .filter(|m| m.saved && !self.auto_paused.borrow().contains(&m.id))
+            .map(|m| m.id)
+            .collect();
+        if hosts.is_empty() {
+            return;
+        }
+        for id in &hosts {
+            self.bump_host_epoch(id);
+            self.event_versions.borrow_mut().remove(id);
+            self.event_loss_handled.borrow_mut().remove(id);
+            self.event_retry_at.borrow_mut().remove(id);
+            self.event_attach_attempts.borrow_mut().remove(id);
+            self.reset_reconnect(id);
+            if self.terminal_host_active(id) {
+                self.close_terminal_session();
+                if self.panel_mode.get_untracked() == PanelMode::Terminal {
+                    self.terminal_status.set(TerminalStatus::Connecting);
+                }
+            }
+        }
+        self.machines.update(|list| {
+            for m in list.iter_mut() {
+                if hosts.contains(&m.id) {
+                    m.online = false;
+                    m.connecting = false;
+                    m.active_agents = 0;
+                    m.latency_ms = None;
+                    m.last_error = Some("网络已切换，正在重连…".to_owned());
+                }
+            }
+        });
+        for id in &hosts {
+            self.mark_host_sessions_stale(id, true);
+        }
+        self.mark_cache_dirty();
+        for id in hosts {
+            self.connect_and_sync_host_inner(&id, false);
+        }
+    }
+
+    fn start_event_stream(&self, host_id: &str, epoch: u64) {
+        if !self.runtime_available || self.app_lifecycle.get() != Lifecycle::Active {
+            return;
+        }
+        if !self.epoch_is_current(host_id, epoch) || !self.network_online.get() {
+            return;
+        }
+        if self
+            .event_retry_at
+            .borrow()
+            .get(host_id)
+            .is_some_and(|at| Instant::now() < *at)
+        {
+            return;
+        }
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        if let Some(session) = core.events_session(Some(host_id)) {
+            if !session.is_closed() {
+                return;
+            }
+            core.events_detach(Some(host_id));
+        }
+        if !self
+            .events_attach_inflight
+            .borrow_mut()
+            .insert(host_id.to_owned())
+        {
+            return;
+        }
+        let host_work = host_id.to_owned();
+        let host_apply = host_id.to_owned();
+        let st = self.clone();
+        self.spawn_app(async move {
+            let res = blocking(move || core.events_attach(Some(&host_work))).await;
+            let res = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(format!("事件流连接任务失败：{err}")),
+            };
+            st.events_attach_inflight
+                .borrow_mut()
+                .remove(&host_apply);
+            if !st.epoch_is_current(&host_apply, epoch)
+                || st.app_lifecycle.get() != Lifecycle::Active
+            {
+                if let Ok(session) = res {
+                    session.detach();
+                }
+                return;
+            }
+            match res {
+                Ok(session) => {
+                    st.event_retry_at.borrow_mut().remove(&host_apply);
+                    st.event_attach_attempts.borrow_mut().remove(&host_apply);
+                    st.apply_event_session(&host_apply, &session);
+                }
+                Err(err) => {
+                    if is_connection_lost_error(&err) {
+                        st.handle_host_transport_loss(&host_apply, &err, false);
+                    } else {
+                        let attempt = {
+                            let mut attempts = st.event_attach_attempts.borrow_mut();
+                            let entry = attempts.entry(host_apply.clone()).or_insert(0);
+                            let attempt = *entry;
+                            *entry = entry.saturating_add(1);
+                            attempt
+                        };
+                        let delay = Duration::from_millis(
+                            (1_000u64.saturating_mul(1u64 << attempt.min(5))).min(30_000),
+                        );
+                        st.event_retry_at
+                            .borrow_mut()
+                            .insert(host_apply, Instant::now() + delay);
+                    }
+                }
+            }
+        });
+    }
+
+    fn apply_event_session(&self, host_id: &str, session: &MobileEventSession) {
+        let version = session.version();
+        if !self.epoch_is_current(host_id, self.host_epoch(host_id)) {
+            return;
+        }
+        let machine_name = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .find(|m| m.id == host_id)
+            .map(|m| m.name)
+            .unwrap_or_else(|| host_id.to_owned());
+        let terminals = session.live_terminals();
+        let live_addresses: HashSet<String> = terminals
+            .iter()
+            .filter_map(|record| record["address"].as_str().map(str::to_owned))
+            .collect();
+        let list = serde_json::json!({ "terminals": terminals });
+        let incoming = core_io::map_hc_terminal_list(host_id, &machine_name, &list);
+        let count = incoming.len() as u32;
+        self.agents.update(|list| {
+            let existing = std::mem::take(list);
+            *list = core_io::merge_live_sessions(existing, host_id, &machine_name, incoming);
+        });
+        self.machines.update(|list| {
+            for m in list.iter_mut() {
+                if m.id == host_id && !m.connecting {
+                    m.online = true;
+                    m.active_agents = count;
+                    if m.last_error
+                        .as_deref()
+                        .is_some_and(|err| {
+                            err.starts_with("连接已断开")
+                                || err.starts_with("已连接但同步中断")
+                                || err.starts_with("网络已切换")
+                        })
+                    {
+                        m.last_error = None;
+                    }
+                    m.last_seen = "在线".to_owned();
+                }
+            }
+        });
+        self.mark_host_sessions_stale(host_id, false);
+        self.reset_reconnect(host_id);
+        self.last_sync
+            .borrow_mut()
+            .insert(host_id.to_owned(), Instant::now());
+        self.event_versions
+            .borrow_mut()
+            .insert(host_id.to_owned(), version);
+        self.mark_cache_dirty();
+        if let Some((target_host, address)) = self.terminal_target.borrow().clone()
+            && target_host == host_id
+            && !live_addresses.contains(&address)
+        {
+            self.close_terminal_session();
+            self.terminal_status
+                .set(TerminalStatus::Ended("ended".to_owned()));
+        }
+    }
+
+    fn poll_event_streams(&self) {
+        if self.app_lifecycle.get() != Lifecycle::Active || !self.network_online.get() {
+            return;
+        }
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let hosts: Vec<String> = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .filter(|m| {
+                m.saved
+                    && m.online
+                    && !m.connecting
+                    && !self.auto_paused.borrow().contains(&m.id)
+            })
+            .map(|m| m.id)
+            .collect();
+        for host in hosts {
+            let Some(session) = core.events_session(Some(&host)) else {
+                if !self.events_attach_inflight.borrow().contains(&host) {
+                    let epoch = self.host_epoch(&host);
+                    self.start_event_stream(&host, epoch);
+                }
+                continue;
+            };
+            match session.state() {
+                EventStreamState::Open => {
+                    let version = session.version();
+                    let applied = self
+                        .event_versions
+                        .borrow()
+                        .get(&host)
+                        .copied()
+                        .unwrap_or(0);
+                    if version != applied {
+                        self.apply_event_session(&host, &session);
+                    }
+                }
+                EventStreamState::Detached => {
+                    core.events_detach(Some(&host));
+                    let epoch = self.host_epoch(&host);
+                    self.start_event_stream(&host, epoch);
+                }
+                EventStreamState::Lost | EventStreamState::Closed { .. } => {
+                    let epoch = self.host_epoch(&host);
+                    if self.event_loss_handled.borrow().get(&host).copied() == Some(epoch) {
+                        continue;
+                    }
+                    self.event_loss_handled
+                        .borrow_mut()
+                        .insert(host.clone(), epoch);
+                    let reason = match session.state() {
+                        EventStreamState::Lost => "连接中断".to_owned(),
+                        EventStreamState::Closed { reason } => reason,
+                        _ => String::new(),
+                    };
+                    self.handle_host_transport_loss(
+                        &host,
+                        &format!("事件流中断：{reason}"),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn start_event_poll(&self) {
+        if !self.runtime_available {
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            loop {
+                timer(Duration::from_millis(150)).await;
+                st.poll_event_streams();
+            }
+        });
+    }
+
     /// Run once per app process: after the first frame, auto-connect all saved
-    /// hosts and start the background session refresh loop. Guarded so repeated
-    /// component renders never spawn duplicate loops.
+    /// hosts and start the background session refresh loop. Guarded per
+    /// AppState so a recreated view still starts its connection lifecycle.
     pub fn bootstrap_startup(&self) {
-        static STARTED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self.bootstrap_started.replace(true) {
             return;
         }
         let st = self.clone();
         self.spawn_app(async move {
             timer(Duration::from_millis(120)).await;
             st.auto_connect_saved_hosts();
+            st.start_event_poll();
             st.start_live_session_sync();
         });
     }
@@ -2405,7 +4424,7 @@ impl AppState {
     /// without requiring a manual tap. Already-online or in-flight hosts are
     /// skipped, so this is safe to call repeatedly.
     pub fn auto_connect_saved_hosts(&self) {
-        if !self.core_status.core_available {
+        if !self.core_status.core_available || !self.network_online.get() {
             return;
         }
         let Some(core) = core_io::core() else {
@@ -2427,12 +4446,63 @@ impl AppState {
             {
                 continue;
             }
-            self.connect_and_sync_host(id);
+            if self.auto_paused.borrow().contains(id) {
+                continue;
+            }
+            self.connect_and_sync_host_inner(id, false);
         }
     }
 
-    /// Keep online hosts' session lists fresh in the background so terminals
-    /// opened from the desktop app appear in the Inbox without manual refresh.
+    /// One supervisor tick: reconnect offline hosts when their backoff is due
+    /// and refresh online hosts' session lists on a cadence.
+    fn supervisor_tick(&self) {
+        if !self.network_online.get() || self.app_lifecycle.get() == Lifecycle::Background {
+            return;
+        }
+        let machines = self.machines.get_untracked();
+        let now = Instant::now();
+        let mut to_sync: Vec<String> = Vec::new();
+        let mut to_connect: Vec<String> = Vec::new();
+        {
+            let paused = self.auto_paused.borrow();
+            let retry = self.retry_at.borrow();
+            let last_sync = self.last_sync.borrow();
+            let inflight = self.sync_inflight.borrow();
+            for m in &machines {
+                if !m.saved || m.connecting {
+                    continue;
+                }
+                if m.tofu_mismatch.is_some() || paused.contains(&m.id) {
+                    continue;
+                }
+                if m.online {
+                    // Events drive live updates; this is only a slow safety
+                    // reconciliation in case the event stream fell behind.
+                    let due = last_sync
+                        .get(&m.id)
+                        .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60));
+                    if due && !inflight.contains(&m.id) {
+                        to_sync.push(m.id.clone());
+                    }
+                } else if self.core_status.core_available {
+                    let due = retry.get(&m.id).is_none_or(|at| now >= *at);
+                    if due {
+                        to_connect.push(m.id.clone());
+                    }
+                }
+            }
+        }
+        for id in to_sync {
+            self.sync_host_sessions_impl(&id, false);
+        }
+        for id in to_connect {
+            self.connect_and_sync_host_inner(&id, false);
+        }
+    }
+
+    /// Background supervisor: keeps online hosts' session lists fresh and
+    /// automatically reconnects offline hosts with exponential backoff. Also
+    /// flushes the debounced local session cache.
     pub fn start_live_session_sync(&self) {
         if !self.runtime_available {
             return;
@@ -2440,16 +4510,83 @@ impl AppState {
         let st = self.clone();
         self.spawn_app(async move {
             loop {
-                timer(Duration::from_secs(10)).await;
-                let ids: Vec<String> = st
-                    .machines
-                    .get_untracked()
-                    .into_iter()
-                    .filter(|m| m.saved && m.online && !m.connecting)
-                    .map(|m| m.id)
-                    .collect();
-                for id in ids {
-                    st.sync_host_sessions_impl(&id, false);
+                timer(Duration::from_secs(1)).await;
+                st.supervisor_tick();
+                let Some(dir) = st.data_dir.clone() else {
+                    st.cache_index_dirty.set(false);
+                    st.dirty_sessions.borrow_mut().clear();
+                    continue;
+                };
+                let should_flush = {
+                    let last = st.cache_last_save.borrow();
+                    (st.cache_index_dirty.get() || !st.dirty_sessions.borrow().is_empty())
+                        && last.elapsed() >= Duration::from_secs(2)
+                };
+                if !should_flush {
+                    continue;
+                }
+                *st.cache_last_save.borrow_mut() = Instant::now();
+                let save_index = st.cache_index_dirty.get();
+                if save_index {
+                    st.cache_index_dirty.set(false);
+                }
+                // Only clone the sessions that actually changed since the last
+                // flush; the metadata index uses chat-free clones.
+                let dirty_ids: Vec<String> = st.dirty_sessions.borrow_mut().drain().collect();
+                let dirty_set: HashSet<String> = dirty_ids.iter().cloned().collect();
+                let machines = if save_index {
+                    Some(st.machines.get_untracked())
+                } else {
+                    None
+                };
+                let index_sessions = if save_index {
+                    Some(st.agents.with_untracked(|list| {
+                        list.iter()
+                            .map(AgentSession::metadata_clone)
+                            .collect::<Vec<_>>()
+                    }))
+                } else {
+                    None
+                };
+                // Sessions whose lazy cache blob has not been loaded yet must
+                // not be written (that would overwrite cached history with only
+                // the freshly-tail'd items); defer them until hydration.
+                let mut deferred_ids: Vec<String> = Vec::new();
+                let session_snapshots: Vec<AgentSession> = if dirty_set.is_empty() {
+                    Vec::new()
+                } else {
+                    st.agents.with_untracked(|list| {
+                        let mut out = Vec::new();
+                        for agent in list.iter().filter(|agent| dirty_set.contains(&agent.id)) {
+                            if agent.is_live && !agent.cache_hydrated {
+                                deferred_ids.push(agent.id.clone());
+                            } else {
+                                out.push(agent.clone());
+                            }
+                        }
+                        out
+                    })
+                };
+                let dirty_ids_for_retry = dirty_ids;
+                let result = blocking(move || -> Result<(), String> {
+                    if let (Some(machines), Some(sessions)) = (machines, index_sessions) {
+                        cache::save_index(&dir, &machines, &sessions)?;
+                    }
+                    for session in &session_snapshots {
+                        cache::save_session_blob(&dir, session)?;
+                    }
+                    Ok(())
+                })
+                .await;
+                if result.is_err() {
+                    if save_index {
+                        st.cache_index_dirty.set(true);
+                    }
+                    st.dirty_sessions
+                        .borrow_mut()
+                        .extend(dirty_ids_for_retry);
+                } else if !deferred_ids.is_empty() {
+                    st.dirty_sessions.borrow_mut().extend(deferred_ids);
                 }
             }
         });
@@ -2487,6 +4624,17 @@ impl AppState {
             }
             return;
         };
+        if !self
+            .sync_inflight
+            .borrow_mut()
+            .insert(host_id.to_owned())
+        {
+            return;
+        }
+        self.last_sync
+            .borrow_mut()
+            .insert(host_id.to_owned(), Instant::now());
+        let epoch = self.host_epoch(host_id);
         let machine_name = self
             .machines
             .get_untracked()
@@ -2499,63 +4647,82 @@ impl AppState {
         let host_for_work = host_owned.clone();
         let work = move || sync_sessions_blocking(&core, &host_for_work, &name_for_work);
         let host_for_apply = host_owned;
+        let host_for_cleanup = host_for_apply.clone();
         let name_for_apply = machine_name;
-        self.run_background(work, move |st, result| match result {
-            Ok(sessions) => {
-                let count = sessions.len() as u32;
-                st.machines.update(|list| {
-                    for m in list.iter_mut() {
-                        if m.id == host_for_apply {
-                            m.online = true;
-                            m.active_agents = count;
-                            m.last_error = None;
-                            m.last_seen = "在线".to_owned();
-                        }
-                    }
-                });
-                st.agents.update(|list| {
-                    let existing = std::mem::take(list);
-                    *list = core_io::merge_live_sessions(
-                        existing,
-                        &host_for_apply,
-                        &name_for_apply,
-                        sessions,
-                    );
-                });
-                if announce {
-                    st.show_toast(format!(
-                        "已刷新 {name_for_apply} · {count} 个会话"
-                    ));
-                }
+        self.run_background_guarded(
+            work,
+            move |st| {
+                st.sync_inflight.borrow_mut().remove(&host_for_cleanup);
+            },
+            move |st, result| {
+            st.sync_inflight.borrow_mut().remove(&host_for_apply);
+            if !st.epoch_is_current(&host_for_apply, epoch) {
+                return;
             }
-            Err(err) => {
-                let disconnected = err.contains("no active SSH connection")
-                    || err.contains("connection is closed")
-                    || err.contains("connection closed");
-                st.machines.update(|list| {
-                    for m in list.iter_mut() {
-                        if m.id == host_for_apply {
-                            m.last_error = Some(err.clone());
-                            if disconnected {
-                                m.online = false;
-                                m.latency_ms = None;
-                                m.active_agents = 0;
+            let machine_exists = st
+                .machines
+                .get_untracked()
+                .iter()
+                .any(|m| m.id == host_for_apply);
+            if !machine_exists {
+                return;
+            }
+            match result {
+                Ok(sessions) => {
+                    let count = sessions.len() as u32;
+                    st.machines.update(|list| {
+                        for m in list.iter_mut() {
+                            if m.id == host_for_apply {
+                                m.online = true;
+                                m.connecting = false;
+                                m.active_agents = count;
+                                m.last_error = None;
+                                m.last_seen = "在线".to_owned();
                             }
                         }
-                    }
-                });
-                if disconnected {
-                    st.remove_live_sessions_for_host(&host_for_apply);
+                    });
+                    st.agents.update(|list| {
+                        let existing = std::mem::take(list);
+                        *list = core_io::merge_live_sessions(
+                            existing,
+                            &host_for_apply,
+                            &name_for_apply,
+                            sessions,
+                        );
+                    });
+                    st.mark_host_sessions_stale(&host_for_apply, false);
+                    st.reset_reconnect(&host_for_apply);
+                    st.last_sync
+                        .borrow_mut()
+                        .insert(host_for_apply.clone(), Instant::now());
+                    st.mark_cache_dirty();
+                    st.start_event_stream(&host_for_apply, epoch);
                     if announce {
                         st.show_toast(format!(
-                            "主机 {name_for_apply} 连接已断开：{err}"
+                            "已刷新 {name_for_apply} · {count} 个会话"
                         ));
                     }
-                } else if announce {
-                    st.show_toast(format!("同步 {name_for_apply} 失败：{err}"));
+                }
+                Err(err) => {
+                    if is_connection_lost_error(&err) {
+                        st.handle_host_transport_loss(&host_for_apply, &err, announce);
+                    } else {
+                        st.machines.update(|list| {
+                            for m in list.iter_mut() {
+                                if m.id == host_for_apply {
+                                    m.last_error = Some(err.clone());
+                                }
+                            }
+                        });
+                        st.mark_cache_dirty();
+                        if announce {
+                            st.show_toast(format!("同步 {name_for_apply} 失败：{err}"));
+                        }
+                    }
                 }
             }
-        });
+            },
+        );
     }
 
     /// Connected persisted hosts eligible for creating new remote sessions.
@@ -2627,8 +4794,16 @@ impl AppState {
         self.agents_probing_host.set(Some(host_id.to_owned()));
         let host_work = host_id.to_owned();
         let host_apply = host_id.to_owned();
+        let host_cleanup = host_id.to_owned();
         let work = move || core.probe_agents(Some(&host_work));
-        self.run_background(work, move |st, res| {
+        self.run_background_guarded(
+            work,
+            move |st| {
+                if st.agents_probing_host.get_untracked().as_deref() == Some(host_cleanup.as_str()) {
+                    st.agents_probing_host.set(None);
+                }
+            },
+            move |st, res| {
             if st.agents_probing_host.get_untracked().as_deref() == Some(host_apply.as_str()) {
                 st.agents_probing_host.set(None);
             }
@@ -2647,7 +4822,8 @@ impl AppState {
                     });
                 }
             }
-        });
+            },
+        );
     }
 
     /// Fetch `hc` `templates.list` for `host_id`.
@@ -3192,6 +5368,7 @@ mod tests {
                 INITIAL_PUBKEY.to_owned(),
                 "SHA256:test".to_owned(),
                 false,
+                None,
             )
         });
         assert!(s.machines.get_untracked().is_empty());
@@ -3238,6 +5415,8 @@ mod tests {
             };
             s.apply_live_refresh(LiveRefreshResult {
                 agent_id: id.clone(),
+                host_id: "vps".into(),
+                host_epoch: 0,
                 transcript_path: Some("/tmp/s.jsonl".into()),
                 tail: Some(TranscriptTailResult {
                     items: Vec::new(),
@@ -3246,7 +5425,7 @@ mod tests {
                     source: TranscriptSource::Claude,
                     context_usage: Some(usage.clone()),
                 }),
-                transcript_failed: false,
+                transcript_failure: None,
                 terminal_text: None,
                 terminal_err: None,
             });
@@ -3258,6 +5437,8 @@ mod tests {
             // Incremental poll without a new usage line keeps the last reading.
             s.apply_live_refresh(LiveRefreshResult {
                 agent_id: id.clone(),
+                host_id: "vps".into(),
+                host_epoch: 0,
                 transcript_path: Some("/tmp/s.jsonl".into()),
                 tail: Some(TranscriptTailResult {
                     items: Vec::new(),
@@ -3266,7 +5447,7 @@ mod tests {
                     source: TranscriptSource::Claude,
                     context_usage: None,
                 }),
-                transcript_failed: false,
+                transcript_failure: None,
                 terminal_text: None,
                 terminal_err: None,
             });
@@ -3278,6 +5459,8 @@ mod tests {
             // Truncated/rotated log clears stale context usage.
             s.apply_live_refresh(LiveRefreshResult {
                 agent_id: id.clone(),
+                host_id: "vps".into(),
+                host_epoch: 0,
                 transcript_path: Some("/tmp/s.jsonl".into()),
                 tail: Some(TranscriptTailResult {
                     items: Vec::new(),
@@ -3286,7 +5469,7 @@ mod tests {
                     source: TranscriptSource::Claude,
                     context_usage: None,
                 }),
-                transcript_failed: false,
+                transcript_failure: None,
                 terminal_text: None,
                 terminal_err: None,
             });
@@ -3354,20 +5537,49 @@ mod tests {
             size_bytes: 10,
         };
         assert_eq!(
-            pick_transcript_candidate(&[wrong.clone(), own.clone()], Some("pi"))
+            pick_transcript_candidate(&[wrong.clone(), own.clone()], Some("pi"), None)
                 .map(|c| c.path.as_str()),
             Some(own.path.as_str())
         );
         // A new session with no file of its own must not borrow another
         // directory's recent transcript.
-        assert!(pick_transcript_candidate(&[wrong.clone()], Some("pi")).is_none());
+        assert!(pick_transcript_candidate(&[wrong.clone()], Some("pi"), None).is_none());
+        // A session started after an old same-cwd file must wait for its own
+        // transcript instead of attaching the older conversation.
+        assert!(pick_transcript_candidate(
+            &[own.clone()],
+            Some("pi"),
+            Some(10_000_000)
+        )
+        .is_none());
+        // A fresh same-cwd file created around session start is accepted.
+        assert_eq!(
+            pick_transcript_candidate(&[own.clone()], Some("pi"), Some(1_500))
+                .map(|c| c.path.as_str()),
+            Some(own.path.as_str())
+        );
+        // OpenCode cmdline candidates (Linux `/proc` scan) are strong matches
+        // even though their reason does not contain "session cwd matches".
+        let opencode_cmdline = TranscriptCandidate {
+            path: "opencode-db:///home/u/.local/share/opencode/opencode.db#ses_1".into(),
+            source: TranscriptSource::OpenCode,
+            mtime_ms: None,
+            score: 1000,
+            reason: "opencode cmdline -s ses_1 on pid 42".into(),
+            size_bytes: 100,
+        };
+        assert_eq!(
+            pick_transcript_candidate(&[opencode_cmdline.clone()], Some("opencode"), None)
+                .map(|c| c.path.as_str()),
+            Some(opencode_cmdline.path.as_str())
+        );
         // Non-cwd-scoped sources (antigravity) still fall back normally.
         let agy = TranscriptCandidate {
             source: TranscriptSource::Antigravity,
             ..wrong
         };
         assert_eq!(
-            pick_transcript_candidate(&[agy.clone()], Some("antigravity"))
+            pick_transcript_candidate(&[agy.clone()], Some("antigravity"), None)
                 .map(|c| c.path.as_str()),
             Some(agy.path.as_str())
         );
@@ -3536,5 +5748,464 @@ mod tests {
             live_target(&live[0]),
             Some(("vps".to_owned(), "t1".to_owned()))
         );
+    }
+
+    fn seed_online_live_session(s: &AppState, host_id: &str, agent_id: &str) {
+        s.motion_mode.set(MotionMode::Off);
+        let mut machine = s.machines.get_untracked().into_iter().next().unwrap();
+        machine.id = host_id.to_owned();
+        machine.saved = true;
+        machine.online = true;
+        machine.connecting = false;
+        s.machines.set(vec![machine]);
+        let mut agent = s.agents.get_untracked().into_iter().next().unwrap();
+        agent.id = agent_id.to_owned();
+        agent.is_live = true;
+        agent.machine_id = Some(host_id.to_owned());
+        agent.terminal_address = Some("t1".into());
+        agent.transcript_path = Some("/tmp/s.jsonl".into());
+        agent.transcript_cursor = Some(TranscriptCursor::new("/tmp/s.jsonl"));
+        agent.transcript_status = TranscriptStatus::Found;
+        agent.transcript_checked = true;
+        agent.stale = false;
+        agent.chat = vec![ChatItem::Assistant {
+            id: "a1".into(),
+            text: "cached".into(),
+        }];
+        s.agents.set(vec![agent]);
+    }
+
+    #[test]
+    fn transport_failure_keeps_cached_session_and_schedules_reconnect() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: 0,
+                transcript_path: None,
+                tail: None,
+                transcript_failure: Some(TranscriptFailure::Transport(
+                    "hc RPC `transcript.tail` timed out".into(),
+                )),
+                terminal_text: None,
+                terminal_err: None,
+            });
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == agent_id)
+                .expect("cached session must survive transport loss");
+            assert_eq!(agent.transcript_path.as_deref(), Some("/tmp/s.jsonl"));
+            assert!(agent.transcript_cursor.is_some());
+            assert_eq!(agent.chat.len(), 1);
+            assert!(agent.stale);
+            assert!(matches!(
+                agent.transcript_status,
+                TranscriptStatus::TransportLost(_)
+            ));
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(!machine.online);
+            assert!(s.retry_at.borrow().contains_key(host_id));
+        });
+    }
+
+    #[test]
+    fn connect_failure_keeps_sessions_as_stale_cache_and_backs_off() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.apply_connect_result(
+                host_id,
+                "VPS",
+                0,
+                ConnectResult::Failed("SSH handshake timed out".into()),
+                false,
+            );
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == agent_id)
+                .expect("cached session must survive connect failure");
+            assert!(agent.stale);
+            assert_eq!(agent.chat.len(), 1);
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(!machine.online);
+            assert!(s.retry_at.borrow().contains_key(host_id));
+            assert!(!s.auto_paused.borrow().contains(host_id));
+
+            // A permanent auth rejection pauses auto-retries but keeps cache.
+            s.machines.update(|list| {
+                for m in list.iter_mut() {
+                    m.online = true;
+                }
+            });
+            s.apply_connect_result(
+                host_id,
+                "VPS",
+                0,
+                ConnectResult::Failed(
+                    "SSH publickey authentication rejected; authorize the device public key on the remote host"
+                        .into(),
+                ),
+                false,
+            );
+            assert!(s.auto_paused.borrow().contains(host_id));
+            assert!(s
+                .agents
+                .get_untracked()
+                .iter()
+                .any(|a| a.id == agent_id && a.stale));
+        });
+    }
+
+    #[test]
+    fn transcript_no_match_reports_waiting_and_preserves_chat() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            // Simulate a brand-new session whose .jsonl does not exist yet.
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    a.transcript_path = None;
+                    a.transcript_cursor = None;
+                    a.transcript_status = TranscriptStatus::Pending;
+                    a.transcript_checked = false;
+                }
+            });
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: 0,
+                transcript_path: None,
+                tail: None,
+                transcript_failure: Some(TranscriptFailure::NoMatch),
+                terminal_text: None,
+                terminal_err: None,
+            });
+            let agent = s.agents.get_untracked().into_iter().next().unwrap();
+            assert_eq!(agent.transcript_status, TranscriptStatus::Waiting);
+            assert!(agent.transcript_checked);
+            assert_eq!(agent.chat.len(), 1);
+            assert!(!agent.stale);
+        });
+    }
+
+    #[test]
+    fn build_restores_cached_sessions_as_stale_while_host_is_offline() {
+        let dir = std::env::temp_dir().join(format!(
+            "yard-mobile-state-cache-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Build a cache file with one saved host and one live session.
+        let mut machine = initial_machines().into_iter().next().unwrap();
+        machine.id = "vps".into();
+        machine.saved = true;
+        machine.online = true;
+        let mut agents = initial_agents();
+        agents[0].is_live = true;
+        agents[0].machine_id = Some("vps".into());
+        agents[0].terminal_address = Some("t1".into());
+        agents[0].chat = vec![ChatItem::Assistant {
+            id: "cached".into(),
+            text: "hello".into(),
+        }];
+        agents[0].terminal = vec![TermLine {
+            text: "cached terminal".into(),
+            tone: TermTone::Muted,
+        }];
+        let cached_id = agents[0].id.clone();
+        cache::save_index(&dir, &[machine.clone()], &agents).expect("save index");
+        cache::save_session_blob(&dir, &agents[0]).expect("save session blob");
+
+        let core = MobileCore::in_memory().expect("in-memory core");
+        core.hosts_add(HostConfig::new("vps", "VPS", "vps.example.com", 22, "root"))
+            .expect("add host");
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (_owner, s) = create_root(|| {
+            let status = CoreStatus {
+                core_available: true,
+                persistent: false,
+                key_path: None,
+                storage_label: "test".into(),
+                init_error: None,
+            };
+            AppState::build(
+                Some(&core),
+                status,
+                INITIAL_PUBKEY.to_owned(),
+                "SHA256:test".to_owned(),
+                false,
+                Some(dir.clone()),
+            )
+        });
+        let machines = s.machines.get_untracked();
+        assert_eq!(machines.len(), 1);
+        assert!(!machines[0].online);
+        assert_eq!(machines[0].hc_version, "0.1.23");
+        assert!(machines[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("缓存")));
+        let restored = s.agents.get_untracked();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].stale);
+        assert!(restored[0].is_live);
+        assert_eq!(restored[0].id, cached_id);
+        // Startup only reads the small index; chat/terminal stay empty until
+        // the session is opened and its blob is lazy-loaded.
+        assert!(restored[0].chat.is_empty());
+        assert!(restored[0].terminal.is_empty());
+        assert!(!restored[0].cache_hydrated);
+        s.hydrate_cached_session(&cached_id);
+        let hydrated = s.agents.get_untracked();
+        assert!(hydrated[0].cache_hydrated);
+        assert_eq!(hydrated[0].chat.len(), 1);
+        assert_eq!(hydrated[0].chat[0].id(), "cached");
+        assert_eq!(hydrated[0].terminal.len(), 1);
+        assert_eq!(hydrated[0].terminal[0].text, "cached terminal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_cached_chat_orders_cache_first_and_keeps_newer_versions() {
+        let cached = vec![
+            ChatItem::User {
+                id: "u1".into(),
+                text: "old".into(),
+                time: "10:00".into(),
+            },
+            ChatItem::Assistant {
+                id: "a1".into(),
+                text: "streaming".into(),
+            },
+        ];
+        let current = vec![
+            ChatItem::Assistant {
+                id: "a1".into(),
+                text: "streaming final".into(),
+            },
+            ChatItem::User {
+                id: "u2".into(),
+                text: "new".into(),
+                time: "10:01".into(),
+            },
+        ];
+        let merged = merge_cached_chat(cached, &current);
+        let ids: Vec<&str> = merged.iter().map(ChatItem::id).collect();
+        assert_eq!(ids, vec!["u1", "a1", "u2"]);
+        assert!(matches!(
+            &merged[1],
+            ChatItem::Assistant { text, .. } if text == "streaming final"
+        ));
+    }
+
+    #[test]
+    fn live_refresh_marks_only_changed_session_and_metadata_dirty() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    a.cache_hydrated = true;
+                }
+            });
+            s.dirty_sessions.borrow_mut().clear();
+            s.cache_index_dirty.set(false);
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: 0,
+                transcript_path: Some("/tmp/s.jsonl".into()),
+                tail: Some(TranscriptTailResult {
+                    items: vec![yard_core::ChatItem {
+                        id: "new-item".into(),
+                        seq: 2,
+                        ts_ms: Some(1_000),
+                        kind: yard_core::ChatItemKind::AssistantText {
+                            markdown: "hi".into(),
+                            streaming: false,
+                        },
+                    }],
+                    cursor: {
+                        let mut cursor = TranscriptCursor::new("/tmp/s.jsonl");
+                        cursor.next_seq = 2;
+                        cursor
+                    },
+                    truncated_reset: false,
+                    source: yard_core::TranscriptSource::Claude,
+                    context_usage: None,
+                }),
+                transcript_failure: None,
+                terminal_text: None,
+                terminal_err: None,
+            });
+            assert!(s.dirty_sessions.borrow().contains(agent_id));
+            assert!(s.cache_index_dirty.get());
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == agent_id)
+                .unwrap();
+            assert_eq!(agent.chat.len(), 2);
+        });
+    }
+
+    #[test]
+    fn stale_cached_session_is_read_only() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.machines.update(|list| {
+                for m in list.iter_mut() {
+                    m.online = false;
+                }
+            });
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    a.stale = true;
+                }
+            });
+            s.active_agent_id.set(agent_id.to_owned());
+            s.send_message("should not send");
+            let agent = s.agents.get_untracked().into_iter().next().unwrap();
+            assert_eq!(agent.chat.len(), 1);
+            assert!(s.toast_msg.get_untracked().is_some());
+        });
+    }
+
+    #[test]
+    fn terminal_latches_map_ctrl_and_alt_bytes() {
+        assert_eq!(apply_terminal_latches(b"c", true, false), vec![0x03]);
+        assert_eq!(apply_terminal_latches(b"c", false, true), vec![0x1b, b'c']);
+        assert_eq!(
+            apply_terminal_latches(b"x", true, true),
+            vec![0x1b, 0x18]
+        );
+        assert_eq!(apply_terminal_latches(b"?", true, false), vec![0x7f]);
+        assert_eq!(apply_terminal_latches(b"1", true, false), b"1".to_vec());
+        assert_eq!(apply_terminal_latches(b"ls", false, false), b"ls".to_vec());
+    }
+
+    #[test]
+    fn stale_epoch_connect_and_refresh_results_are_ignored() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.machines.update(|list| {
+                for m in list.iter_mut() {
+                    m.online = false;
+                    m.connecting = true;
+                }
+            });
+            let old_epoch = s.host_epoch(host_id);
+            let new_epoch = s.bump_host_epoch(host_id);
+            s.apply_connect_result(
+                host_id,
+                "VPS",
+                old_epoch,
+                ConnectResult::Connected {
+                    latency_ms: 5,
+                    fingerprint: "fp".into(),
+                    connection_id: 1,
+                    sessions: Vec::new(),
+                    sync_error: None,
+                },
+                false,
+            );
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(!machine.online);
+            assert!(machine.connecting);
+
+            // A stale live refresh cannot mutate the session either.
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: old_epoch,
+                transcript_path: None,
+                tail: None,
+                transcript_failure: Some(TranscriptFailure::NoMatch),
+                terminal_text: None,
+                terminal_err: None,
+            });
+            let agent = s.agents.get_untracked().into_iter().next().unwrap();
+            assert_eq!(agent.transcript_status, TranscriptStatus::Found);
+
+            s.apply_connect_result(
+                host_id,
+                "VPS",
+                new_epoch,
+                ConnectResult::Connected {
+                    latency_ms: 5,
+                    fingerprint: "fp".into(),
+                    connection_id: 1,
+                    sessions: Vec::new(),
+                    sync_error: None,
+                },
+                false,
+            );
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(!machine.connecting);
+        });
+    }
+
+    #[test]
+    fn lifecycle_background_and_network_change_bump_epoch_and_go_offline() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.live_poll_gen.set(99);
+            s.apply_environment(Lifecycle::Background, true, NetworkKind::Wifi, 0);
+            assert_eq!(s.app_lifecycle.get(), Lifecycle::Background);
+            assert_ne!(s.live_poll_gen.get(), 99);
+            s.apply_environment(Lifecycle::Active, true, NetworkKind::Wifi, 0);
+            assert_eq!(s.app_lifecycle.get(), Lifecycle::Active);
+
+            let before = s.host_epoch(host_id);
+            s.apply_environment(Lifecycle::Active, true, NetworkKind::Cellular, 0);
+            assert!(s.host_epoch(host_id) > before);
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(!machine.online);
+            assert!(machine
+                .last_error
+                .as_deref()
+                .is_some_and(|err| err.contains("网络已切换")));
+            let agent = s.agents.get_untracked().into_iter().next().unwrap();
+            assert!(agent.stale);
+        });
+    }
+
+    #[test]
+    fn bracketed_paste_tracker_handles_split_sequences() {
+        let mut tracker = BracketedPasteTracker::default();
+        assert!(!tracker.enabled);
+        tracker.feed(b"output\x1b[?20");
+        assert!(!tracker.enabled);
+        tracker.feed(b"04h more");
+        assert!(tracker.enabled);
+        tracker.feed(b"tail\x1b[?2004l");
+        assert!(!tracker.enabled);
+        // State survives chunks that carry no new mode change.
+        tracker.feed(b"plain output");
+        assert!(!tracker.enabled);
+        tracker.feed(b"\x1b[?2004h");
+        tracker.feed(b"plain output");
+        assert!(tracker.enabled);
+        tracker.reset();
+        assert!(!tracker.enabled);
     }
 }

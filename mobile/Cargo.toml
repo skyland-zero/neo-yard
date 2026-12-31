@@ -3,7 +3,7 @@ exclude = ["rust"]
 
 [package]
 name = "yard-mobile"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2024"
 publish = false
 
@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.12.0", features = ["updater"] }
-nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.12.0", default-features = false }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.12.0", default-features = false, features = ["term"] }
 yard-mobile-core = { path = "rust" }
 yard-core = { path = "../crates/yard-core" }
 yard-hc = { path = "../crates/yard-hc" }
