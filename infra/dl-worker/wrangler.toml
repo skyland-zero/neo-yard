@@ -1,0 +1,11 @@
+name = "yard-dl"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = false
+
+routes = [
+  { pattern = "dl.skyland.bond", custom_domain = true },
+]
+
+[vars]
+GITHUB_REPO = "skyland-zero/neo-yard"

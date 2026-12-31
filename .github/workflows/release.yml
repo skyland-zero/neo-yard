@@ -1,0 +1,529 @@
+# Builds Neo Yard desktop packages, Android arm64-v8a APK, and standalone `yard-agent` binaries.
+# - Pushing a tag `vX.Y.Z` (matching Cargo.toml, nsh.json, mobile/Cargo.toml, and mobile/nsh.json)
+#   publishes a GitHub Release.
+# - Triggering `workflow_dispatch` builds artifacts without publishing a release.
+#   (`main` pushes are handled by lightweight `ci.yml` to avoid duplicate concurrent release runs.)
+#
+# Release assets use versionless names so `releases/latest/download/<asset>` stays stable:
+# - `neo-yard-windows-x86_64.zip`   (bundles `agents/yard-agent-*` beside the executable)
+# - `neo-yard-android-arm64-v8a.apk` (pure-Rust Android client, arm64-v8a)
+# - `yard-agent-linux-x86_64`        (static x86_64-unknown-linux-musl companion)
+# - `yard-agent-windows-x86_64.exe`
+# - `SHA256SUMS`
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never cancel an in-flight tag release; supersede repeated manual dispatches.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  NSH_VERSION: "v0.12.0"
+  ZIG_VERSION: "0.17.1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    name: Validate version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        run: |
+          set -euo pipefail
+          read -r cargo_ver nsh_ver mob_cargo_ver mob_nsh_ver agent_ver < <(python3 - <<'PY'
+          import json, tomllib
+          cargo_ver = tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]
+          nsh_ver = json.load(open("nsh.json", "r", encoding="utf-8"))["version"]
+          mob_cargo_ver = tomllib.load(open("mobile/Cargo.toml", "rb"))["package"]["version"]
+          mob_nsh_ver = json.load(open("mobile/nsh.json", "r", encoding="utf-8"))["version"]
+          agent_ver = tomllib.load(open("crates/yard-agent/Cargo.toml", "rb"))["package"]["version"]
+          print(cargo_ver, nsh_ver, mob_cargo_ver, mob_nsh_ver, agent_ver)
+          PY
+          )
+          if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
+            echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [ "$tag_ver" != "$cargo_ver" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME ($tag_ver) does not match Cargo.toml/nsh.json ($cargo_ver)"
+              exit 1
+            fi
+            version="$tag_ver"
+          else
+            version="$cargo_ver"
+          fi
+          core_ver="${version%%[-+]*}"
+          IFS=. read -r major minor patch <<< "$core_ver"
+          if ! [[ "${major:-}" =~ ^[0-9]+$ && "${minor:-}" =~ ^[0-9]+$ && "${patch:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Version must start with MAJOR.MINOR.PATCH, got: $version"
+            exit 1
+          fi
+          build="$(( major * 10000 + minor * 100 + patch ))"
+          prerelease="false"
+          case "$version" in
+            *-*) prerelease="true" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=$version build=$build prerelease=$prerelease (yard-agent=$agent_ver)"
+
+  agent-linux:
+    name: Build yard-agent (linux-x86_64)
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: agent-linux-x86_64
+          cache-targets: false
+          save-if: true
+          workspaces: crates
+
+      - name: Build yard-agent
+        env:
+          RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes"
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path crates/Cargo.toml -p yard-agent --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp crates/target/x86_64-unknown-linux-musl/release/yard-agent dist/yard-agent-linux-x86_64
+          ls -lh dist/yard-agent-linux-x86_64
+
+      - name: Smoke check static Linux binary
+        run: |
+          set -euo pipefail
+          file dist/yard-agent-linux-x86_64
+          if ldd dist/yard-agent-linux-x86_64 2>&1 | grep -Eq '=>|ld-linux'; then
+            ldd dist/yard-agent-linux-x86_64 || true
+            echo "::error::Expected static musl binary"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yard-agent-linux-x86_64
+          path: dist/yard-agent-linux-x86_64
+          if-no-files-found: error
+
+  ghostty-vt-win:
+    name: Build/cache libghostty-vt (windows-x86_64)
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ghostty-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/ghostty-vt
+          key: ghostty-vt-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('crates/vendor/ghostty-vt-sys/GHOSTTY.lock', 'crates/vendor/ghostty-vt-sys/build.rs') }}
+
+      - if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build libghostty-vt static library once
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: ""
+          GHOSTTY_VT_FROM_SOURCE: "1"
+          GHOSTTY_VT_CPU: baseline
+        run: |
+          set -euo pipefail
+          cargo build --release -p ghostty-vt-sys --message-format=json-render-diagnostics > ghostty-build.jsonl
+          python - <<'PY'
+          import json, pathlib, shutil, sys
+          out_dir = None
+          for line in pathlib.Path("ghostty-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
+              try:
+                  msg = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if msg.get("reason") == "build-script-executed" and "ghostty-vt-sys" in msg.get("package_id", ""):
+                  out_dir = msg.get("out_dir")
+          print("ghostty-vt-sys out_dir:", out_dir)
+          candidates = []
+          if out_dir:
+              candidates.extend(pathlib.Path(out_dir).rglob("ghostty-vt-static.lib"))
+          if not candidates:
+              for root in ("target", "crates/target"):
+                  p = pathlib.Path(root)
+                  if p.exists():
+                      candidates.extend(p.rglob("ghostty-vt-static.lib"))
+          lib = next((c for c in candidates if "zig-out" in c.parts), candidates[0] if candidates else None)
+          if not lib:
+              print("No ghostty-vt-static.lib found; searched out_dir:", out_dir, file=sys.stderr)
+              sys.exit(1)
+          print("Selected lib:", lib)
+          dst = pathlib.Path(".ci-cache/ghostty-vt")
+          dst.mkdir(parents=True, exist_ok=True)
+          for item in lib.parent.iterdir():
+              if item.is_file():
+                  shutil.copy2(item, dst / item.name)
+          print("Staged:", [p.name for p in dst.iterdir()])
+          PY
+          rm -f ghostty-build.jsonl
+          ls -lh .ci-cache/ghostty-vt/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghostty-vt-win-lib
+          path: .ci-cache/ghostty-vt/
+          if-no-files-found: error
+
+  test-desktop:
+    name: Unit tests (windows-x86_64)
+    needs: [validate, ghostty-vt-win]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-deps-nsh-${{ env.NSH_VERSION }}
+          cache-targets: false
+          save-if: true
+          workspaces: .
+
+      - name: Download prebuilt libghostty-vt
+        uses: actions/download-artifact@v4
+        with:
+          name: ghostty-vt-win-lib
+          path: .ci-cache/ghostty-vt
+
+      - name: Run library unit tests
+        run: |
+          set -euo pipefail
+          export GHOSTTY_VT_FROM_SOURCE=0
+          export GHOSTTY_VT_LIB_DIR="$(cygpath -w "$PWD/.ci-cache/ghostty-vt")"
+          cargo test --lib
+          sccache --show-stats || true
+
+  package:
+    name: Package desktop (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: [validate, agent-linux, ghostty-vt-win]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            arch: x86_64
+            asset: neo-yard-windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      ASSET: ${{ matrix.asset }}
+      APP_VERSION: ${{ needs.validate.outputs.version }}
+      APP_BUILD: ${{ needs.validate.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - id: nsh
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}-${{ matrix.arch }}-deps-nsh-${{ steps.nsh.outputs.cachekey }}
+          cache-targets: false
+          save-if: true
+          workspaces: |
+            .
+            crates
+
+      - id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/zig-out
+          key: tools-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('tools/build.zig', 'tools/**/*.zig', 'tools/common/*') }}
+
+      - name: Build native Windows tools (x86_64 baseline)
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd tools
+          zig build -Dtarget=x86_64-windows -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true --prefix zig-out
+          ls -lh zig-out/bin/
+
+      - name: Download prebuilt libghostty-vt
+        uses: actions/download-artifact@v4
+        with:
+          name: ghostty-vt-win-lib
+          path: .ci-cache/ghostty-vt
+
+      - name: Download Linux yard-agent binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yard-agent-linux-x86_64
+          path: agents
+
+      - name: Build Windows yard-agent inline
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path crates/Cargo.toml -p yard-agent --target x86_64-pc-windows-msvc
+          mkdir -p agents
+          cp crates/target/x86_64-pc-windows-msvc/release/yard-agent.exe agents/yard-agent-windows-x86_64.exe
+          ls -lh agents/
+
+      - name: Package installer and update archive
+        run: |
+          set -euo pipefail
+          export GHOSTTY_VT_FROM_SOURCE=0
+          export GHOSTTY_VT_LIB_DIR="$(cygpath -w "$PWD/.ci-cache/ghostty-vt")"
+          pwsh -NoProfile -File dev/package_release.ps1 -Version "$APP_VERSION" -Build "$APP_BUILD" -OutDir dist -SkipToolsBuild
+          cp agents/yard-agent-windows-x86_64.exe "dist/v${APP_VERSION}/yard-agent-windows-x86_64.exe"
+          ls -lh "dist/v${APP_VERSION}/"
+          sccache --show-stats || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/v${{ needs.validate.outputs.version }}/
+          if-no-files-found: error
+
+  android:
+    name: Package Android (arm64-v8a)
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      APP_VERSION: ${{ needs.validate.outputs.version }}
+      APP_BUILD: ${{ needs.validate.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - id: nsh
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+          components: android
+
+      - uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-arm64-v8a-deps-nsh-${{ steps.nsh.outputs.cachekey }}
+          cache-targets: false
+          save-if: true
+          workspaces: mobile
+
+      - name: Ensure Android SDK platform 36, build-tools, and NDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ]; then
+            echo "::error::ANDROID_HOME is not set on runner"
+            exit 1
+          fi
+          sdkmanager="$(ls "$sdk"/cmdline-tools/latest/bin/sdkmanager* | head -n 1)"
+          if [ ! -f "$sdk/platforms/android-36/android.jar" ] && [ ! -f "$sdk/platforms/android-36.0/android.jar" ]; then
+            yes | "$sdkmanager" "platforms;android-36" > /dev/null || true
+          fi
+          if [ ! -d "$sdk/build-tools" ] || [ -z "$(ls -A "$sdk/build-tools")" ]; then
+            yes | "$sdkmanager" "build-tools;35.0.1" > /dev/null || true
+          fi
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && { [ ! -d "$sdk/ndk" ] || [ -z "$(ls -A "$sdk/ndk")" ]; }; then
+            yes | "$sdkmanager" "ndk;27.2.12479018" > /dev/null || true
+          fi
+          ls -la "$sdk/platforms" "$sdk/build-tools"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-auto}"
+          ls -la "$sdk/ndk" || true
+
+      - name: Run mobile unit tests
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path mobile/Cargo.toml
+          cargo test --manifest-path mobile/rust/Cargo.toml
+
+      - name: Package Android APK (arm64-v8a)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-android-raw dist-android
+          args=(package mobile --target android --abi arm64-v8a --app-version "$APP_VERSION" --build "$APP_BUILD" -o dist-android-raw)
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$NSH_KEYSTORE_PASSWORD" ]; then
+            ks="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ks"
+            args+=(--keystore "$ks" --key-alias "$ANDROID_KEY_ALIAS")
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set; signing APK with debug keystore"
+          fi
+          nsh "${args[@]}"
+          apk="$(find dist-android-raw -maxdepth 3 -name '*.apk' -type f | head -n 1)"
+          if [ -z "$apk" ]; then
+            find dist-android-raw -maxdepth 3
+            echo "::error::No APK produced by nsh package"
+            exit 1
+          fi
+          cp "$apk" "dist-android/Yard-${APP_VERSION}-android-aarch64.apk"
+          cp "$apk" dist-android/neo-yard-android-arm64-v8a.apk
+          ls -lh dist-android/
+          sccache --show-stats || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neo-yard-android-arm64-v8a.apk
+          path: dist-android/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [validate, agent-linux, test-desktop, package, android]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq .body > "$RUNNER_TEMP/notes.md"
+
+      - name: Generate unified signed update manifest (Windows + Android arm64)
+        env:
+          NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          MIRROR_BASE_URL: ${{ vars.MIRROR_BASE_URL || 'https://dl.skyland.bond' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NSH_UPDATE_KEY" ]; then
+            echo "::error::Missing repository secret NSH_UPDATE_KEY (keys/update.secret)"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update.secret"
+          printf '%s' "$NSH_UPDATE_KEY" > "$key"
+          trap 'rm -f "$key"' EXIT
+          nsh update-manifest \
+            "dist/Yard-${VERSION}-windows-x86_64.zip" \
+            "dist/Yard-${VERSION}-android-aarch64.apk" \
+            --entry . \
+            --key "$key" \
+            --notes "$RUNNER_TEMP/notes.md" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}" \
+            -o dist
+          mkdir -p "$RUNNER_TEMP/mirror-manifest"
+          nsh update-manifest \
+            "dist/Yard-${VERSION}-windows-x86_64.zip" \
+            "dist/Yard-${VERSION}-android-aarch64.apk" \
+            --entry . \
+            --key "$key" \
+            --notes "$RUNNER_TEMP/notes.md" \
+            --base-url "${MIRROR_BASE_URL%/}/${GITHUB_REF_NAME}" \
+            -o "$RUNNER_TEMP/mirror-manifest"
+          cp "$RUNNER_TEMP/mirror-manifest/latest.json" dist/latest-mirror.json
+          cp "$RUNNER_TEMP/mirror-manifest/latest.json.sig" dist/latest-mirror.json.sig
+          cat dist/latest.json
+          cat dist/latest-mirror.json
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          sha256sum neo-yard-* yard-agent-* Yard-* latest.json latest.json.sig latest-mirror.json latest-mirror.json.sig > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$PRERELEASE" = "true" ]; then
+            extra+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/neo-yard-* \
+            dist/Yard-* \
+            dist/yard-agent-* \
+            dist/latest.json \
+            dist/latest.json.sig \
+            dist/latest-mirror.json \
+            dist/latest-mirror.json.sig \
+            dist/SHA256SUMS \
+            --title "Neo Yard $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${extra[@]}"

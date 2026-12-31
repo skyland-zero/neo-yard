@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <filter id="tileShadow" x="-12%" y="-10%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#01040a" flood-opacity="0.34"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="7" flood-color="#01040a" flood-opacity="0.22"/>
+    </filter>
+    <filter id="facetShadow" x="-25%" y="-25%" width="150%" height="165%">
+      <feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#01040b" flood-opacity="0.62"/>
+    </filter>
+    <filter id="ambientGlow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="52"/>
+    </filter>
+    <filter id="foldShadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+
+    <clipPath id="tileClip">
+      <path d="M 372.81 100 L 651.19 100 C 835.52 100, 924 188.48, 924 372.81 L 924 651.19 C 924 835.52, 835.52 924, 651.19 924 L 372.81 924 C 188.48 924, 100 835.52, 100 651.19 L 100 372.81 C 100 188.48, 188.48 100, 372.81 100 Z"/>
+    </clipPath>
+
+    <linearGradient id="baseBg" x1="120" y1="100" x2="904" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#142038"/>
+      <stop offset="44%" stop-color="#0a101d"/>
+      <stop offset="100%" stop-color="#05080f"/>
+    </linearGradient>
+    <radialGradient id="baseAura" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#2c7dff" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#0ea5e9" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#05080f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="topSheen" x1="512" y1="100" x2="512" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dcecff" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#9cc6ff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tileRimGrad" x1="140" y1="100" x2="884" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e8f3ff" stop-opacity="0.68"/>
+      <stop offset="30%" stop-color="#6caeff" stop-opacity="0.26"/>
+      <stop offset="68%" stop-color="#94a3b8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#38e8f5" stop-opacity="0.36"/>
+    </linearGradient>
+
+    <!-- Primary left-to-stem sapphire prism wing -->
+    <linearGradient id="leftWing" x1="258" y1="262" x2="544" y2="778" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#85cdff"/>
+      <stop offset="34%" stop-color="#3d8cff"/>
+      <stop offset="72%" stop-color="#1d5ef0"/>
+      <stop offset="100%" stop-color="#153cb8"/>
+    </linearGradient>
+    <linearGradient id="leftWingGloss" x1="274" y1="268" x2="490" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#cfeaff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="leftWingRim" x1="258" y1="262" x2="544" y2="778" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="40%" stop-color="#b5dcff" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#4d8dff" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <!-- Lower stem inner bevel facet -->
+    <linearGradient id="stemBevel" x1="454" y1="538" x2="570" y2="776" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.42"/>
+      <stop offset="45%" stop-color="#2563eb" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0b1d5e" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Overlapping right cyan crystal wing -->
+    <linearGradient id="rightWing" x1="766" y1="262" x2="454" y2="622" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a5fbff"/>
+      <stop offset="30%" stop-color="#3cdff2"/>
+      <stop offset="68%" stop-color="#1aa8f6"/>
+      <stop offset="100%" stop-color="#2072f0"/>
+    </linearGradient>
+    <linearGradient id="rightWingGloss" x1="740" y1="268" x2="520" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.56"/>
+      <stop offset="52%" stop-color="#d8fcff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rightWingRim" x1="766" y1="262" x2="454" y2="622" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="45%" stop-color="#c3f9ff" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#88ceff" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <radialGradient id="foldGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.80"/>
+      <stop offset="35%" stop-color="#8ff3ff" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+
+    <pattern id="microDots" width="52" height="52" patternUnits="userSpaceOnUse">
+      <circle cx="26" cy="26" r="1.8" fill="#9bc2ff" fill-opacity="0.10"/>
+    </pattern>
+    <radialGradient id="gridFade" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="68%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="gridMask"><circle cx="512" cy="512" r="350" fill="url(#gridFade)"/></mask>
+  </defs>
+
+  <g filter="url(#tileShadow)">
+    <g clip-path="url(#tileClip)">
+      <rect x="100" y="100" width="824" height="824" fill="url(#baseBg)"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#baseAura)"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#microDots)" mask="url(#gridMask)"/>
+
+      <!-- Atmospheric backlights behind the crystal wings -->
+      <ellipse cx="388" cy="396" rx="190" ry="180" fill="#2563eb" opacity="0.38" filter="url(#ambientGlow)"/>
+      <ellipse cx="642" cy="382" rx="196" ry="178" fill="#22d3ee" opacity="0.32" filter="url(#ambientGlow)"/>
+      <ellipse cx="512" cy="650" rx="135" ry="170" fill="#1d4ed8" opacity="0.32" filter="url(#ambientGlow)"/>
+      <rect x="100" y="100" width="824" height="300" fill="url(#topSheen)"/>
+
+      <!-- Left sapphire ribbon wing curving into the central vertical pillar -->
+      <g filter="url(#facetShadow)">
+        <path d="M 272 266 L 368 266 C 386 266, 398 274, 408 288 L 562 508 C 572 522, 574 538, 574 556 L 574 734 C 574 756, 558 772, 536 772 L 488 772 C 466 772, 450 756, 450 734 L 450 562 C 450 546, 446 534, 437 520 L 254 294 C 242 279, 253 266, 272 266 Z" fill="url(#leftWing)"/>
+        <path d="M 272 266 L 368 266 C 386 266, 398 274, 408 288 L 512 436 L 432 510 L 254 294 C 242 279, 253 266, 272 266 Z" fill="url(#leftWingGloss)"/>
+        <path d="M 512 528 L 574 556 L 574 734 C 574 756, 558 772, 536 772 L 512 772 Z" fill="url(#stemBevel)"/>
+        <path d="M 272 268 L 368 268 C 385 268, 397 275, 406 289 L 560 509 C 570 523, 572 538, 572 556 L 572 734 C 572 755, 557 770, 536 770 L 488 770 C 467 770, 452 755, 452 734 L 452 562 C 452 546, 448 534, 439 520 L 256 294 C 245 280, 255 268, 272 268 Z" stroke="url(#leftWingRim)" stroke-width="2.5"/>
+      </g>
+
+      <!-- Cast ambient shadow of the right crystal wing over the junction -->
+      <path d="M 512 440 L 456 544 L 460 598 L 574 552 L 574 470 Z" fill="#03122d" opacity="0.46" filter="url(#foldShadow)"/>
+
+      <!-- Right overlapping translucent cyan crystal wing -->
+      <g filter="url(#facetShadow)">
+        <path d="M 656 266 L 752 266 C 771 266, 782 279, 770 294 L 562 562 C 552 575, 538 582, 522 582 L 468 582 C 453 582, 447 564, 456 549 L 616 288 C 626 274, 638 266, 656 266 Z" fill="url(#rightWing)"/>
+        <path d="M 656 266 L 752 266 C 771 266, 782 279, 770 294 L 622 486 L 548 400 L 616 288 C 626 274, 638 266, 656 266 Z" fill="url(#rightWingGloss)"/>
+        <path d="M 656 268 L 752 268 C 769 268, 779 280, 768 294 L 560 561 C 550 573, 537 580, 522 580 L 468 580 C 455 580, 449 564, 458 550 L 618 289 C 627 275, 639 268, 656 268 Z" stroke="url(#rightWingRim)" stroke-width="2.5"/>
+      </g>
+
+      <ellipse cx="526" cy="512" rx="92" ry="68" fill="url(#foldGlow)" opacity="0.28"/>
+      <path d="M 464 552 L 620 298" stroke="#e6fcff" stroke-opacity="0.24" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+
+    <path d="M 373.48 102 L 650.52 102 C 833.95 102, 922 190.05, 922 373.48 L 922 650.52 C 922 833.95, 833.95 922, 650.52 922 L 373.48 922 C 190.05 922, 102 833.95, 102 650.52 L 102 373.48 C 102 190.05, 190.05 102, 373.48 102 Z" stroke="url(#tileRimGrad)" stroke-width="4"/>
+  </g>
+</svg>

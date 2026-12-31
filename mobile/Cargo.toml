@@ -1,0 +1,23 @@
+[workspace]
+exclude = ["rust"]
+
+[package]
+name = "yard-mobile"
+version = "0.0.8"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.12.0", features = ["updater"] }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.12.0", default-features = false }
+yard-mobile-core = { path = "rust" }
+yard-core = { path = "../crates/yard-core" }
+yard-hc = { path = "../crates/yard-hc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package.metadata.nsh.android]
+permissions = ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"]

@@ -1,0 +1,568 @@
+//! Settings bottom sheet: wallpapers, glass blur/opacity, theme/material/
+//! motion styles and Claude Hooks toggle.
+
+use std::rc::Rc;
+
+use nsh_base::{SliderValue, slider};
+use nsh_core::prelude::*;
+
+use crate::models::{BgStyle, InterfaceStyle, MotionMode, ThemePref};
+use crate::state::AppState;
+use crate::theme::{
+    WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, wallpaper_swatch_paint, white_a,
+    with_alpha,
+};
+use crate::ui::{CardRim, bottom_sheet, box_shadow, content_card, press_fx};
+
+fn seg_row<T: Copy + PartialEq + 'static>(
+    state: &AppState,
+    label: &'static str,
+    value: Signal<T>,
+    options: &'static [(&'static str, T)],
+    on_select: impl Fn(T) + 'static,
+) -> View {
+    let st_label = state.clone();
+    let st_track = state.clone();
+    let action: Rc<dyn Fn(T)> = Rc::new(on_select);
+    let st_row = state.clone();
+
+    let pills: Vec<View> = options
+        .iter()
+        .map(|&(opt_label, opt_val)| {
+            let action = Rc::clone(&action);
+            let st_style = st_row.clone();
+            let st_text = st_row.clone();
+            press_fx(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label(opt_label)
+                    .on_press(move || action(opt_val))
+                    .px(px(10.0))
+                    .h(px(28.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .style_with(move |s| {
+                        let p = st_style.palette.get();
+                        let on = value.get() == opt_val;
+                        let bg = if on {
+                            if p.dark {
+                                white_a(0.18)
+                            } else {
+                                white_a(1.0)
+                            }
+                        } else {
+                            transparent_black()
+                        };
+                        let mut out = s.bg(bg);
+                        if on && !p.dark && allow_box_shadows() {
+                            out = out
+                                .shadow(vec![box_shadow(0.0, 1.0, 3.0, 0.0, black_a(0.10), false)]);
+                        }
+                        out
+                    })
+                    .child(
+                        text(opt_label)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(12.0))
+                            .text_color(move || {
+                                let p = st_text.palette.get();
+                                if value.get() == opt_val {
+                                    p.foreground
+                                } else {
+                                    p.fg_muted
+                                }
+                            }),
+                    ),
+                state,
+                0.94,
+                1.0,
+            )
+        })
+        .collect();
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            text(label)
+                .text_size(px(13.5))
+                .text_color(move || st_label.palette.get().foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .p(px(2.0))
+                .rounded_full()
+                .bg(move || st_track.palette.get().field_bg)
+                .children(pills),
+        )
+}
+
+fn slider_row(
+    state: &AppState,
+    label: &'static str,
+    value: Signal<f32>,
+    unit: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> View {
+    let st_label = state.clone();
+    let st_value = state.clone();
+    let st_ind = state.clone();
+    let st_range = state.clone();
+
+    view()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(label)
+                        .text_size(px(13.5))
+                        .text_color(move || st_label.palette.get().foreground),
+                )
+                .child(
+                    text(move || format!("{}{}", value.get().round() as i32, unit))
+                        .font_family(crate::theme::FONT_MONO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.0))
+                        .text_color(move || st_value.palette.get().primary),
+                ),
+        )
+        .child(
+            slider()
+                .value(move || Some(SliderValue::Single(value.get() as f64)))
+                .min(min)
+                .max(max)
+                .step(step)
+                .accessibility_label(label)
+                .on_change(move |v: &SliderValue| value.set(v.start().round() as f32))
+                .track_style(|s| s.h(px(28.0)).justify_center())
+                .indicator_style(move |s| {
+                    let st = st_ind.clone();
+                    s.h(px(6.0))
+                        .rounded_full()
+                        .bg(move || st.palette.get().field_bg)
+                })
+                .range_style(move |s| {
+                    let st = st_range.clone();
+                    s.rounded_full().bg(move || st.palette.get().primary)
+                })
+                .thumb_style(|s| {
+                    let mut out = s
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded_full()
+                        .bg(white_a(1.0))
+                        .border(px(0.5))
+                        .border_color(black_a(0.12));
+                    if allow_box_shadows() {
+                        out = out.shadow(vec![box_shadow(
+                            0.0,
+                            2.0,
+                            6.0,
+                            0.0,
+                            black_a(0.18),
+                            false,
+                        )]);
+                    }
+                    out
+                }),
+        )
+}
+
+pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
+    // --- Wallpapers card ---
+    let st_title = state.clone();
+    let st_mode = state.clone();
+    let st_swatch = state.clone();
+    let wallpaper_choices: Vec<View> = WALLPAPERS
+        .iter()
+        .map(|wp| {
+            let style_id = wp.id;
+            let st_on = st_swatch.clone();
+            let st_paint = st_swatch.clone();
+            press_fx(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label(format!("壁纸 {}", wp.label))
+                    .on_press(move || st_on.bg_style.set(style_id))
+                    .flex_1()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w(relative(1.0))
+                            .h(px(46.0))
+                            .rounded(px(12.0))
+                            .style_with(move |s| {
+                                let p = st_paint.palette.get();
+                                let on = st_paint.bg_style.get() == style_id;
+                                let paint = wallpaper_swatch_paint(style_id, p.dark);
+                                let mut out = match paint {
+                                    SwatchPaint::Solid(c) => s.bg(c),
+                                    SwatchPaint::Gradient { deg: angle_deg, stops } => s
+                                        .bg_linear(deg(angle_deg))
+                                        .gradient_from(stops[0].0)
+                                        .gradient_via(stops[1].0)
+                                        .gradient_to(stops[2].0)
+                                        .gradient_from_position(percentage(stops[0].1))
+                                        .gradient_via_position(percentage(stops[1].1))
+                                        .gradient_to_position(percentage(stops[2].1)),
+                                };
+                                out = out
+                                    .border(if on { px(2.0) } else { px(1.0) })
+                                    .border_color(if on { p.primary } else { p.separator });
+                                if on && allow_box_shadows() {
+                                    out = out.shadow(vec![box_shadow(
+                                        0.0,
+                                        2.0,
+                                        8.0,
+                                        0.0,
+                                        with_alpha(p.primary, 0.28),
+                                        false,
+                                    )]);
+                                }
+                                out
+                            }),
+                    )
+                    .child(
+                        text(wp.label)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(11.0))
+                            .text_color(move || {
+                                let p = st_paint.palette.get();
+                                if st_paint.bg_style.get() == style_id {
+                                    p.primary
+                                } else {
+                                    p.fg_muted
+                                }
+                            }),
+                    ),
+                state,
+                0.94,
+                0.94,
+            )
+        })
+        .collect();
+
+    let wallpapers_card = content_card(
+        state,
+        CardRim::Default,
+        view()
+            .p(px(14.0))
+            .gap(px(10.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("背景壁纸")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.5))
+                            .text_color(move || st_title.palette.get().foreground),
+                    )
+                    .child(
+                        text(move || {
+                            if st_mode.bg_style.get() == BgStyle::Native {
+                                "iOS 原生纯色"
+                            } else {
+                                "氛围渐变"
+                            }
+                        })
+                        .text_size(px(11.5))
+                        .text_color(move || st_mode.palette.get().fg_muted),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .children(wallpaper_choices),
+            ),
+    );
+
+    // --- Blur & opacity card ---
+    let st_sep = state.clone();
+    let sliders_card = content_card(
+        state,
+        CardRim::Default,
+        view()
+            .p(px(14.0))
+            .gap(px(12.0))
+            .child(slider_row(
+                state,
+                "玻璃模糊度",
+                state.glass_blur_px,
+                "px",
+                0.0,
+                48.0,
+                2.0,
+            ))
+            .child(
+                view()
+                    .h(px(1.0))
+                    .bg(move || st_sep.palette.get().separator),
+            )
+            .child(slider_row(
+                state,
+                "玻璃不透明度",
+                state.glass_opacity,
+                "%",
+                25.0,
+                95.0,
+                1.0,
+            )),
+    );
+
+    // --- Theme / material / motion card ---
+    let st_theme = state.clone();
+    let theme_row = seg_row(
+        state,
+        "主题",
+        state.theme_pref,
+        &[
+            ("深色", ThemePref::Dark),
+            ("浅色", ThemePref::Light),
+            ("自动", ThemePref::System),
+        ],
+        move |v| st_theme.apply_theme_pref(v),
+    );
+    let st_iface = state.clone();
+    let interface_row = seg_row(
+        state,
+        "控制层材质",
+        state.interface_style,
+        &[
+            ("液态玻璃", InterfaceStyle::Glass),
+            ("纯色", InterfaceStyle::Classic),
+        ],
+        move |v| st_iface.interface_style.set(v),
+    );
+    let st_motion = state.clone();
+    let motion_row = seg_row(
+        state,
+        "动效风格",
+        state.motion_mode,
+        &[
+            ("流畅", MotionMode::Fluid),
+            ("轻快", MotionMode::Snappy),
+            ("关闭", MotionMode::Off),
+        ],
+        move |v| st_motion.motion_mode.set(v),
+    );
+    let style_card = content_card(
+        state,
+        CardRim::Default,
+        view()
+            .p(px(14.0))
+            .gap(px(12.0))
+            .child(theme_row)
+            .child(interface_row)
+            .child(motion_row),
+    );
+
+    // --- Claude hooks card ---
+    let st_hooks_text = state.clone();
+    let st_hooks_sub = state.clone();
+    let st_hooks_btn = state.clone();
+    let st_hooks_btn_text = state.clone();
+    let toggle_open = state.clone();
+    let hooks_card = content_card(
+        state,
+        CardRim::Default,
+        view()
+            .p(px(14.0))
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(
+                                text("Claude Hooks 结构化审批")
+                                    .text_size(px(13.5))
+                                    .text_color(move || st_hooks_text.palette.get().foreground),
+                            )
+                            .child(
+                                text("默认关闭（零侵入）。开启后可显示完整权限卡片。")
+                                    .text_size(px(11.5))
+                                    .text_color(move || st_hooks_sub.palette.get().fg_muted),
+                            ),
+                    )
+                    .child(press_fx(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .on_press(move || {
+                                toggle_open
+                                    .claude_hooks_enabled
+                                    .update(|v| *v = !*v);
+                                let on = toggle_open.claude_hooks_enabled.get_untracked();
+                                toggle_open.show_toast(if on {
+                                    "已开启 Claude Hooks 结构化审批"
+                                } else {
+                                    "已关闭，恢复零侵入模式"
+                                });
+                            })
+                            .px(px(12.0))
+                            .h(px(28.0))
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .style_with(move |s| {
+                                let p = st_hooks_btn.palette.get();
+                                let on = st_hooks_btn.claude_hooks_enabled.get();
+                                let bg = if on {
+                                    with_alpha(p.primary, 0.16)
+                                } else {
+                                    p.field_bg
+                                };
+                                let border = if on {
+                                    with_alpha(p.primary, 0.45)
+                                } else {
+                                    p.separator
+                                };
+                                s.bg(bg).border_color(border)
+                            })
+                            .child(
+                                text(move || {
+                                    if st_hooks_btn_text.claude_hooks_enabled.get() {
+                                        "已开启"
+                                    } else {
+                                        "已关闭"
+                                    }
+                                })
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.0))
+                                .text_color(move || {
+                                    let p = st_hooks_btn_text.palette.get();
+                                    if st_hooks_btn_text.claude_hooks_enabled.get() {
+                                        p.primary
+                                    } else {
+                                        p.fg_muted
+                                    }
+                                }),
+                            ),
+                        state,
+                        0.94,
+                        1.0,
+                    )),
+            ),
+    );
+
+    // --- App update card (NSH built-in updater + UpdateApkProvider) ---
+    let st_upd_title = state.clone();
+    let st_upd_sub = state.clone();
+    let st_upd_btn = state.clone();
+    let st_upd_btn_text = state.clone();
+    let st_upd_tap = state.clone();
+    let update_card = content_card(
+        state,
+        CardRim::Default,
+        view()
+            .p(px(14.0))
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(
+                                text("应用更新")
+                                    .text_size(px(13.5))
+                                    .text_color(move || st_upd_title.palette.get().foreground),
+                            )
+                            .child(
+                                text(concat!("当前版本 v", env!("CARGO_PKG_VERSION")))
+                                    .text_size(px(11.5))
+                                    .text_color(move || st_upd_sub.palette.get().fg_muted),
+                            ),
+                    )
+                    .child(press_fx(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .on_press(move || st_upd_tap.check_for_update())
+                            .px(px(12.0))
+                            .h(px(28.0))
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .style_with(move |s| {
+                                let p = st_upd_btn.palette.get();
+                                let busy = st_upd_btn.update_checking.get();
+                                let bg = if busy {
+                                    p.field_bg
+                                } else {
+                                    with_alpha(p.primary, 0.16)
+                                };
+                                let border = if busy {
+                                    p.separator
+                                } else {
+                                    with_alpha(p.primary, 0.45)
+                                };
+                                s.bg(bg).border_color(border)
+                            })
+                            .child(
+                                text(move || {
+                                    if st_upd_btn_text.update_checking.get() {
+                                        "检查中…"
+                                    } else {
+                                        "检查更新"
+                                    }
+                                })
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.0))
+                                .text_color(move || {
+                                    let p = st_upd_btn_text.palette.get();
+                                    if st_upd_btn_text.update_checking.get() {
+                                        p.fg_muted
+                                    } else {
+                                        p.primary
+                                    }
+                                }),
+                            ),
+                        state,
+                        0.94,
+                        1.0,
+                    )),
+            ),
+    );
+
+    let content = view()
+        .gap(px(14.0))
+        .child(wallpapers_card)
+        .child(sliders_card)
+        .child(style_card)
+        .child(hooks_card)
+        .child(update_card);
+
+    bottom_sheet(
+        state,
+        state.settings_open,
+        progress,
+        "外观与偏好",
+        content,
+    )
+}

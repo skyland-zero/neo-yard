@@ -1,0 +1,1339 @@
+//! `yard-mobile-core` — pure-Rust core shared by Android and iOS adapters.
+//!
+//! It has no NSH/JNI/C-FFI host coupling; a platform shell can call the typed
+//! Rust API directly or dispatch JSON commands through
+//! [`MobileCore::handle_command_json`].
+//!
+//! JSON envelope:
+//!
+//! ```json
+//! { "ok": true, "data": { ... } }
+//! { "ok": false, "error": { "code": "...", "message": "..." } }
+//! ```
+
+pub mod backend;
+pub mod hc_client;
+pub mod hosts;
+pub mod keys;
+pub mod ssh;
+pub mod tofu;
+
+mod storage;
+
+pub use backend::MobileAgentBackend;
+pub use hc_client::MobileHcClient;
+pub use hosts::{
+    DEFAULT_SSH_PORT, DEFAULT_SSH_USER, HostConfig, HostStore, ParsedSshTarget, parse_ssh_target,
+};
+pub use keys::{
+    DEFAULT_KEY_COMMENT, DeviceKeyManager, FileKeyStore, KeyStore, MemoryKeyStore,
+};
+pub use ssh::{
+    BACKOFF_BASE_MS, BACKOFF_MAX_MS, ChannelIo, ChannelReader, ChannelWriter,
+    DEFAULT_HC_COMMAND, DEFAULT_REMOTE_AGENT_COMMAND, REMOTE_PROBE_COMMAND, RemoteToolInfo,
+    RemoteToolProbe, SshConnection, SshPool, backoff_delay, connection_key, parse_probe_output,
+};
+pub use tofu::{KnownHost, TofuStatus, TofuStore};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use yard_core::{
+    TranscriptCandidate, TranscriptCursor, TranscriptTailResult,
+};
+
+/// Public device-key information returned by `keys.get` / `keys.regenerate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyInfo {
+    pub public_key: String,
+    pub fingerprint: String,
+    pub comment: String,
+}
+
+/// Connection summary returned by `ssh.connect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConnectInfo {
+    pub host_id: String,
+    pub endpoint: String,
+    pub fingerprint: String,
+    pub host_key_status: String,
+    pub connected: bool,
+}
+
+struct CmdError {
+    code: &'static str,
+    message: String,
+}
+
+impl CmdError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new("invalid_params", message)
+    }
+
+    fn not_connected(message: impl Into<String>) -> Self {
+        Self::new("not_connected", message)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CommandRequest {
+    #[serde(alias = "command", alias = "method")]
+    cmd: Option<String>,
+    #[serde(default)]
+    params: Value,
+}
+
+/// Unified mobile core facade aggregating keys, TOFU, hosts and SSH.
+pub struct MobileCore {
+    keys: DeviceKeyManager,
+    tofu: TofuStore,
+    hosts: HostStore,
+    ssh: SshPool,
+    active_host: Mutex<Option<String>>,
+    hc_clients: Mutex<HashMap<String, Arc<MobileHcClient>>>,
+    backends: Mutex<HashMap<String, Arc<MobileAgentBackend>>>,
+    windows_hosts: Mutex<HashSet<String>>,
+    unavailable_backends: Mutex<HashSet<String>>,
+}
+
+impl MobileCore {
+    /// Open persistent stores under `data_dir` and load/create the device key.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let dir = data_dir.as_ref();
+        std::fs::create_dir_all(dir).map_err(|err| {
+            format!(
+                "failed to create mobile data directory `{}`: {err}",
+                dir.display()
+            )
+        })?;
+        let key_dir = dir.join("keys");
+        std::fs::create_dir_all(&key_dir).map_err(|err| {
+            format!(
+                "failed to create mobile key directory `{}`: {err}",
+                key_dir.display()
+            )
+        })?;
+        let key_store = Arc::new(FileKeyStore::new(key_dir.join("id_ed25519")));
+        let keys = DeviceKeyManager::load_or_create(key_store)?;
+        let tofu = TofuStore::open(dir.join("known_hosts.json"))?;
+        let hosts = HostStore::open(dir.join("hosts.json"))?;
+        let ssh = SshPool::new()?;
+        Ok(Self::with_parts(keys, tofu, hosts, ssh))
+    }
+
+    /// Create an ephemeral core backed only by memory (intended for tests).
+    pub fn in_memory() -> Result<Self, String> {
+        let keys = DeviceKeyManager::load_or_create(Arc::new(MemoryKeyStore::new()))?;
+        let ssh = SshPool::new()?;
+        Ok(Self::with_parts(
+            keys,
+            TofuStore::in_memory(),
+            HostStore::in_memory(),
+            ssh,
+        ))
+    }
+
+    /// Assemble a core from pre-built components.
+    pub fn with_parts(
+        keys: DeviceKeyManager,
+        tofu: TofuStore,
+        hosts: HostStore,
+        ssh: SshPool,
+    ) -> Self {
+        Self {
+            keys,
+            tofu,
+            hosts,
+            ssh,
+            active_host: Mutex::new(None),
+            hc_clients: Mutex::new(HashMap::new()),
+            backends: Mutex::new(HashMap::new()),
+            windows_hosts: Mutex::new(HashSet::new()),
+            unavailable_backends: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn keys(&self) -> &DeviceKeyManager {
+        &self.keys
+    }
+
+    pub fn tofu(&self) -> &TofuStore {
+        &self.tofu
+    }
+
+    pub fn hosts(&self) -> &HostStore {
+        &self.hosts
+    }
+
+    pub fn ssh(&self) -> &SshPool {
+        &self.ssh
+    }
+
+    /// Snapshot of the device public key and its fingerprint.
+    pub fn key_info(&self) -> KeyInfo {
+        KeyInfo {
+            public_key: self.keys.public_key_openssh(),
+            fingerprint: self.keys.fingerprint_sha256(),
+            comment: self.keys.comment(),
+        }
+    }
+
+    /// Regenerate the device key (default comment `yard@android`).
+    pub fn regenerate_key(&self, comment: Option<&str>) -> Result<KeyInfo, String> {
+        match comment.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(comment) => self.keys.regenerate_with_comment(comment)?,
+            None => self.keys.regenerate()?,
+        }
+        Ok(self.key_info())
+    }
+
+    pub fn hosts_list(&self) -> Vec<HostConfig> {
+        self.hosts.list()
+    }
+
+    pub fn hosts_add(&self, config: HostConfig) -> Result<HostConfig, String> {
+        self.hosts.add(config)
+    }
+
+    pub fn hosts_remove(&self, id: &str) -> Result<bool, String> {
+        self.hosts.remove(id)
+    }
+
+    pub fn tofu_list(&self) -> Vec<KnownHost> {
+        self.tofu.list()
+    }
+
+    pub fn tofu_reset(&self, host: &str, port: u16) -> Result<bool, String> {
+        self.tofu.reset(host, port)
+    }
+
+    /// Connect to `config`, cache the connection and make it the active host.
+    pub fn connect_host(&self, config: &HostConfig) -> Result<SshConnectInfo, String> {
+        let mut normalized = config.clone();
+        normalized.normalize()?;
+        let connection = self.ssh.connect(&normalized, &self.keys, &self.tofu)?;
+        let host_id = connection.host_id().to_owned();
+
+        self.clear_attachments(&host_id);
+
+        if let Some(mut stored) = self.hosts.get(&host_id) {
+            stored.fingerprint = connection.fingerprint().to_owned();
+            if let Err(err) = self.hosts.update(stored) {
+                return Err(format!("SSH connected but failed to update host record: {err}"));
+            }
+        }
+        if let Ok(mut active) = self.active_host.lock() {
+            *active = Some(host_id.clone());
+        }
+        Ok(SshConnectInfo {
+            host_id,
+            endpoint: connection.endpoint().to_owned(),
+            fingerprint: connection.fingerprint().to_owned(),
+            host_key_status: connection.host_key_status().status_name().to_owned(),
+            connected: connection.is_connected(),
+        })
+    }
+
+    /// Disconnect one host (or all hosts when `host_id` is `None`).
+    pub fn disconnect_host(&self, host_id: Option<&str>) -> bool {
+        match host_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let existed = self.ssh.disconnect(id);
+                self.clear_attachments(id);
+                if let Ok(mut active) = self.active_host.lock() {
+                    if active.as_deref() == Some(id) {
+                        *active = None;
+                    }
+                }
+                existed
+            }
+            None => {
+                let count = self.ssh.disconnect_all();
+                let clients: Vec<Arc<MobileHcClient>> = self
+                    .hc_clients
+                    .lock()
+                    .map(|mut map| map.drain().map(|(_, client)| client).collect())
+                    .unwrap_or_default();
+                for client in clients {
+                    client.close();
+                }
+                let backends: Vec<Arc<MobileAgentBackend>> = self
+                    .backends
+                    .lock()
+                    .map(|mut map| map.drain().map(|(_, backend)| backend).collect())
+                    .unwrap_or_default();
+                for backend in backends {
+                    backend.close();
+                }
+                if let Ok(mut set) = self.windows_hosts.lock() {
+                    set.clear();
+                }
+                if let Ok(mut set) = self.unavailable_backends.lock() {
+                    set.clear();
+                }
+                if let Ok(mut active) = self.active_host.lock() {
+                    *active = None;
+                }
+                count > 0
+            }
+        }
+    }
+
+    /// Probe remote `hc` / `yard-agent` paths and versions.
+    pub fn probe_host(&self, host_id: Option<&str>) -> Result<RemoteToolProbe, String> {
+        let (resolved_id, connection) = self.connection_for(host_id)?;
+        let probe = connection.probe_remote_tools()?;
+        if let Ok(mut set) = self.windows_hosts.lock() {
+            if probe.is_windows {
+                set.insert(resolved_id);
+            } else {
+                set.remove(&resolved_id);
+            }
+        }
+        Ok(probe)
+    }
+
+    /// Whether the connected host was detected as Windows (no POSIX `sh`).
+    pub fn is_windows_host(&self, host_id: Option<&str>) -> bool {
+        let resolved = match host_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => match self
+                .active_host
+                .lock()
+                .ok()
+                .and_then(|active| active.clone())
+            {
+                Some(id) => id,
+                None => return false,
+            },
+        };
+        self.windows_hosts
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&resolved))
+    }
+
+    /// Probe installed Agent CLIs on a connected host and merge the built-in table.
+    /// Falls back to PowerShell `-EncodedCommand` on Windows hosts without `sh`.
+    pub fn probe_agents(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Vec<yard_core::programs::DetectedAgent>, String> {
+        let (resolved_id, connection) = self.connection_for(host_id)?;
+        let commands = yard_core::programs::startable_commands();
+        let is_win = self.is_windows_host(Some(&resolved_id));
+        if !is_win {
+            let command = yard_core::programs::remote_check_posix_command(&commands);
+            if let Ok(output) = connection.run_exec_capture(&command)
+                && let Ok(installed) = yard_core::programs::parse_installed_output(&commands, &output)
+            {
+                return Ok(yard_core::programs::merge_detected(&installed));
+            }
+        }
+        let ps_args = yard_core::programs::remote_check_ps_args(&commands);
+        let encoded = encode_powershell_command(&ps_args[2]);
+        let ps_cmd = format!("powershell.exe -NoLogo -NoProfile -EncodedCommand {encoded}");
+        let output = connection.run_exec_capture(&ps_cmd)?;
+        let installed = yard_core::programs::parse_installed_output(&commands, &output)?;
+        if let Ok(mut set) = self.windows_hosts.lock() {
+            set.insert(resolved_id);
+        }
+        Ok(yard_core::programs::merge_detected(&installed))
+    }
+
+    /// List `hc` templates for the attached host core.
+    pub fn list_templates(&self, host_id: Option<&str>) -> Result<Value, String> {
+        self.hc_client_for(host_id)?.templates_list()
+    }
+
+    /// Create a terminal or agent session on the attached host core.
+    pub fn create_terminal(
+        &self,
+        host_id: Option<&str>,
+        spec: &yard_hc::TerminalRunSpec,
+    ) -> Result<Value, String> {
+        self.hc_client_for(host_id)?.run_spec(spec)
+    }
+
+    /// Attach (or reuse) the `hc connect` client for a connected host.
+    pub fn hc_client_for(&self, host_id: Option<&str>) -> Result<Arc<MobileHcClient>, String> {
+        let (resolved_id, connection) = self.connection_for(host_id)?;
+        if let Some(client) = self
+            .hc_clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&resolved_id).cloned())
+        {
+            return Ok(client);
+        }
+        let client = Arc::new(MobileHcClient::attach_ssh(
+            &connection,
+            Some(DEFAULT_HC_COMMAND),
+        )?);
+        if let Ok(mut map) = self.hc_clients.lock() {
+            if let Some(existing) = map.get(&resolved_id) {
+                return Ok(Arc::clone(existing));
+            }
+            map.insert(resolved_id, Arc::clone(&client));
+        }
+        Ok(client)
+    }
+
+    /// Attach (or reuse) the `yard-agent` backend for a connected host.
+    pub fn backend_for(&self, host_id: Option<&str>) -> Result<Arc<MobileAgentBackend>, String> {
+        let (resolved_id, connection) = self.connection_for(host_id)?;
+        if self
+            .unavailable_backends
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&resolved_id))
+        {
+            return Err(format!("yard-agent unavailable on host `{resolved_id}`"));
+        }
+        if let Some(backend) = self
+            .backends
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&resolved_id).cloned())
+        {
+            return Ok(backend);
+        }
+        let attached = match MobileAgentBackend::attach_ssh(&connection, None) {
+            Ok(backend) => backend,
+            Err(err) => {
+                if is_permanent_backend_error(&err)
+                    && let Ok(mut set) = self.unavailable_backends.lock()
+                {
+                    set.insert(resolved_id);
+                }
+                return Err(err);
+            }
+        };
+        let backend = Arc::new(attached);
+        if let Ok(mut map) = self.backends.lock() {
+            if let Some(existing) = map.get(&resolved_id) {
+                return Ok(Arc::clone(existing));
+            }
+            map.insert(resolved_id, Arc::clone(&backend));
+        }
+        Ok(backend)
+    }
+
+    /// Forward a raw `herdr-core` JSON-RPC call to the attached `hc` client.
+    pub fn hc_call(
+        &self,
+        host_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let client = self.hc_client_for(host_id)?;
+        match timeout {
+            Some(timeout) => client.call_with_timeout(method, params, timeout),
+            None => client.call(method, params),
+        }
+    }
+
+    /// Forward `transcript.match` to the attached `yard-agent` backend.
+    pub fn transcript_match(
+        &self,
+        host_id: Option<&str>,
+        cwd: &str,
+        app_hint: Option<&str>,
+        pid_hint: Option<u32>,
+        start_ts_ms: Option<u64>,
+    ) -> Result<Vec<TranscriptCandidate>, String> {
+        let backend = self.backend_for(host_id)?;
+        backend.transcript_match(cwd, app_hint, pid_hint, start_ts_ms)
+    }
+
+    /// Forward `transcript.tail` to the attached `yard-agent` backend.
+    pub fn transcript_tail(
+        &self,
+        host_id: Option<&str>,
+        path: &str,
+        cursor: Option<&TranscriptCursor>,
+        max_items: Option<usize>,
+    ) -> Result<TranscriptTailResult, String> {
+        let backend = self.backend_for(host_id)?;
+        backend.transcript_tail(path, cursor, max_items)
+    }
+
+    fn connection_for(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<(String, Arc<SshConnection>), String> {
+        let resolved = match host_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => self
+                .active_host
+                .lock()
+                .ok()
+                .and_then(|active| active.clone())
+                .ok_or_else(|| "no active SSH connection".to_owned())?,
+        };
+        let connection = self
+            .ssh
+            .get(&resolved)
+            .filter(|connection| connection.is_connected())
+            .ok_or_else(|| format!("no active SSH connection for host `{resolved}`"))?;
+        Ok((resolved, connection))
+    }
+
+    fn clear_attachments(&self, host_id: &str) {
+        let client = self
+            .hc_clients
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(host_id));
+        let backend = self
+            .backends
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(host_id));
+        if let Ok(mut set) = self.windows_hosts.lock() {
+            set.remove(host_id);
+        }
+        if let Ok(mut set) = self.unavailable_backends.lock() {
+            set.remove(host_id);
+        }
+        if let Some(client) = client {
+            client.close();
+        }
+        if let Some(backend) = backend {
+            backend.close();
+        }
+    }
+
+    /// Parse and dispatch one JSON command request.
+    ///
+    /// Supported commands: `keys.get`, `keys.regenerate`, `hosts.list`,
+    /// `hosts.parse`, `hosts.add`, `hosts.remove`, `tofu.list`, `tofu.reset`,
+    /// `ssh.connect`, `ssh.disconnect`, `ssh.probe`, `agents.probe`,
+    /// `hc.templates`, `hc.run`, `transcript.match`, `transcript.tail`,
+    /// `hc.call`.
+    pub fn handle_command_json(&self, json_req: &str) -> String {
+        let request: CommandRequest = match serde_json::from_str(json_req) {
+            Ok(request) => request,
+            Err(err) => {
+                return error_json("invalid_request", &format!("invalid JSON request: {err}"));
+            }
+        };
+        let Some(cmd) = request
+            .cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cmd| !cmd.is_empty())
+        else {
+            return error_json("invalid_request", "request is missing a `cmd` field");
+        };
+        let params = if request.params.is_null() {
+            json!({})
+        } else {
+            request.params
+        };
+        match self.dispatch(cmd, &params) {
+            Ok(data) => ok_json(data),
+            Err(err) => error_json(err.code, &err.message),
+        }
+    }
+
+    fn dispatch(&self, cmd: &str, params: &Value) -> Result<Value, CmdError> {
+        match cmd {
+            "keys.get" => to_json(self.key_info()),
+            "keys.regenerate" => {
+                let comment = param_string(params, &["comment"]);
+                let info = self
+                    .regenerate_key(comment.as_deref())
+                    .map_err(|err| CmdError::new("keys_error", err))?;
+                let mut value = to_json(info)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("regenerated".into(), json!(true));
+                }
+                Ok(value)
+            }
+            "hosts.list" => to_json(self.hosts_list()),
+            "hosts.parse" => {
+                let target = param_string(params, &["target", "raw", "address"])
+                    .or_else(|| param_string(params, &["ssh_target", "sshTarget"]))
+                    .ok_or_else(|| {
+                        CmdError::invalid_params(
+                            "missing required string parameter `target`",
+                        )
+                    })?;
+                let parsed =
+                    parse_ssh_target(&target).map_err(|err| CmdError::new("invalid_target", err))?;
+                to_json(parsed)
+            }
+            "hosts.add" => {
+                let config = host_config_from_params(params)?;
+                let saved = self
+                    .hosts_add(config)
+                    .map_err(|err| CmdError::new("hosts_error", err))?;
+                to_json(saved)
+            }
+            "hosts.remove" => {
+                let id = require_string(params, "id")?;
+                let removed = self
+                    .hosts_remove(&id)
+                    .map_err(|err| CmdError::new("hosts_error", err))?;
+                Ok(json!({ "removed": removed }))
+            }
+            "tofu.list" => to_json(self.tofu_list()),
+            "tofu.reset" => {
+                let host = require_string(params, "host")?;
+                let port = optional_port(params, "port", DEFAULT_SSH_PORT)?;
+                let removed = self
+                    .tofu_reset(&host, port)
+                    .map_err(|err| CmdError::new("tofu_error", err))?;
+                Ok(json!({ "removed": removed }))
+            }
+            "ssh.connect" => {
+                let config = self.resolve_connect_config(params)?;
+                match self.connect_host(&config) {
+                    Ok(info) => to_json(info),
+                    Err(err) => {
+                        if err.contains("host key mismatch") {
+                            Err(CmdError::new("host_key_mismatch", err))
+                        } else {
+                            Err(CmdError::new("ssh_error", err))
+                        }
+                    }
+                }
+            }
+            "ssh.disconnect" => {
+                let host_id = param_string(params, &["id", "host_id", "hostId"]);
+                let disconnected = self.disconnect_host(host_id.as_deref());
+                Ok(json!({ "disconnected": disconnected }))
+            }
+            "ssh.probe" => {
+                let host_id = param_string(params, &["id", "host_id", "hostId"]);
+                match self.probe_host(host_id.as_deref()) {
+                    Ok(probe) => to_json(probe),
+                    Err(err) => Err(map_connection_error(err, "probe_error")),
+                }
+            }
+            "agents.probe" => {
+                let host_id = param_string(params, &["id", "host_id", "hostId"]);
+                let agents = self
+                    .probe_agents(host_id.as_deref())
+                    .map_err(|err| map_connection_error(err, "probe_error"))?;
+                to_json(agents)
+            }
+            "hc.templates" => {
+                let host_id = param_string(params, &["id", "host_id", "hostId"]);
+                self.list_templates(host_id.as_deref())
+                    .map_err(|err| map_connection_error(err, "hc_error"))
+            }
+            "hc.run" => {
+                let host_id = param_string(params, &["id", "host_id", "hostId"]);
+                let spec = terminal_run_spec_from_params(params)?;
+                self.create_terminal(host_id.as_deref(), &spec)
+                    .map_err(|err| map_connection_error(err, "hc_error"))
+            }
+            "transcript.match" => {
+                let cwd = require_string(params, "cwd")?;
+                let app_hint = param_string(params, &["app_hint", "appHint"]);
+                let pid_hint = optional_u64(params, &["pid_hint", "pidHint"])?
+                    .map(|value| {
+                        u32::try_from(value).map_err(|_| {
+                            CmdError::invalid_params("parameter `pid_hint` is out of range")
+                        })
+                    })
+                    .transpose()?;
+                let start_ts_ms =
+                    optional_u64(params, &["start_ts_ms", "startTsMs"])?;
+                let host_id = param_string(params, &["host_id", "hostId", "id"]);
+                let backend = self
+                    .backend_for(host_id.as_deref())
+                    .map_err(|err| map_connection_error(err, "backend_error"))?;
+                let candidates = backend
+                    .transcript_match(
+                        &cwd,
+                        app_hint.as_deref(),
+                        pid_hint,
+                        start_ts_ms,
+                    )
+                    .map_err(|err| CmdError::new("backend_error", err))?;
+                to_json(candidates)
+            }
+            "transcript.tail" => {
+                let path = require_string(params, "path")?;
+                let cursor = match params.get("cursor") {
+                    Some(Value::Null) | None => None,
+                    Some(value) => Some(
+                        serde_json::from_value::<TranscriptCursor>(value.clone()).map_err(
+                            |err| {
+                                CmdError::invalid_params(format!(
+                                    "parameter `cursor` is invalid: {err}"
+                                ))
+                            },
+                        )?,
+                    ),
+                };
+                let max_items = optional_u64(params, &["max_items", "maxItems"])?
+                    .map(|value| {
+                        usize::try_from(value).map_err(|_| {
+                            CmdError::invalid_params("parameter `max_items` is out of range")
+                        })
+                    })
+                    .transpose()?;
+                let host_id = param_string(params, &["host_id", "hostId", "id"]);
+                let backend = self
+                    .backend_for(host_id.as_deref())
+                    .map_err(|err| map_connection_error(err, "backend_error"))?;
+                let result = backend
+                    .transcript_tail(&path, cursor.as_ref(), max_items)
+                    .map_err(|err| CmdError::new("backend_error", err))?;
+                to_json(result)
+            }
+            "hc.call" => {
+                let method = require_string(params, "method")?;
+                let call_params = match params.get("params") {
+                    Some(Value::Null) | None => json!({}),
+                    Some(value) => value.clone(),
+                };
+                let timeout_ms =
+                    optional_u64(params, &["timeout_ms", "timeoutMs"])?.unwrap_or(5_000);
+                let host_id = param_string(params, &["host_id", "hostId", "id"]);
+                let client = self
+                    .hc_client_for(host_id.as_deref())
+                    .map_err(|err| map_connection_error(err, "ssh_error"))?;
+                client
+                    .call_with_timeout(&method, call_params, Duration::from_millis(timeout_ms))
+                    .map_err(|err| CmdError::new("hc_error", err))
+            }
+            other => Err(CmdError::new(
+                "unknown_command",
+                format!("unknown command `{other}`"),
+            )),
+        }
+    }
+
+    fn resolve_connect_config(&self, params: &Value) -> Result<HostConfig, CmdError> {
+        let id = param_string(params, &["id", "host_id", "hostId"]);
+        if let Some(id) = id {
+            if let Some(stored) = self.hosts.get(&id) {
+                return Ok(stored);
+            }
+            let has_inline_host = params.get("host").is_some()
+                || params.get("config").is_some()
+                || param_string(params, &["target", "raw", "address"]).is_some();
+            if has_inline_host {
+                let mut config = host_config_from_params(params)?;
+                config.id = id;
+                return Ok(config);
+            }
+            return Err(CmdError::new(
+                "not_found",
+                format!("host `{id}` not found"),
+            ));
+        }
+        host_config_from_params(params)
+    }
+}
+
+impl Drop for MobileCore {
+    fn drop(&mut self) {
+        let _ = self.disconnect_host(None);
+    }
+}
+
+fn is_permanent_backend_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("mismatch")
+        || lower.contains("closed stdout")
+        || lower.contains("not found")
+        || lower.contains("cannot execute")
+        || lower.contains("permission denied")
+}
+
+/// Encode a PowerShell script as UTF-16LE base64 for `-EncodedCommand`.
+fn encode_powershell_command(script: &str) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn host_config_from_params(params: &Value) -> Result<HostConfig, CmdError> {
+    let nested = params
+        .get("config")
+        .filter(|value| value.is_object())
+        .or_else(|| params.get("host").filter(|value| value.is_object()));
+    if let Some(object) = nested {
+        let mut config: HostConfig = serde_json::from_value(object.clone())
+            .map_err(|err| CmdError::invalid_params(format!("invalid host config: {err}")))?;
+        config
+            .normalize()
+            .map_err(|err| CmdError::invalid_params(err))?;
+        return Ok(config);
+    }
+
+    let mut config = HostConfig::default();
+    if let Some(id) = param_string(params, &["id"]) {
+        config.id = id;
+    }
+    if let Some(name) = param_string(params, &["name", "alias"]) {
+        config.name = name;
+    }
+    if let Some(user) = param_string(params, &["user", "username"]) {
+        config.user = user;
+    }
+    if let Some(fingerprint) = param_string(params, &["fingerprint"]) {
+        config.fingerprint = fingerprint;
+    }
+    if let Some(version) = param_string(params, &["hc_version", "hcVersion"]) {
+        config.hc_version = version;
+    }
+    if let Some(version) = param_string(params, &["agent_version", "agentVersion"]) {
+        config.agent_version = version;
+    }
+    if let Some(seen) = param_string(params, &["last_seen", "lastSeen"]) {
+        config.last_seen = seen;
+    }
+
+    let host_field = params
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+    let target = param_string(params, &["target", "raw", "address"])
+        .or_else(|| param_string(params, &["ssh_target", "sshTarget"]));
+    if let Some(host) = host_field {
+        config.host = host.to_owned();
+    } else if let Some(target) = target {
+        let parsed =
+            parse_ssh_target(&target).map_err(|err| CmdError::new("invalid_target", err))?;
+        config.host = parsed.host;
+        config.port = parsed.port;
+        if let Some(user) = parsed.user {
+            if params.get("user").is_none() && params.get("username").is_none() {
+                config.user = user;
+            }
+        }
+    } else {
+        return Err(CmdError::invalid_params(
+            "missing required `host` or `target` parameter",
+        ));
+    }
+
+    if let Some(port) = params.get("port").filter(|value| !value.is_null()) {
+        config.port = parse_port_value(port)?;
+    }
+    config
+        .normalize()
+        .map_err(|err| CmdError::invalid_params(err))?;
+    Ok(config)
+}
+
+fn parse_port_value(value: &Value) -> Result<u16, CmdError> {
+    let port = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .filter(|port| (1..=u64::from(u16::MAX)).contains(port))
+            .map(|port| port as u16),
+        Value::String(text) => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|port| (1..=u32::from(u16::MAX)).contains(port))
+            .map(|port| port as u16),
+        _ => None,
+    };
+    port.ok_or_else(|| {
+        CmdError::invalid_params("parameter `port` must be an integer in 1..=65535")
+    })
+}
+
+fn optional_port(params: &Value, key: &str, default: u16) -> Result<u16, CmdError> {
+    match params.get(key) {
+        Some(Value::Null) | None => Ok(default),
+        Some(value) => parse_port_value(value),
+    }
+}
+
+fn param_string(params: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(text) = params.get(*key).and_then(Value::as_str) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn require_string(params: &Value, key: &str) -> Result<String, CmdError> {
+    match params.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+        Some(Value::Null) | None => Err(CmdError::invalid_params(format!(
+            "missing required parameter `{key}`"
+        ))),
+        Some(_) => Err(CmdError::invalid_params(format!(
+            "parameter `{key}` must be a non-empty string"
+        ))),
+    }
+}
+
+fn optional_u64(params: &Value, keys: &[&str]) -> Result<Option<u64>, CmdError> {
+    for key in keys {
+        match params.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(value) => {
+                let number = value.as_u64().ok_or_else(|| {
+                    CmdError::invalid_params(format!(
+                        "parameter `{key}` must be a non-negative integer"
+                    ))
+                })?;
+                return Ok(Some(number));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn optional_bool(params: &Value, keys: &[&str]) -> Result<Option<bool>, CmdError> {
+    for key in keys {
+        match params.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(value) => {
+                let Some(flag) = value.as_bool() else {
+                    return Err(CmdError::invalid_params(format!(
+                        "parameter `{key}` must be a boolean"
+                    )));
+                };
+                return Ok(Some(flag));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn terminal_run_spec_from_params(
+    params: &Value,
+) -> Result<yard_hc::TerminalRunSpec, CmdError> {
+    let argv = match params.get("argv") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    CmdError::invalid_params("parameter `argv` must be an array of strings")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(CmdError::invalid_params(
+                "parameter `argv` must be an array of strings",
+            ));
+        }
+    };
+    let size = match params.get("size") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let cols = value
+                .get("cols")
+                .and_then(Value::as_u64)
+                .or_else(|| value.get(0).and_then(Value::as_u64));
+            let rows = value
+                .get("rows")
+                .and_then(Value::as_u64)
+                .or_else(|| value.get(1).and_then(Value::as_u64));
+            let (Some(cols), Some(rows)) = (cols, rows) else {
+                return Err(CmdError::invalid_params(
+                    "parameter `size` must contain `cols` and `rows`",
+                ));
+            };
+            let cols = u16::try_from(cols)
+                .map_err(|_| CmdError::invalid_params("parameter `size.cols` is out of range"))?;
+            let rows = u16::try_from(rows)
+                .map_err(|_| CmdError::invalid_params("parameter `size.rows` is out of range"))?;
+            Some((cols, rows))
+        }
+    };
+    let labels = match params.get("labels") {
+        Some(value) if value.is_object() => value.clone(),
+        _ => json!({}),
+    };
+    Ok(yard_hc::TerminalRunSpec {
+        argv,
+        line: param_string(params, &["line"]),
+        cwd: param_string(params, &["cwd"]),
+        labels,
+        on: param_string(params, &["on", "machine"]),
+        size,
+        keep: optional_bool(params, &["keep"])?.unwrap_or(false),
+        display: params
+            .get("display")
+            .filter(|value| !value.is_null())
+            .cloned(),
+        name: param_string(params, &["name"]),
+        no_parent: optional_bool(params, &["no_parent", "noParent"])?.unwrap_or(false),
+    })
+}
+
+fn map_connection_error(message: String, fallback_code: &'static str) -> CmdError {
+    if message.contains("no active SSH connection") || message.contains("connection is closed") {
+        CmdError::not_connected(message)
+    } else {
+        CmdError::new(fallback_code, message)
+    }
+}
+
+fn to_json<T: Serialize>(value: T) -> Result<Value, CmdError> {
+    serde_json::to_value(value)
+        .map_err(|err| CmdError::new("serialization_error", format!("{err}")))
+}
+
+fn ok_json(data: Value) -> String {
+    json!({ "ok": true, "data": data }).to_string()
+}
+
+fn error_json(code: &str, message: &str) -> String {
+    json!({
+        "ok": false,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yard-mobile-core-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn response(core: &MobileCore, request: &str) -> Value {
+        let text = core.handle_command_json(request);
+        serde_json::from_str(&text).unwrap_or_else(|err| {
+            panic!("response was not valid JSON ({err}): {text}");
+        })
+    }
+
+    #[test]
+    fn keys_commands_roundtrip() {
+        let core = MobileCore::in_memory().expect("in-memory core");
+        let got = response(&core, r#"{"cmd":"keys.get"}"#);
+        assert_eq!(got["ok"], true);
+        assert!(got["data"]["publicKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519 "));
+        assert!(got["data"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("SHA256:"));
+        assert_eq!(got["data"]["comment"], "yard@android");
+        let first_public = got["data"]["publicKey"].as_str().unwrap().to_owned();
+        let first_fp = got["data"]["fingerprint"].as_str().unwrap().to_owned();
+
+        let regen = response(
+            &core,
+            r#"{"cmd":"keys.regenerate","params":{"comment":"yard@test"}}"#,
+        );
+        assert_eq!(regen["ok"], true);
+        assert_eq!(regen["data"]["regenerated"], true);
+        assert_eq!(regen["data"]["comment"], "yard@test");
+        let second_public = regen["data"]["publicKey"].as_str().unwrap();
+        let second_fp = regen["data"]["fingerprint"].as_str().unwrap();
+        assert_ne!(second_public, first_public);
+        assert_ne!(second_fp, first_fp);
+        assert!(second_public.ends_with(" yard@test"));
+
+        let got_again = response(&core, r#"{"cmd":"keys.get"}"#);
+        assert_eq!(got_again["data"]["publicKey"], second_public);
+        assert_eq!(got_again["data"]["fingerprint"], second_fp);
+    }
+
+    #[test]
+    fn hosts_commands_roundtrip() {
+        let core = MobileCore::in_memory().expect("in-memory core");
+        let parsed = response(
+            &core,
+            r#"{"cmd":"hosts.parse","params":{"target":"alice@example.com:2222"}}"#,
+        );
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["host"], "example.com");
+        assert_eq!(parsed["data"]["port"], 2222);
+        assert_eq!(parsed["data"]["user"], "alice");
+
+        let bad = response(
+            &core,
+            r#"{"cmd":"hosts.parse","params":{"target":"example.com:abc"}}"#,
+        );
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["code"], "invalid_target");
+        assert!(bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("port"));
+
+        let added = response(
+            &core,
+            r#"{"cmd":"hosts.add","params":{"id":"vps","name":"VPS","host":"example.com","port":2222,"user":"alice"}}"#,
+        );
+        assert_eq!(added["ok"], true);
+        assert_eq!(added["data"]["id"], "vps");
+        assert_eq!(added["data"]["hcVersion"], "");
+
+        let added_target = response(
+            &core,
+            r#"{"cmd":"hosts.add","params":{"name":"Tailscale","target":"bob@[2001:db8::1]:2200"}}"#,
+        );
+        assert_eq!(added_target["ok"], true);
+        assert_eq!(added_target["data"]["host"], "2001:db8::1");
+        assert_eq!(added_target["data"]["port"], 2200);
+        assert_eq!(added_target["data"]["user"], "bob");
+        assert_eq!(added_target["data"]["id"], "tailscale");
+
+        let listed = response(&core, r#"{"cmd":"hosts.list"}"#);
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["data"].as_array().unwrap().len(), 2);
+
+        let duplicate = response(
+            &core,
+            r#"{"cmd":"hosts.add","params":{"id":"vps","host":"other.example.com"}}"#,
+        );
+        assert_eq!(duplicate["ok"], false);
+        assert_eq!(duplicate["error"]["code"], "hosts_error");
+
+        let missing = response(
+            &core,
+            r#"{"cmd":"hosts.add","params":{"id":"nope"}}"#,
+        );
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["error"]["code"], "invalid_params");
+
+        let removed = response(
+            &core,
+            r#"{"cmd":"hosts.remove","params":{"id":"vps"}}"#,
+        );
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["data"]["removed"], true);
+        let removed_again = response(
+            &core,
+            r#"{"cmd":"hosts.remove","params":{"id":"vps"}}"#,
+        );
+        assert_eq!(removed_again["data"]["removed"], false);
+
+        let listed_after = response(&core, r#"{"cmd":"hosts.list"}"#);
+        assert_eq!(listed_after["data"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tofu_commands_roundtrip() {
+        let core = MobileCore::in_memory().expect("in-memory core");
+        let empty = response(&core, r#"{"cmd":"tofu.list"}"#);
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["data"].as_array().unwrap().len(), 0);
+
+        let fp = "SHA256:commandtest";
+        let status = core
+            .tofu()
+            .verify_or_trust("example.com", 22, fp)
+            .expect("trust");
+        assert!(matches!(status, TofuStatus::TrustedFirstUse { .. }));
+
+        let listed = response(&core, r#"{"cmd":"tofu.list"}"#);
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["host"], "example.com");
+        assert_eq!(listed["data"][0]["port"], 22);
+        assert_eq!(listed["data"][0]["fingerprint"], fp);
+
+        let reset = response(
+            &core,
+            r#"{"cmd":"tofu.reset","params":{"host":"example.com"}}"#,
+        );
+        assert_eq!(reset["ok"], true);
+        assert_eq!(reset["data"]["removed"], true);
+        let reset_again = response(
+            &core,
+            r#"{"cmd":"tofu.reset","params":{"host":"example.com","port":22}}"#,
+        );
+        assert_eq!(reset_again["data"]["removed"], false);
+        let bad_port = response(
+            &core,
+            r#"{"cmd":"tofu.reset","params":{"host":"example.com","port":70000}}"#,
+        );
+        assert_eq!(bad_port["ok"], false);
+        assert_eq!(bad_port["error"]["code"], "invalid_params");
+    }
+
+    #[test]
+    fn disconnected_and_unknown_commands_return_structured_errors() {
+        let core = MobileCore::in_memory().expect("in-memory core");
+
+        let hc = response(
+            &core,
+            r#"{"cmd":"hc.call","params":{"method":"server.status"}}"#,
+        );
+        assert_eq!(hc["ok"], false);
+        assert_eq!(hc["error"]["code"], "not_connected");
+
+        let transcript_match = response(
+            &core,
+            r#"{"cmd":"transcript.match","params":{"cwd":"/tmp"}}"#,
+        );
+        assert_eq!(transcript_match["ok"], false);
+        assert_eq!(transcript_match["error"]["code"], "not_connected");
+
+        let transcript_tail = response(
+            &core,
+            r#"{"cmd":"transcript.tail","params":{"path":"/tmp/a.jsonl"}}"#,
+        );
+        assert_eq!(transcript_tail["ok"], false);
+        assert_eq!(transcript_tail["error"]["code"], "not_connected");
+
+        let probe = response(&core, r#"{"cmd":"ssh.probe"}"#);
+        assert_eq!(probe["ok"], false);
+        assert_eq!(probe["error"]["code"], "not_connected");
+
+        let agents_probe = response(&core, r#"{"cmd":"agents.probe"}"#);
+        assert_eq!(agents_probe["ok"], false);
+        assert_eq!(agents_probe["error"]["code"], "not_connected");
+
+        let templates = response(&core, r#"{"cmd":"hc.templates"}"#);
+        assert_eq!(templates["ok"], false);
+        assert_eq!(templates["error"]["code"], "not_connected");
+
+        let run = response(
+            &core,
+            r#"{"cmd":"hc.run","params":{"argv":["claude"],"keep":true,"no_parent":true}}"#,
+        );
+        assert_eq!(run["ok"], false);
+        assert_eq!(run["error"]["code"], "not_connected");
+
+        let disconnect = response(&core, r#"{"cmd":"ssh.disconnect"}"#);
+        assert_eq!(disconnect["ok"], true);
+        assert_eq!(disconnect["data"]["disconnected"], false);
+
+        let unknown = response(&core, r#"{"cmd":"nope.nope"}"#);
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["error"]["code"], "unknown_command");
+
+        let invalid = response(&core, "not json");
+        assert_eq!(invalid["ok"], false);
+        assert_eq!(invalid["error"]["code"], "invalid_request");
+
+        let missing_cmd = response(&core, r#"{"params":{}}"#);
+        assert_eq!(missing_cmd["ok"], false);
+        assert_eq!(missing_cmd["error"]["code"], "invalid_request");
+
+        let missing_method = response(&core, r#"{"cmd":"hc.call"}"#);
+        assert_eq!(missing_method["ok"], false);
+        assert_eq!(missing_method["error"]["code"], "invalid_params");
+
+        let alias_cmd = response(&core, r#"{"command":"keys.get"}"#);
+        assert_eq!(alias_cmd["ok"], true);
+    }
+
+    #[test]
+    fn file_backed_core_persists_keys_hosts_and_tofu() {
+        let dir = temp_dir("persist");
+        let first_public;
+        let first_fp;
+        {
+            let core = MobileCore::open(&dir).expect("open core");
+            let keys = response(&core, r#"{"cmd":"keys.get"}"#);
+            first_public = keys["data"]["publicKey"].as_str().unwrap().to_owned();
+            first_fp = keys["data"]["fingerprint"].as_str().unwrap().to_owned();
+
+            let added = response(
+                &core,
+                r#"{"cmd":"hosts.add","params":{"id":"h1","name":"H1","host":"example.com","port":22,"user":"root"}}"#,
+            );
+            assert_eq!(added["ok"], true);
+            core.tofu()
+                .verify_or_trust("example.com", 22, "SHA256:persisted")
+                .expect("trust persisted");
+        }
+
+        assert!(dir.join("keys").join("id_ed25519").is_file());
+        assert!(dir.join("hosts.json").is_file());
+        assert!(dir.join("known_hosts.json").is_file());
+
+        {
+            let core = MobileCore::open(&dir).expect("reopen core");
+            let keys = response(&core, r#"{"cmd":"keys.get"}"#);
+            assert_eq!(keys["data"]["publicKey"], first_public);
+            assert_eq!(keys["data"]["fingerprint"], first_fp);
+
+            let hosts = response(&core, r#"{"cmd":"hosts.list"}"#);
+            assert_eq!(hosts["data"].as_array().unwrap().len(), 1);
+            assert_eq!(hosts["data"][0]["id"], "h1");
+
+            let tofu = response(&core, r#"{"cmd":"tofu.list"}"#);
+            assert_eq!(tofu["data"].as_array().unwrap().len(), 1);
+            assert_eq!(tofu["data"][0]["fingerprint"], "SHA256:persisted");
+
+            let mismatch = core
+                .tofu()
+                .verify_or_trust("example.com", 22, "SHA256:changed")
+                .expect("mismatch result");
+            assert!(matches!(mismatch, TofuStatus::Mismatch { .. }));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn powershell_encoded_command_and_backend_error_helpers() {
+        // UTF-16LE base64 of "hi" -> "aABpAA==" and "a" -> "YQA="
+        assert_eq!(encode_powershell_command("hi"), "aABpAA==");
+        assert_eq!(encode_powershell_command("a"), "YQA=");
+        assert!(is_permanent_backend_error("protocol mismatch: expected 5, got 3"));
+        assert!(is_permanent_backend_error("yard-agent closed stdout"));
+        assert!(is_permanent_backend_error("yard-agent: not found"));
+        assert!(!is_permanent_backend_error("temporary timeout"));
+    }
+}

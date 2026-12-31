@@ -1,0 +1,176 @@
+//! Lightweight stdio companion daemon for `neo-yard` remote SSH hosts.
+//!
+//! Reuses `yard-backend`'s pure-Rust filesystem, search, and Git helpers so
+//! remote hosts behave identically to local workspaces without touching
+//! `herdr-core`'s PTY stream.
+
+use std::io::{self, BufRead, Write};
+
+use yard_backend::{files, read_dir_entries, search, transcript};
+use yard_core::{
+    AGENT_PROTOCOL_VERSION, AgentEnvelope, AgentReply, AgentRequest, AgentResponse, PingInfo,
+};
+
+fn handle(req: AgentRequest) -> Result<AgentResponse, String> {
+    match req {
+        AgentRequest::Ping => Ok(AgentResponse::Pong(PingInfo {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            hostname: std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .ok(),
+        })),
+        AgentRequest::ListDir { path } => Ok(AgentResponse::DirEntries {
+            entries: read_dir_entries(&path)?,
+        }),
+        AgentRequest::ListDrives => Ok(AgentResponse::Drives {
+            drives: yard_backend::drives::local_drives(),
+        }),
+        AgentRequest::ReadFileMeta { path } => {
+            Ok(AgentResponse::FileMeta(files::read_file_meta_local(&path)?))
+        }
+        AgentRequest::ReadFileMetaWithEncoding { path, encoding } => {
+            Ok(AgentResponse::FileMeta(
+                files::read_file_meta_with_encoding_local(&path, encoding.as_deref())?,
+            ))
+        }
+        AgentRequest::ReadFileBytes { path, max_bytes } => Ok(AgentResponse::FileBytes(
+            files::read_file_bytes_local(&path, max_bytes)?,
+        )),
+        AgentRequest::ReadFileChunk { path, offset, len } => Ok(AgentResponse::FileChunk(
+            files::read_file_chunk_local(&path, offset, len)?,
+        )),
+        AgentRequest::WriteFile {
+            path,
+            content,
+            eol,
+            encoding,
+            bom,
+        } => Ok(AgentResponse::FileSaved(files::write_file_local(
+            &path, &content, &eol, &encoding, bom,
+        )?)),
+        AgentRequest::Search {
+            root,
+            query,
+            case_sensitive,
+            use_regex,
+            include_glob,
+            max_results,
+        } => Ok(AgentResponse::SearchResults(search::search_local(
+            &root,
+            &query,
+            case_sensitive,
+            use_regex,
+            include_glob.as_deref(),
+            max_results,
+        )?)),
+        AgentRequest::GitStatus { path } => Ok(AgentResponse::GitStatus(files::git_status_local(&path))),
+        AgentRequest::GitDiffFile {
+            repo_path,
+            rel_path,
+        } => Ok(AgentResponse::GitDiff(files::git_diff_file_local(
+            &repo_path, &rel_path,
+        )?)),
+        AgentRequest::GitBinaryDiffFile {
+            repo_path,
+            rel_path,
+            max_bytes,
+        } => Ok(AgentResponse::GitBinaryDiff(
+            files::git_diff_binary_file_local(&repo_path, &rel_path, max_bytes)?,
+        )),
+        AgentRequest::CreateFile { path } => {
+            files::create_file_local(&path)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::CreateDir { path } => {
+            files::create_dir_local(&path)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::RenamePath { from, to } => {
+            files::rename_path_local(&from, &to)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::DeletePath { path } => {
+            files::delete_path_local(&path)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::GitStage { repo_path, path } => {
+            files::git_stage_local(&repo_path, &path)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::GitUnstage { repo_path, path } => {
+            files::git_unstage_local(&repo_path, &path)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::GitDiscard { repo_path, path } => {
+            files::git_discard_local(&repo_path, &path)?;
+            Ok(AgentResponse::Ack)
+        }
+        AgentRequest::GitCommit { repo_path, message } => {
+            let hash = files::git_commit_local(&repo_path, &message)?;
+            Ok(AgentResponse::Committed { hash })
+        }
+        AgentRequest::TranscriptMatch {
+            cwd,
+            app_hint,
+            pid_hint,
+            start_ts_ms,
+        } => Ok(AgentResponse::TranscriptCandidates {
+            candidates: transcript::match_candidates(
+                &cwd,
+                app_hint.as_deref(),
+                pid_hint,
+                start_ts_ms,
+            ),
+        }),
+        AgentRequest::TranscriptTail {
+            path,
+            cursor,
+            max_items,
+        } => Ok(AgentResponse::TranscriptTail(transcript::tail_events(
+            &path,
+            cursor.as_ref(),
+            max_items.unwrap_or(200),
+        )?)),
+    }
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<AgentEnvelope>(&line) {
+            Ok(env) => AgentReply {
+                id: env.id,
+                result: handle(env.request),
+            },
+            Err(e) => AgentReply {
+                id: 0,
+                result: Err(format!("invalid request: {e}")),
+            },
+        };
+        let json = match serde_json::to_string(&reply) {
+            Ok(s) => s,
+            Err(e) => serde_json::to_string(&AgentReply {
+                id: reply.id,
+                result: Err(format!("reply serialize error: {e}")),
+            })
+            .unwrap_or_else(|_| {
+                format!("{{\"id\":{},\"result\":{{\"Err\":\"reply serialize error\"}}}}", reply.id)
+            }),
+        };
+        if writeln!(out, "{json}").is_err() || out.flush().is_err() {
+            break;
+        }
+    }
+}

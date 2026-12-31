@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="leftWing" x1="258" y1="262" x2="544" y2="778" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#85cdff"/>
+      <stop offset="34%" stop-color="#3d8cff"/>
+      <stop offset="72%" stop-color="#1d5ef0"/>
+      <stop offset="100%" stop-color="#153cb8"/>
+    </linearGradient>
+    <linearGradient id="leftWingGloss" x1="274" y1="268" x2="490" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#cfeaff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="leftWingRim" x1="258" y1="262" x2="544" y2="778" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="40%" stop-color="#b5dcff" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#4d8dff" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="stemBevel" x1="454" y1="538" x2="570" y2="776" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.42"/>
+      <stop offset="45%" stop-color="#2563eb" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0b1d5e" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="rightWing" x1="766" y1="262" x2="454" y2="622" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a5fbff"/>
+      <stop offset="30%" stop-color="#3cdff2"/>
+      <stop offset="68%" stop-color="#1aa8f6"/>
+      <stop offset="100%" stop-color="#2072f0"/>
+    </linearGradient>
+    <linearGradient id="rightWingGloss" x1="740" y1="268" x2="520" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.56"/>
+      <stop offset="52%" stop-color="#d8fcff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rightWingRim" x1="766" y1="262" x2="454" y2="622" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="45%" stop-color="#c3f9ff" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#88ceff" stop-opacity="0.48"/>
+    </linearGradient>
+    <radialGradient id="foldGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="40%" stop-color="#8ff3ff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Scaled slightly inward to stay inside Android's 66dp/108dp adaptive safe zone -->
+  <g transform="translate(512 512) scale(0.78) translate(-512 -512)">
+    <!-- Soft shadow silhouette beneath left wing -->
+    <path d="M 272 280 L 368 280 C 386 280, 398 288, 408 302 L 562 522 C 572 536, 574 552, 574 570 L 574 748 C 574 770, 558 786, 536 786 L 488 786 C 466 786, 450 770, 450 748 L 450 576 C 450 560, 446 548, 437 534 L 254 308 C 242 293, 253 280, 272 280 Z" fill="#01040b" opacity="0.34"/>
+
+    <!-- Left sapphire ribbon wing -->
+    <path d="M 272 266 L 368 266 C 386 266, 398 274, 408 288 L 562 508 C 572 522, 574 538, 574 556 L 574 734 C 574 756, 558 772, 536 772 L 488 772 C 466 772, 450 756, 450 734 L 450 562 C 450 546, 446 534, 437 520 L 254 294 C 242 279, 253 266, 272 266 Z" fill="url(#leftWing)"/>
+    <path d="M 272 266 L 368 266 C 386 266, 398 274, 408 288 L 512 436 L 432 510 L 254 294 C 242 279, 253 266, 272 266 Z" fill="url(#leftWingGloss)"/>
+    <path d="M 512 528 L 574 556 L 574 734 C 574 756, 558 772, 536 772 L 512 772 Z" fill="url(#stemBevel)"/>
+    <path d="M 272 268 L 368 268 C 385 268, 397 275, 406 289 L 560 509 C 570 523, 572 538, 572 556 L 572 734 C 572 755, 557 770, 536 770 L 488 770 C 467 770, 452 755, 452 734 L 452 562 C 452 546, 448 534, 439 520 L 256 294 C 245 280, 255 268, 272 268 Z" stroke="url(#leftWingRim)" stroke-width="3"/>
+
+    <!-- Junction fold shadow -->
+    <path d="M 512 440 L 456 544 L 460 598 L 574 552 L 574 470 Z" fill="#03122d" opacity="0.38"/>
+
+    <!-- Right overlapping cyan crystal wing -->
+    <path d="M 656 266 L 752 266 C 771 266, 782 279, 770 294 L 562 562 C 552 575, 538 582, 522 582 L 468 582 C 453 582, 447 564, 456 549 L 616 288 C 626 274, 638 266, 656 266 Z" fill="url(#rightWing)"/>
+    <path d="M 656 266 L 752 266 C 771 266, 782 279, 770 294 L 622 486 L 548 400 L 616 288 C 626 274, 638 266, 656 266 Z" fill="url(#rightWingGloss)"/>
+    <path d="M 656 268 L 752 268 C 769 268, 779 280, 768 294 L 560 561 C 550 573, 537 580, 522 580 L 468 580 C 455 580, 449 564, 458 550 L 618 289 C 627 275, 639 268, 656 268 Z" stroke="url(#rightWingRim)" stroke-width="3"/>
+
+    <ellipse cx="526" cy="512" rx="92" ry="68" fill="url(#foldGlow)" opacity="0.28"/>
+    <path d="M 464 552 L 620 298" stroke="#e6fcff" stroke-opacity="0.28" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

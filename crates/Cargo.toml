@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "vendor/ghostty-vt-sys",
+    "vendor/ghostty-vt",
+    "yard-core",
+    "yard-hc",
+    "yard-vt",
+    "yard-backend",
+    "yard-agent",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+repository = "https://github.com/skyland-zero/neo-yard"
+
+[workspace.dependencies]
+ghostty-vt-sys = { path = "vendor/ghostty-vt-sys", version = "0.9.0" }
+ghostty-vt = { path = "vendor/ghostty-vt", version = "0.9.0" }
+yard-core = { path = "yard-core" }
+yard-hc = { path = "yard-hc" }
+yard-vt = { path = "yard-vt" }
+yard-backend = { path = "yard-backend" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+ignore = "0.4"
+regex = "1"

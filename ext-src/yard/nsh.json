@@ -1,0 +1,7 @@
+{
+  "name": "Yard",
+  "id": "com.skyland.neoyard.yard",
+  "version": "0.2.1",
+  "build": 3,
+  "entry": "Yard.tsx"
+}

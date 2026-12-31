@@ -1,0 +1,653 @@
+//! Inbox: floating iOS 26 large-title header with Liquid Glass orbs, filter
+//! pills and grouped agent session cards.
+
+use nsh_core::prelude::*;
+
+use crate::models::{AgentSession, AgentStatus, InboxFilter, sort_agent_sessions};
+use crate::state::AppState;
+use crate::theme::{FONT_MONO, rgba_u8, status_color, with_alpha};
+use crate::ui::{
+    CardRim, GlassOpts, PillTone, action_pill, content_card, glass_surface, overlay_open, press_fx,
+    project_badge, status_dot,
+};
+
+fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
+    let id = a.id.clone();
+    let title = a.title.clone();
+    let summary = a.summary.clone();
+    let machine_name = a.machine_name.clone();
+    let machine_label = machine_name.clone();
+    let updated_at = a.updated_at.clone();
+    let badge = a.project_badge.clone();
+    let badge_color = crate::ui::badge_color_from_hex(&a.badge_color);
+    let status = a.status;
+    let pinned = a.pinned;
+    let progress = a.progress;
+
+    let is_blocked = matches!(status, AgentStatus::Blocked | AgentStatus::Error);
+
+    let st_press = state.clone();
+    let st_long = state.clone();
+    let st_selected = state.clone();
+    let st_title = state.clone();
+    let st_summary = state.clone();
+    let st_time = state.clone();
+    let st_pin = state.clone();
+    let st_machine_pill = state.clone();
+    let st_machine_text = state.clone();
+    let st_progress_track = state.clone();
+    let st_progress_fill = state.clone();
+
+    let rim = if is_blocked {
+        CardRim::Blocked
+    } else if compact && st_selected.active_agent_id.get_untracked() == id {
+        CardRim::Primary
+    } else {
+        CardRim::Default
+    };
+
+    // Assemble header row separately so the pin/machine elements sit inline.
+    let mut header_children: Vec<AnyElement> = Vec::new();
+    header_children.push(dynamic({
+        let st = state.clone();
+        move || status_dot(&st, status, 8.0)
+    }));
+    header_children.push(project_badge(&badge, badge_color).into_element());
+    header_children.push(
+        text(title)
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex_1()
+            .text_size(px(if compact { 13.0 } else { 14.0 }))
+            .number_of_lines(1)
+            .text_color(move || st_title.palette.get().foreground)
+            .into_element(),
+    );
+    if pinned {
+        header_children.push(
+            text("⌖")
+                .text_size(px(11.0))
+                .text_color(move || st_pin.palette.get().fg_muted)
+                .into_element(),
+        );
+    }
+    if !compact {
+        header_children.push(
+            view()
+                .px(px(8.0))
+                .items_center()
+                .justify_center()
+                .h(px(20.0))
+                .rounded_full()
+                .border_1()
+                .style_with(move |s| {
+                    let p = st_machine_pill.palette.get();
+                    let bg = if p.dark {
+                        rgba_u8(255, 255, 255, 0.08)
+                    } else {
+                        rgba_u8(15, 23, 42, 0.06)
+                    };
+                    s.bg(bg).border_color(p.glass_border)
+                })
+                .child(
+                    text(machine_label.clone())
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(move || st_machine_text.palette.get().fg_secondary),
+                )
+                .into_element(),
+        );
+    }
+
+    let mut card_body = view()
+        .gap(if compact { px(6.0) } else { px(8.0) })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .children(header_children),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(summary)
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .number_of_lines(1)
+                        .text_color(move || {
+                            let p = st_summary.palette.get();
+                            match status {
+                                AgentStatus::Blocked => p.blocked,
+                                AgentStatus::Done => p.done,
+                                AgentStatus::Error => p.error,
+                                _ => p.fg_muted,
+                            }
+                        }),
+                )
+                .child(
+                    text(if compact {
+                        machine_name.clone()
+                    } else {
+                        updated_at.clone()
+                    })
+                    .font_family(FONT_MONO)
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(move || st_time.palette.get().fg_dim),
+                ),
+        );
+
+    if status == AgentStatus::Working {
+        if let Some(progress) = progress {
+            let pct = (progress * 100.0).round().clamp(0.0, 100.0);
+            card_body = card_body.child(
+                view()
+                    .w(relative(1.0))
+                    .h(px(3.0))
+                    .mt(px(2.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .style_with(move |s| {
+                        let p = st_progress_track.palette.get();
+                        let bg = if p.dark {
+                            rgba_u8(255, 255, 255, 0.08)
+                        } else {
+                            rgba_u8(15, 23, 42, 0.08)
+                        };
+                        s.bg(bg)
+                    })
+                    .child(
+                        view()
+                            .h(relative(1.0))
+                            .rounded_full()
+                            .w(relative(pct / 100.0))
+                            .style_with(move |s| {
+                                let p = st_progress_fill.palette.get();
+                                s.bg(p.working)
+                            }),
+                    ),
+            );
+        }
+    }
+
+    let id_press = id.clone();
+    let id_long = id.clone();
+    let card = content_card(state, rim, card_body)
+        .role(AccessibilityRole::Button)
+        .on_press(move || {
+            st_press.open_agent(&id_press, crate::models::PanelMode::Chat)
+        })
+        .on_long_press(move || {
+            if status == AgentStatus::Done {
+                st_long.toggle_pin_agent(&id_long);
+            } else {
+                st_long.mark_agent_unread(&id_long);
+            }
+        });
+
+    let padded = if compact {
+        press_fx(card, state, 0.985, 0.92).px(px(12.0)).py(px(10.0))
+    } else {
+        press_fx(card, state, 0.985, 0.92).px(px(14.0)).py(px(12.0))
+    };
+    padded
+}
+
+fn section_group(
+    state: &AppState,
+    title: &str,
+    color: Hsla,
+    items: &[AgentSession],
+    compact: bool,
+) -> Option<View> {
+    if items.is_empty() {
+        return None;
+    }
+    let st_count = state.clone();
+    let cards: Vec<View> = items
+        .iter()
+        .map(|a| agent_card(state, a, compact))
+        .collect();
+    Some(
+        view()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(4.0))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                    .child(
+                        text(format!("{title} · {}", items.len()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(12.0))
+                            .text_color(move || st_count.palette.get().fg_secondary),
+                    ),
+            )
+            .child(view().gap(px(10.0)).children(cards)),
+    )
+}
+
+fn sorted(list: Vec<AgentSession>) -> Vec<AgentSession> {
+    sort_agent_sessions(list)
+}
+
+pub fn inbox(state: &AppState, compact: bool) -> View {
+    let items = dynamic({
+        let st = state.clone();
+        move || {
+            let p = st.palette.get();
+            let f = st.inbox_filter.get();
+            let list = st.agents.get();
+            let filtered: Vec<AgentSession> = match f {
+                InboxFilter::Blocked => list
+                    .into_iter()
+                    .filter(|a| {
+                        matches!(a.status, AgentStatus::Blocked | AgentStatus::Error)
+                    })
+                    .collect(),
+                InboxFilter::Done => list
+                    .into_iter()
+                    .filter(|a| a.status == AgentStatus::Done)
+                    .collect(),
+                InboxFilter::Working => list
+                    .into_iter()
+                    .filter(|a| a.status == AgentStatus::Working)
+                    .collect(),
+                InboxFilter::All => list,
+            };
+
+            let blocked = sorted(
+                filtered
+                    .iter()
+                    .filter(|a| {
+                        matches!(a.status, AgentStatus::Blocked | AgentStatus::Error)
+                    })
+                    .cloned()
+                    .collect(),
+            );
+            let done = sorted(
+                filtered
+                    .iter()
+                    .filter(|a| a.status == AgentStatus::Done)
+                    .cloned()
+                    .collect(),
+            );
+            let working = sorted(
+                filtered
+                    .iter()
+                    .filter(|a| a.status == AgentStatus::Working)
+                    .cloned()
+                    .collect(),
+            );
+            let idle = sorted(
+                filtered
+                    .iter()
+                    .filter(|a| a.status == AgentStatus::Idle)
+                    .cloned()
+                    .collect(),
+            );
+
+            let mut children: Vec<AnyElement> = Vec::new();
+            for group in [
+                section_group(
+                    &st,
+                    "需要处理",
+                    status_color(&p, AgentStatus::Blocked),
+                    &blocked,
+                    compact,
+                ),
+                section_group(
+                    &st,
+                    "已完成",
+                    status_color(&p, AgentStatus::Done),
+                    &done,
+                    compact,
+                ),
+                section_group(
+                    &st,
+                    "工作中",
+                    status_color(&p, AgentStatus::Working),
+                    &working,
+                    compact,
+                ),
+                section_group(
+                    &st,
+                    "空闲",
+                    status_color(&p, AgentStatus::Idle),
+                    &idle,
+                    compact,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                children.push(group.into_element());
+            }
+
+            if children.is_empty() {
+                let has_machines = !st.machines.get().is_empty();
+                let has_any_agents = !st.agents.get().is_empty();
+                let st_t = st.clone();
+                let st_d = st.clone();
+                let (title, desc, cta_label, cta_action): (&str, &str, &str, Box<dyn Fn()>) =
+                    if !has_machines {
+                        let st_go = st.clone();
+                        (
+                            "欢迎使用 Yard",
+                            "还没有添加 SSH 主机。前往「主机」复制本机 Ed25519 公钥并连接你的电脑或服务器。",
+                            "添加 SSH 主机",
+                            Box::new(move || {
+                                st_go.switch_main_tab(crate::models::MainTab::Machines);
+                                st_go.add_host_open.set(true);
+                            }),
+                        )
+                    } else if !has_any_agents {
+                        let st_new = st.clone();
+                        (
+                            "暂无活跃会话",
+                            "主机已添加，点击下方按钮新建终端 / Agent 会话，或点右上角 ↻ 刷新。",
+                            "+ 新建会话",
+                            Box::new(move || st_new.open_new_session(None)),
+                        )
+                    } else {
+                        let st_all = st.clone();
+                        (
+                            "当前筛选暂无会话",
+                            "切换筛选条件或点击「全部」查看所有会话。",
+                            "查看全部",
+                            Box::new(move || st_all.inbox_filter.set(InboxFilter::All)),
+                        )
+                    };
+                return content_card(
+                    &st,
+                    CardRim::Default,
+                    view()
+                        .gap(px(10.0))
+                        .items_center()
+                        .py(px(26.0))
+                        .px(px(18.0))
+                        .child(
+                            text(title)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(16.0))
+                                .text_color(move || st_t.palette.get().foreground),
+                        )
+                        .child(
+                            text(desc)
+                                .text_size(px(12.5))
+                                .text_center()
+                                .text_color(move || st_d.palette.get().fg_muted),
+                        )
+                        .child(action_pill(
+                            &st,
+                            cta_label,
+                            PillTone::Primary,
+                            true,
+                            false,
+                            move || cta_action(),
+                        )),
+                );
+            }
+
+            view().gap(px(16.0)).children(children)
+        }
+    });
+
+    let body = scroll()
+        .flex_1()
+        .scrollbar(false)
+        .child(
+            view()
+                .pt(px(if compact { 116.0 } else { 128.0 }))
+                .pb(px(if compact { 16.0 } else { 96.0 }))
+                .px(px(if compact { 12.0 } else { 14.0 }))
+                .child(items),
+        );
+
+    // Floating header
+    let st_hdr_bg = state.clone();
+    let st_title = state.clone();
+    let st_sub = state.clone();
+    let st_sub_text = state.clone();
+    let st_settings = state.clone();
+    let st_settings_text = state.clone();
+    let st_refresh = state.clone();
+    let st_refresh_text = state.clone();
+    let st_add = state.clone();
+
+    let filters: [(InboxFilter, &str); 4] = [
+        (InboxFilter::All, "全部"),
+        (InboxFilter::Blocked, "待处理"),
+        (InboxFilter::Done, "已完成"),
+        (InboxFilter::Working, "工作中"),
+    ];
+    let mut filter_views: Vec<View> = Vec::with_capacity(4);
+    for (fid, label) in filters {
+        let st_style = state.clone();
+        let st_text = state.clone();
+        let st_count = state.clone();
+        let st_press = state.clone();
+        let pill = view()
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .flex_shrink_0()
+            .h(px(32.0))
+            .rounded_full()
+            .border_1()
+            .on_press(move || st_press.inbox_filter.set(fid))
+            .style_with(move |s| {
+                let p = st_style.palette.get();
+                let on = st_style.inbox_filter.get() == fid;
+                let bg = if on { p.primary } else { p.glass_strong };
+                let border = if on {
+                    with_alpha(p.primary, 0.85)
+                } else {
+                    p.glass_border
+                };
+                s.bg(bg).border_color(border).shadow(Vec::new())
+            })
+            .child(
+                text(label)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.5))
+                    .text_color(move || {
+                        let p = st_text.palette.get();
+                        if st_text.inbox_filter.get() == fid {
+                            p.primary_fg
+                        } else {
+                            p.fg_secondary
+                        }
+                    }),
+            )
+            .child(
+                text(move || {
+                    let c = st_count.counts.get();
+                    let n = match fid {
+                        InboxFilter::All => c.all,
+                        InboxFilter::Blocked => c.blocked,
+                        InboxFilter::Done => c.done,
+                        InboxFilter::Working => c.working,
+                    };
+                    n.to_string()
+                })
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(move || {
+                    let p = st_count.palette.get();
+                    if st_count.inbox_filter.get() == fid {
+                        rgba_u8(255, 255, 255, 0.82)
+                    } else {
+                        p.fg_dim
+                    }
+                }),
+            );
+        filter_views.push(press_fx(pill, state, 0.94, 1.0));
+    }
+
+    let header = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top_0()
+        .gap(px(10.0))
+        .pb(px(12.0))
+        .z_index(20)
+        .pointer_events(PointerEvents::BoxNone)
+        .style_with(move |s| {
+            let _ = &st_hdr_bg;
+            // Keep top strip unobstructed so scrolled content refracts cleanly
+            // beneath the grouped iOS 26 Liquid Glass toolbar capsule.
+            s
+        })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pt(px(10.0))
+                .px(px(if compact { 14.0 } else { 16.0 }))
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(
+                            text(if compact { "收件箱" } else { "收件箱" })
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(if compact { 24.0 } else { 30.0 }))
+                                .letter_spacing(px(-0.4))
+                                .text_color(move || st_title.palette.get().foreground),
+                        )
+                        .child(
+                            text(move || {
+                                let _ = &st_sub;
+                                format!("{} 台主机在线", st_sub.counts.get().online_machines)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || st_sub_text.palette.get().fg_muted),
+                        ),
+                )
+                .child({
+                    // iOS 26 grouped toolbar capsule: shares a single real AGSL
+                    // Liquid Glass backdrop across [↻ ⚙ +] (keeps live
+                    // backdrops <= 2 per screen for zero jank).
+                    let st_frost = state.clone();
+                    let st_add_text = st_add.clone();
+                    let opts = GlassOpts::new(crate::theme::radius::FULL)
+                        .strong()
+                        .interactive()
+                        .native_glass()
+                        .frosted(move || {
+                            !compact
+                                && st_frost.active_tab.get() == crate::models::MobileTab::Inbox
+                                && !overlay_open(&st_frost)
+                        });
+                    glass_surface(
+                        state,
+                        opts,
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .h(px(40.0))
+                            .px(px(4.0))
+                            .child(press_fx(
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .label("刷新会话")
+                                    .w(px(36.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press(move || st_refresh.refresh_live_hosts())
+                                    .child(
+                                        text("↻")
+                                            .text_size(px(16.0))
+                                            .text_color(move || {
+                                                st_refresh_text.palette.get().foreground
+                                            }),
+                                    ),
+                                state,
+                                0.88,
+                                0.72,
+                            ))
+                            .child(press_fx(
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .label("设置")
+                                    .w(px(36.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press(move || st_settings.settings_open.set(true))
+                                    .child(
+                                        text("⚙")
+                                            .text_size(px(15.0))
+                                            .text_color(move || {
+                                                st_settings_text.palette.get().foreground
+                                            }),
+                                    ),
+                                state,
+                                0.88,
+                                0.72,
+                            ))
+                            .child(press_fx(
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .label("新建会话")
+                                    .w(px(36.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press(move || st_add.open_new_session(None))
+                                    .child(
+                                        text("+")
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(21.0))
+                                            .text_color(move || {
+                                                st_add_text.palette.get().primary
+                                            }),
+                                    ),
+                                state,
+                                0.88,
+                                0.72,
+                            )),
+                    )
+                }),
+        )
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(if compact { 12.0 } else { 14.0 }))
+                        .children(filter_views),
+                ),
+        );
+
+    view()
+        .flex_1()
+        .relative()
+        .child(body)
+        .child(header)
+}

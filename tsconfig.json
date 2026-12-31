@@ -1,0 +1,10 @@
+{
+  "extends": "./.nsh/tsconfig.json",
+  "include": [
+    "App.tsx",
+    "yard-api.d.ts",
+    "ext-src/yard/**/*.ts",
+    "ext-src/yard/**/*.tsx"
+  ],
+  "exclude": ["ext-src/yard/tests/**"]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "Yard",
+  "id": "com.skyland.neoyard.mobile",
+  "version": "0.0.8",
+  "build": 8,
+  "appearance": "light",
+  "theme": "theme.json",
+  "capabilities": {
+    "clipboard": true
+  },
+  "updater": {
+    "github": "skyland-zero/neo-yard",
+    "channels": {
+      "mirror": "https://dl.skyland.bond/latest.json"
+    },
+    "publicKey": "C9vXiJdI3Ab1MHPvyUde/MuZf+88Lr/hByc7rWpw2SU="
+  },
+  "android": {
+    "minSdk": 26
+  },
+  "icon": {
+    "android": {
+      "foreground": "assets/icon/adaptive-fg.svg",
+      "background": "assets/icon/adaptive-bg.svg",
+      "monochrome": "assets/icon/monochrome.svg"
+    }
+  },
+  "rust": ".",
+  "root": "App"
+}

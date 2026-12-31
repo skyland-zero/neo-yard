@@ -1,0 +1,41 @@
+# Reference repositories (local clones, do not commit)
+/refs/
+
+# Rust build outputs
+/target/
+/crates/target/
+/ext/*/target/
+/.cache/
+**/*.rs.bk
+
+# Node / Bun / TSX tooling
+node_modules/
+dist/
+.nsh/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+
+# Local secrets / keys
+.env
+.env.*
+*.pem
+*.key
+/keys/
+
+# Release staging (declared in nsh.json windows.assets, produced by CI / dev/package_release.ps1)
+/agents/
+/helper/
+/herdr-core/
+
+# Native Windows release tools (tools/build.zig)
+/tools/.zig-cache/
+/tools/zig-out/
+
+# Local release output (dev/package_release.ps1)
+/release/
+
+# Cloudflare Wrangler local cache
+.wrangler/

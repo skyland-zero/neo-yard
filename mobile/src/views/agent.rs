@@ -1,0 +1,503 @@
+//! Agent focus panel: floating Liquid Glass top bar (back ‹, session pill with
+//! ≡ drawer trigger, [对话|终端] sliding lens, animated Aa font pill), cross-
+//! sliding Chat/Terminal panes and the bottom dock with floating ApprovalBar /
+//! KeyStrip above a non-jumping ComposeBar.
+
+use nsh_core::element::{ResponderEvent, TouchClaim};
+use nsh_core::prelude::*;
+use nsh_core::{PanActivation, PanDirection};
+
+use crate::anim::Anim;
+use crate::models::{AgentStatus, PanelMode};
+use crate::state::AppState;
+use crate::theme::{FONT_MONO, allow_box_shadows, radius, rgba_u8};
+use crate::ui::compose::{approval_bar, compose_bar, key_strip};
+use crate::ui::{
+    GlassFill, GlassOpts, box_shadow, glass_button, glass_surface, overlay_open, press_fx,
+    project_badge, status_dot,
+};
+use crate::views::chat::chat_view;
+use crate::views::terminal::terminal_view;
+
+pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
+    // Trigger one background transcript/terminal fetch whenever a live session
+    // enters the AgentPanel (the state action also starts the 2.5s poll loop).
+    {
+        let st = state.clone();
+        let last_key = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        effect(move || {
+            if st.active_tab.get() != crate::models::MobileTab::Agent {
+                *last_key.borrow_mut() = String::new();
+                return;
+            }
+            let id = st.active_agent_id.get();
+            if id.is_empty() || *last_key.borrow() == id {
+                return;
+            }
+            let is_live = st
+                .agents
+                .get_untracked()
+                .iter()
+                .any(|agent| agent.id == id && agent.is_live);
+            *last_key.borrow_mut() = id.clone();
+            if is_live && st.runtime_available {
+                st.refresh_live_agent(&id, true);
+            }
+        });
+    }
+
+    // --- Top floating bar ---
+    let st_back = state.clone();
+    let st_back_text = state.clone();
+    let st_pill_press = state.clone();
+    let st_drawer_glyph = state.clone();
+    let st_detail = state.clone();
+    let st_count = state.clone();
+    let st_arrow = state.clone();
+
+    let drawer_glyph = view()
+        .gap(px(2.0))
+        .flex_shrink_0()
+        .pr(px(2.0))
+        .child(
+            view()
+                .w(px(11.0))
+                .h(px(1.5))
+                .rounded_full()
+                .bg(move || st_drawer_glyph.palette.get().fg_muted),
+        )
+        .child(
+            view()
+                .w(px(8.0))
+                .h(px(1.5))
+                .rounded_full()
+                .bg(move || st_drawer_glyph.palette.get().fg_muted),
+        )
+        .child(
+            view()
+                .w(px(10.0))
+                .h(px(1.5))
+                .rounded_full()
+                .bg(move || st_drawer_glyph.palette.get().fg_muted),
+        );
+
+    let agent_details = dynamic(move || {
+        let st = st_detail.clone();
+        if let Some(agent) = st.active_agent.get() {
+            let badge_color = crate::ui::badge_color_from_hex(&agent.badge_color);
+            let badge = agent.project_badge.clone();
+            let title = agent.title.clone();
+            let status = agent.status;
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(dynamic({
+                    let st = st.clone();
+                    move || status_dot(&st, status, 7.0)
+                }))
+                .child(project_badge(&badge, badge_color))
+                .child(
+                    text(title)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .number_of_lines(1)
+                        .text_color(move || st_arrow.palette.get().foreground),
+                )
+                .child(
+                    text(move || st_count.agents.get().len().to_string())
+                        .text_size(px(10.5))
+                        .text_color(move || st_count.palette.get().fg_muted),
+                )
+                .child(
+                    text("▾")
+                        .text_size(px(10.0))
+                        .text_color(move || st_arrow.palette.get().fg_dim),
+                )
+                .into_element()
+        } else {
+            view().into_element()
+        }
+    });
+
+    let session_pill = press_fx(
+        glass_surface(
+            state,
+            GlassOpts::new(radius::FULL).strong().interactive(),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .h(px(38.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(drawer_glyph)
+                .child(agent_details),
+        )
+        .role(AccessibilityRole::Button)
+        .label("打开会话抽屉")
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .on_press(move || st_pill_press.drawer_open.set(true)),
+        state,
+        0.97,
+        1.0,
+    );
+
+    // [对话 | 终端] segmented lens (recessed glass track + elevated centered thumb)
+    let st_lens = state.clone();
+    let lens_thumb = view()
+        .absolute()
+        .left_0()
+        .top_0()
+        .w(px(44.0))
+        .h(px(32.0))
+        .rounded_full()
+        .pointer_events(PointerEvents::None)
+        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 44.0]))
+        .style_with(move |s| {
+            let p = st_lens.palette.get();
+            let glass = st_lens.glass_on.get();
+            let bg = if p.dark {
+                rgba_u8(255, 255, 255, 0.20)
+            } else if glass {
+                rgba_u8(255, 255, 255, 0.94)
+            } else {
+                p.solid_card
+            };
+            let border = if p.dark {
+                rgba_u8(255, 255, 255, 0.16)
+            } else {
+                rgba_u8(15, 23, 42, 0.08)
+            };
+            let shadow = if allow_box_shadows() {
+                vec![box_shadow(
+                    0.0,
+                    1.0,
+                    4.0,
+                    0.0,
+                    rgba_u8(0, 0, 0, if p.dark { 0.28 } else { 0.12 }),
+                    false,
+                )]
+            } else {
+                Vec::new()
+            };
+            s.bg(bg).border_1().border_color(border).shadow(shadow)
+        });
+
+    let st_chat_press = state.clone();
+    let st_chat_text = state.clone();
+    let st_term_press = state.clone();
+    let st_term_text = state.clone();
+
+    let chat_btn = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .label("对话")
+            .items_center()
+            .justify_center()
+            .w(px(44.0))
+            .h(px(32.0))
+            .rounded_full()
+            .on_press(move || st_chat_press.set_panel_mode(PanelMode::Chat))
+            .child(
+                text("对话")
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(move || {
+                        let p = st_chat_text.palette.get();
+                        if st_chat_text.panel_mode.get() == PanelMode::Chat {
+                            p.primary
+                        } else {
+                            p.fg_muted
+                        }
+                    }),
+            ),
+        state,
+        0.95,
+        1.0,
+    );
+    let term_btn = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .label("终端")
+            .items_center()
+            .justify_center()
+            .w(px(44.0))
+            .h(px(32.0))
+            .rounded_full()
+            .on_press(move || st_term_press.set_panel_mode(PanelMode::Terminal))
+            .child(
+                text("终端")
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(move || {
+                        let p = st_term_text.palette.get();
+                        if st_term_text.panel_mode.get() == PanelMode::Terminal {
+                            p.primary
+                        } else {
+                            p.fg_muted
+                        }
+                    }),
+            ),
+        state,
+        0.95,
+        1.0,
+    );
+
+    let segmented = glass_surface(
+        state,
+        GlassOpts::new(radius::FULL)
+            .strong()
+            .interactive()
+            .fill(GlassFill::Trough),
+        view()
+            .relative()
+            .w(px(88.0))
+            .h(px(32.0))
+            .flex_row()
+            .items_center()
+            .child(lens_thumb)
+            .child(chat_btn)
+            .child(term_btn),
+    )
+    .w(px(94.0))
+    .h(px(38.0))
+    .p(px(3.0))
+    .items_center()
+    .justify_center()
+    .flex_shrink_0();
+
+    // Animated Aa font-size pill (width animates via animate_layout).
+    let st_aa_width = state.clone();
+    let st_aa_press = state.clone();
+    let st_aa_text = state.clone();
+    let aa_pill = view()
+        .h(px(34.0))
+        .overflow_hidden()
+        .bind_opacity(&anim.aa)
+        .bind_scale(&anim.aa.interpolate(&[0.0, 1.0], &[0.55, 1.0]))
+        .w(move || {
+            if st_aa_width.panel_mode.get() == PanelMode::Terminal {
+                px(34.0)
+            } else {
+                px(0.0)
+            }
+        })
+        .ml(move || {
+            if st_aa_width.panel_mode.get() == PanelMode::Terminal {
+                px(0.0)
+            } else {
+                px(-8.0)
+            }
+        })
+        .pointer_events(move || {
+            if st_aa_width.panel_mode.get() == PanelMode::Terminal {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(glass_button(
+            state,
+            "切换字号",
+            34.0,
+            move || {
+                st_aa_press
+                    .term_font_size
+                    .update(|s| *s = if *s >= 14.0 { 11.0 } else { *s + 1.0 });
+            },
+            text("Aa")
+                .font_family(FONT_MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(11.0))
+                .text_color(move || st_aa_text.palette.get().fg_secondary),
+        ));
+
+    let mut top_row_children: Vec<AnyElement> = Vec::new();
+    if !tablet {
+        top_row_children.push(
+            glass_button(
+                state,
+                "返回",
+                38.0,
+                move || st_back.exit_agent(),
+                text("‹")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(22.0))
+                    .line_height(px(24.0))
+                    .text_color(move || st_back_text.palette.get().foreground),
+            )
+            .into_element(),
+        );
+    }
+    top_row_children.push(session_pill.into_element());
+    top_row_children.push(segmented.into_element());
+    top_row_children.push(aa_pill.into_element());
+
+    let top_bar = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top_0()
+        .z_index(20)
+        .pt(px(if tablet { 10.0 } else { 8.0 }))
+        .pl(px(if tablet { 12.0 } else { 14.0 }))
+        .pr(px(if tablet { 12.0 } else { 14.0 }))
+        .pointer_events(PointerEvents::BoxNone)
+        .bind_opacity(&anim.agent_visible)
+        .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[-16.0, 0.0]))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .h(px(38.0))
+                .gap(px(8.0))
+                .children(top_row_children),
+        );
+
+    // --- Chat / Terminal panes ---
+    let st_chat_pe = state.clone();
+    let chat_pane = view()
+        .absolute()
+        .inset_0()
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
+        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, -28.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.985]))
+        .pointer_events(move || {
+            if st_chat_pe.panel_mode.get() == PanelMode::Chat {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(dynamic({
+            let st = state.clone();
+            move || st.active_agent.get().map(|a| chat_view(&st, a))
+        }));
+
+    let st_term_pe = state.clone();
+    let terminal_pane = view()
+        .absolute()
+        .inset_0()
+        .pt(px(62.0))
+        .pb(px(184.0))
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
+        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
+        .pointer_events(move || {
+            if st_term_pe.panel_mode.get() == PanelMode::Terminal {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(dynamic({
+            let st = state.clone();
+            move || {
+                st.active_agent
+                    .get()
+                    .map(|a| terminal_view(&st, a, tablet))
+            }
+        }));
+
+    // --- Bottom floating dock ---
+    let st_approval_pe = state.clone();
+    let st_approval_content = state.clone();
+    let approval_wrap = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(relative(1.0))
+        .pb(px(8.0))
+        .pointer_events(move || {
+            let show = st_approval_pe.panel_mode.get() == PanelMode::Chat
+                && st_approval_pe
+                    .active_agent
+                    .get()
+                    .is_some_and(|a| a.status == AgentStatus::Blocked && a.blocked_prompt.is_some());
+            if show {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .bind_opacity(&anim.approval)
+        .bind_translate_y(&anim.approval.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
+        .bind_scale(&anim.approval.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
+        .child(dynamic(move || {
+            let st = st_approval_content.clone();
+            st.active_agent
+                .get()
+                .filter(|a| a.status == AgentStatus::Blocked)
+                .and_then(|a| a.blocked_prompt)
+                .map(|prompt| approval_bar(&st, &prompt))
+        }));
+
+    let st_key_pe = state.clone();
+    let key_wrap = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(relative(1.0))
+        .pb(px(8.0))
+        .pointer_events(move || {
+            if st_key_pe.panel_mode.get() == PanelMode::Terminal {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
+        .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
+        .child(key_strip(state));
+
+    let bottom_dock = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .px(px(14.0))
+        .pb(px(10.0))
+        .z_index(20)
+        .pointer_events(PointerEvents::BoxNone)
+        .bind_opacity(&anim.agent_visible)
+        .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
+        .child(
+            view()
+                .relative()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(approval_wrap)
+                .child(key_wrap)
+                .child(compose_bar(state)),
+        );
+
+    let st_swipe = state.clone();
+    view()
+        .flex_1()
+        .relative()
+        .overflow_hidden()
+        .claim_touches(TouchClaim::on_pan(
+            PanActivation::horizontal(px(10.0), px(12.0)).direction(PanDirection::Right),
+        ))
+        .on_responder_release(move |e: &ResponderEvent| {
+            let dx = e.gesture.delta.x.0;
+            let vx = e.gesture.vx;
+            if !overlay_open(&st_swipe) && (dx > 72.0 || vx > 380.0) {
+                st_swipe.drawer_open.set(true);
+            }
+        })
+        .child(chat_pane)
+        .child(terminal_pane)
+        .child(top_bar)
+        .child(bottom_dock)
+}

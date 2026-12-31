@@ -1,0 +1,911 @@
+//! New Session bottom sheet (iOS 26 Liquid Glass): choose an online SSH host,
+//! pick a recent working directory, open a remote Shell terminal, launch an
+//! installed Agent CLI (`claude`, `codex`, `pi`, `opencode`, `agy`, ...), or
+//! expand advanced options (`hc` templates, custom shell line, name, `keep`).
+
+use nsh_core::element::input;
+use nsh_core::prelude::*;
+use yard_core::programs::{DetectedAgent, startable_agents};
+
+use crate::state::AppState;
+use crate::theme::{FONT_MONO, parse_hex_color, radius, rgba_u8, with_alpha};
+use crate::ui::{
+    CardRim, PillTone, action_pill, bottom_sheet_sized, content_card, press_fx,
+};
+
+fn cwd_label(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "~" {
+        return "默认目录".to_owned();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn agent_monogram(key: &str, name: &str) -> String {
+    match key {
+        "claude" => "C".to_owned(),
+        "codex" => "X".to_owned(),
+        "pi" => "π".to_owned(),
+        "opencode" => ">_".to_owned(),
+        "antigravity" => "A".to_owned(),
+        "gemini" => "✦".to_owned(),
+        "cursor" => "⌘".to_owned(),
+        "copilot" => "⊕".to_owned(),
+        _ => name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "●".to_owned()),
+    }
+}
+
+fn agent_row(
+    state: &AppState,
+    agent: &DetectedAgent,
+    enabled: bool,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let st_name = state.clone();
+    let st_cmd = state.clone();
+    let st_tail = state.clone();
+    let tile_color = parse_hex_color(&agent.tile);
+    let glyph_color = parse_hex_color(&agent.color);
+    let cmd_preview = agent.run.join(" ");
+    let monogram = agent_monogram(&agent.key, &agent.name);
+    let name = agent.name.clone();
+
+    let row = view()
+        .role(AccessibilityRole::Button)
+        .label(format!("启动 {name}"))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .h(px(50.0))
+        .opacity(if enabled { 1.0 } else { 0.48 })
+        .child(
+            view()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(9.0))
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .bg(tile_color)
+                .child(
+                    text(monogram)
+                        .font_family(FONT_MONO)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(12.5))
+                        .text_color(glyph_color),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.0))
+                .child(
+                    text(name)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.5))
+                        .number_of_lines(1)
+                        .text_color(move || st_name.palette.get().foreground),
+                )
+                .child(
+                    text(cmd_preview)
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .number_of_lines(1)
+                        .text_color(move || st_cmd.palette.get().fg_dim),
+                ),
+        )
+        .child(
+            text(if enabled { "›" } else { "未安装" })
+                .text_size(px(if enabled { 18.0 } else { 11.0 }))
+                .flex_shrink_0()
+                .text_color(move || st_tail.palette.get().fg_muted),
+        );
+
+    if enabled {
+        press_fx(row.on_press(move || on_press()), state, 0.985, 0.88)
+    } else {
+        row
+    }
+}
+
+pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
+    let selected_cwd = signal(String::new());
+    let show_uninstalled = signal(false);
+    let advanced_open = signal(false);
+    let custom_line = signal(String::new());
+    let session_name = signal(String::new());
+    let keep_alive = signal(true);
+
+    // --- Host picker row ---
+    let st_hosts = state.clone();
+    let host_row = dynamic(move || {
+        let hosts = st_hosts.online_real_machines();
+        let active_id = st_hosts.new_session_host_id.get();
+        let mut pills: Vec<View> = Vec::new();
+        for m in hosts {
+            let id = m.id.clone();
+            let id_press = m.id.clone();
+            let st_sel = st_hosts.clone();
+            let st_sel_style = st_hosts.clone();
+            let st_dot = st_hosts.clone();
+            let st_txt = st_hosts.clone();
+            let on = id == active_id;
+            let pill = view()
+                .role(AccessibilityRole::Button)
+                .label(format!("主机 {}", m.name))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .h(px(32.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .on_press(move || {
+                    selected_cwd.set(String::new());
+                    st_sel.select_new_session_host(&id_press);
+                })
+                .style_with(move |s| {
+                    let p = st_sel_style.palette.get();
+                    if on {
+                        s.bg(with_alpha(p.primary, if p.dark { 0.24 } else { 0.14 }))
+                            .border_color(with_alpha(p.primary, 0.52))
+                    } else {
+                        s.bg(p.field_bg).border_color(p.glass_border)
+                    }
+                })
+                .child(
+                    view()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(move || st_dot.palette.get().done),
+                )
+                .child(
+                    text(m.name)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.5))
+                        .text_color(move || {
+                            let p = st_txt.palette.get();
+                            if on { p.primary } else { p.fg_secondary }
+                        }),
+                );
+            pills.push(press_fx(pill, &st_hosts, 0.94, 1.0));
+        }
+        let st_add = st_hosts.clone();
+        pills.push(action_pill(
+            &st_hosts,
+            "+ 主机",
+            PillTone::Neutral,
+            true,
+            false,
+            move || {
+                st_add.new_session_open.set(false);
+                st_add.add_host_open.set(true);
+            },
+        ));
+        scroll()
+            .horizontal()
+            .scrollbar(false)
+            .child(view().flex_row().items_center().gap(px(8.0)).children(pills))
+    });
+
+    // --- Recent cwd picker ---
+    let st_cwd_label = state.clone();
+    let st_cwds = state.clone();
+    let cwd_section = view()
+        .gap(px(6.0))
+        .child(
+            text("工作目录")
+                .text_size(px(12.0))
+                .text_color(move || st_cwd_label.palette.get().fg_muted),
+        )
+        .child(dynamic(move || {
+            let host_id = st_cwds.new_session_host_id.get();
+            let cwds = st_cwds.recent_cwds_for_host(&host_id);
+            let cur = selected_cwd.get();
+            let mut pills: Vec<View> = Vec::new();
+            let st_def = st_cwds.clone();
+            let st_def_txt = st_cwds.clone();
+            let def_on = cur.is_empty();
+            pills.push(press_fx(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label("默认目录")
+                    .px(px(11.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .on_press(move || selected_cwd.set(String::new()))
+                    .style_with(move |s| {
+                        let p = st_def.palette.get();
+                        if def_on {
+                            s.bg(p.primary).border_color(with_alpha(p.primary, 0.85))
+                        } else {
+                            s.bg(p.field_bg).border_color(p.glass_border)
+                        }
+                    })
+                    .child(
+                        text("默认 $HOME")
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .text_color(move || {
+                                let p = st_def_txt.palette.get();
+                                if def_on { p.primary_fg } else { p.fg_secondary }
+                            }),
+                    ),
+                &st_cwds,
+                0.94,
+                1.0,
+            ));
+            for path in cwds {
+                let on = cur == path;
+                let path_set = path.clone();
+                let st_p = st_cwds.clone();
+                let st_pt = st_cwds.clone();
+                let pill = view()
+                    .role(AccessibilityRole::Button)
+                    .label(path.clone())
+                    .px(px(11.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .on_press(move || selected_cwd.set(path_set.clone()))
+                    .style_with(move |s| {
+                        let p = st_p.palette.get();
+                        if on {
+                            s.bg(p.primary).border_color(with_alpha(p.primary, 0.85))
+                        } else {
+                            s.bg(p.field_bg).border_color(p.glass_border)
+                        }
+                    })
+                    .child(
+                        text(cwd_label(&path))
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .text_color(move || {
+                                let p = st_pt.palette.get();
+                                if on { p.primary_fg } else { p.fg_secondary }
+                            }),
+                    );
+                pills.push(press_fx(pill, &st_cwds, 0.94, 1.0));
+            }
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .child(view().flex_row().items_center().gap(px(6.0)).children(pills))
+        }));
+
+    // --- Hero Terminal button ---
+    let st_term_press = state.clone();
+    let st_term_title = state.clone();
+    let st_term_sub = state.clone();
+    let st_term_tail = state.clone();
+    let terminal_card = press_fx(
+        content_card(
+            state,
+            CardRim::Primary,
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .child(
+                    view()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(10.0))
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .bg(rgba_u8(22, 36, 26, 1.0))
+                        .child(
+                            text(">_")
+                                .font_family(FONT_MONO)
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(14.0))
+                                .text_color(rgba_u8(78, 201, 95, 1.0)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(1.0))
+                        .child(
+                            text("打开终端")
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.0))
+                                .text_color(move || st_term_title.palette.get().foreground),
+                        )
+                        .child(
+                            text("启动远端默认交互式 Shell")
+                                .text_size(px(12.0))
+                                .text_color(move || st_term_sub.palette.get().fg_muted),
+                        ),
+                )
+                .child(
+                    text("Shell ›")
+                        .font_family(FONT_MONO)
+                        .text_size(px(12.0))
+                        .text_color(move || st_term_tail.palette.get().primary),
+                ),
+        )
+        .role(AccessibilityRole::Button)
+        .label("打开终端")
+        .on_press(move || {
+            let host_id = st_term_press.new_session_host_id.get_untracked();
+            let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
+            let name = Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
+            st_term_press.create_remote_session(
+                &host_id,
+                Vec::new(),
+                None,
+                cwd,
+                name,
+                keep_alive.get_untracked(),
+                "Shell",
+                true,
+                false,
+            );
+        }),
+        state,
+        0.98,
+        0.92,
+    );
+
+    // --- hc templates (shown only when host defines templates) ---
+    let st_tpl = state.clone();
+    let templates_section = dynamic(move || {
+        let host_id = st_tpl.new_session_host_id.get();
+        let list = st_tpl
+            .templates_by_host
+            .get()
+            .get(&host_id)
+            .cloned()
+            .unwrap_or_default();
+        if list.is_empty() {
+            return view();
+        }
+        let st_h = st_tpl.clone();
+        let st_sep = st_tpl.clone();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (idx, (name, desc)) in list.into_iter().enumerate() {
+            if idx > 0 {
+                let s2 = st_sep.clone();
+                rows.push(
+                    view()
+                        .h(px(1.0))
+                        .mx(px(12.0))
+                        .bg(move || s2.palette.get().separator)
+                        .into_element(),
+                );
+            }
+            let st_p = st_tpl.clone();
+            let st_t = st_tpl.clone();
+            let st_d = st_tpl.clone();
+            let st_arrow = st_tpl.clone();
+            let name_launch = name.clone();
+            let host_launch = host_id.clone();
+            rows.push(
+                press_fx(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(12.0))
+                        .h(px(46.0))
+                        .on_press(move || {
+                            let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
+                            let sname =
+                                Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
+                            st_p.create_remote_session(
+                                &host_launch,
+                                vec![name_launch.clone()],
+                                None,
+                                cwd,
+                                sname,
+                                keep_alive.get_untracked(),
+                                &name_launch,
+                                false,
+                                true,
+                            );
+                        })
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text(name)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.5))
+                                        .text_color(move || st_t.palette.get().foreground),
+                                )
+                                .child(
+                                    text(if desc.is_empty() {
+                                        "hc 模板".to_owned()
+                                    } else {
+                                        desc
+                                    })
+                                    .text_size(px(11.0))
+                                    .number_of_lines(1)
+                                    .text_color(move || st_d.palette.get().fg_muted),
+                                ),
+                        )
+                        .child(
+                            text("›")
+                                .text_size(px(18.0))
+                                .text_color(move || st_arrow.palette.get().fg_muted),
+                        ),
+                    &st_tpl,
+                    0.985,
+                    0.88,
+                )
+                .into_element(),
+            );
+        }
+        view()
+            .gap(px(6.0))
+            .child(
+                text("hc 模板")
+                    .text_size(px(12.0))
+                    .text_color(move || st_h.palette.get().fg_muted),
+            )
+            .child(content_card(&st_tpl, CardRim::Default, view().children(rows)))
+    });
+
+    // --- Installed Agent CLIs (cached immediately + refreshed in background) ---
+    let st_agents = state.clone();
+    let agents_section = dynamic(move || {
+        let host_id = st_agents.new_session_host_id.get();
+        let probing = st_agents.agents_probing_host.get().as_deref() == Some(host_id.as_str());
+        let probe_err = st_agents
+            .agents_probe_error_by_host
+            .get()
+            .get(&host_id)
+            .cloned();
+        let detected = st_agents.detected_agents_by_host.get().get(&host_id).cloned();
+
+        let (installed, uninstalled): (Vec<DetectedAgent>, Vec<DetectedAgent>) = match detected {
+            Some(list) => list.into_iter().partition(|a| a.installed),
+            None => {
+                // Before the first probe finishes, show the common defaults as
+                // tap-ready so users are never stuck on an empty screen.
+                let fallback: Vec<DetectedAgent> = startable_agents()
+                    .into_iter()
+                    .take(5)
+                    .map(|a| DetectedAgent {
+                        key: a.key,
+                        name: a.name,
+                        icon: a.icon,
+                        tint: a.tint,
+                        tile: a.tile,
+                        color: a.color,
+                        run: a.run,
+                        installed: true,
+                    })
+                    .collect();
+                (fallback, Vec::new())
+            }
+        };
+
+        let st_h = st_agents.clone();
+        let st_status = st_agents.clone();
+        let st_recheck = st_agents.clone();
+        let host_recheck = host_id.clone();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (idx, a) in installed.iter().enumerate() {
+            if idx > 0 {
+                let s2 = st_agents.clone();
+                rows.push(
+                    view()
+                        .h(px(1.0))
+                        .mx(px(12.0))
+                        .bg(move || s2.palette.get().separator)
+                        .into_element(),
+                );
+            }
+            let st_launch = st_agents.clone();
+            let host_launch = host_id.clone();
+            let argv = a.run.clone();
+            let label = a.name.clone();
+            rows.push(
+                agent_row(&st_agents, a, true, move || {
+                    let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
+                    let sname =
+                        Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
+                    st_launch.create_remote_session(
+                        &host_launch,
+                        argv.clone(),
+                        None,
+                        cwd,
+                        sname,
+                        keep_alive.get_untracked(),
+                        &label,
+                        false,
+                        false,
+                    );
+                })
+                .into_element(),
+            );
+        }
+
+        if installed.is_empty() && !probing {
+            let st_empty = st_agents.clone();
+            rows.push(
+                view()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .child(
+                        text(if probe_err.is_some() {
+                            "无法检测远端已安装 CLI，可展开「更多选项」输入自定义命令。"
+                        } else {
+                            "未检测到常见 Agent CLI，可点击「重新检测」或使用自定义命令。"
+                        })
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .text_color(move || st_empty.palette.get().fg_muted),
+                    )
+                    .into_element(),
+            );
+        }
+
+        let mut container = view()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("启动 Agent")
+                            .text_size(px(12.0))
+                            .text_color(move || st_h.palette.get().fg_muted),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text(if probing {
+                                    "正在检测…".to_owned()
+                                } else if probe_err.is_some() {
+                                    "检测失败".to_owned()
+                                } else {
+                                    "已自动检测".to_owned()
+                                })
+                                .text_size(px(11.0))
+                                .text_color(move || {
+                                    let p = st_status.palette.get();
+                                    if probe_err.is_some() {
+                                        p.blocked
+                                    } else {
+                                        p.fg_dim
+                                    }
+                                }),
+                            )
+                            .child(action_pill(
+                                &st_agents,
+                                "重检",
+                                PillTone::Neutral,
+                                true,
+                                false,
+                                move || st_recheck.probe_host_agents(&host_recheck),
+                            )),
+                    ),
+            )
+            .child(content_card(&st_agents, CardRim::Default, view().children(rows)));
+
+        if !uninstalled.is_empty() {
+            let count = uninstalled.len();
+            let expanded = show_uninstalled.get();
+            let st_tog = st_agents.clone();
+            container = container.child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .on_press(move || show_uninstalled.update(|v| *v = !*v))
+                    .child(
+                        text(format!(
+                            "{} 未安装（{count}）",
+                            if expanded { "▾" } else { "▸" }
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(move || st_tog.palette.get().fg_muted),
+                    ),
+            );
+            if expanded {
+                let mut urows: Vec<AnyElement> = Vec::new();
+                for (idx, a) in uninstalled.iter().enumerate() {
+                    if idx > 0 {
+                        let s2 = st_agents.clone();
+                        urows.push(
+                            view()
+                                .h(px(1.0))
+                                .mx(px(12.0))
+                                .bg(move || s2.palette.get().separator)
+                                .into_element(),
+                        );
+                    }
+                    urows.push(agent_row(&st_agents, a, false, || {}).into_element());
+                }
+                container = container.child(content_card(
+                    &st_agents,
+                    CardRim::Default,
+                    view().children(urows),
+                ));
+            }
+        }
+        container
+    });
+
+    // --- Collapsible Advanced Options ---
+    let st_adv_tog = state.clone();
+    let st_adv_body = state.clone();
+    let advanced_section = view()
+        .gap(px(6.0))
+        .child(
+            view()
+                .role(AccessibilityRole::Button)
+                .px(px(6.0))
+                .py(px(4.0))
+                .on_press(move || advanced_open.update(|v| *v = !*v))
+                .child(
+                    text(move || {
+                        format!(
+                            "{} 更多选项（自定义命令 / 名称 / 断线恢复）",
+                            if advanced_open.get() { "▾" } else { "▸" }
+                        )
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || st_adv_tog.palette.get().fg_muted),
+                ),
+        )
+        .child(when(move || advanced_open.get(), move || {
+            let st_cmd_lbl = st_adv_body.clone();
+            let st_cmd_box = st_adv_body.clone();
+            let st_cmd_in = st_adv_body.clone();
+            let st_name_lbl = st_adv_body.clone();
+            let st_name_box = st_adv_body.clone();
+            let st_name_in = st_adv_body.clone();
+            let st_keep_lbl = st_adv_body.clone();
+            let st_keep_sub = st_adv_body.clone();
+            let st_keep_btn = st_adv_body.clone();
+            let st_keep_txt = st_adv_body.clone();
+            let st_run_custom = st_adv_body.clone();
+
+            content_card(
+                &st_adv_body,
+                CardRim::Default,
+                view()
+                    .p(px(12.0))
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .gap(px(6.0))
+                            .child(
+                                text("自定义命令（可选，走远端 Shell）")
+                                    .text_size(px(11.5))
+                                    .text_color(move || st_cmd_lbl.palette.get().fg_muted),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .px(px(10.0))
+                                            .h(px(38.0))
+                                            .justify_center()
+                                            .rounded(px(radius::FIELD))
+                                            .bg(move || st_cmd_box.palette.get().field_bg)
+                                            .border_1()
+                                            .border_color(move || {
+                                                st_cmd_box.palette.get().glass_border
+                                            })
+                                            .child(
+                                                input()
+                                                    .value(move || custom_line.get())
+                                                    .placeholder("如：pi --model sonnet")
+                                                    .placeholder_color(move || {
+                                                        st_cmd_in.palette.get().fg_dim
+                                                    })
+                                                    .caret_color(move || {
+                                                        st_cmd_in.palette.get().primary
+                                                    })
+                                                    .auto_capitalize(AutoCapitalize::None)
+                                                    .auto_correct(false)
+                                                    .on_change(move |v: &str| {
+                                                        custom_line.set(v.to_owned())
+                                                    })
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(12.5))
+                                                    .text_color(move || {
+                                                        st_cmd_in.palette.get().foreground
+                                                    })
+                                                    .bg(transparent_black())
+                                                    .p(px(0.0)),
+                                            ),
+                                    )
+                                    .child(action_pill(
+                                        &st_adv_body,
+                                        "启动",
+                                        PillTone::Primary,
+                                        false,
+                                        true,
+                                        move || {
+                                            let cmd = custom_line.get_untracked().trim().to_owned();
+                                            if cmd.is_empty() {
+                                                st_run_custom.show_toast("请输入自定义命令");
+                                                return;
+                                            }
+                                            let host_id =
+                                                st_run_custom.new_session_host_id.get_untracked();
+                                            let cwd = Some(selected_cwd.get_untracked())
+                                                .filter(|s| !s.is_empty());
+                                            let sname = Some(session_name.get_untracked())
+                                                .filter(|s| !s.trim().is_empty());
+                                            st_run_custom.create_remote_session(
+                                                &host_id,
+                                                Vec::new(),
+                                                Some(cmd.clone()),
+                                                cwd,
+                                                sname,
+                                                keep_alive.get_untracked(),
+                                                &cmd,
+                                                true,
+                                                false,
+                                            );
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .gap(px(6.0))
+                            .child(
+                                text("会话名称（可选，1–32 位 a-z 0-9 - _ .）")
+                                    .text_size(px(11.5))
+                                    .text_color(move || st_name_lbl.palette.get().fg_muted),
+                            )
+                            .child(
+                                view()
+                                    .px(px(10.0))
+                                    .h(px(38.0))
+                                    .justify_center()
+                                    .rounded(px(radius::FIELD))
+                                    .bg(move || st_name_box.palette.get().field_bg)
+                                    .border_1()
+                                    .border_color(move || st_name_box.palette.get().glass_border)
+                                    .child(
+                                        input()
+                                            .value(move || session_name.get())
+                                            .placeholder("留空自动分配（如 t7）")
+                                            .placeholder_color(move || {
+                                                st_name_in.palette.get().fg_dim
+                                            })
+                                            .caret_color(move || st_name_in.palette.get().primary)
+                                            .auto_capitalize(AutoCapitalize::None)
+                                            .auto_correct(false)
+                                            .on_change(move |v: &str| {
+                                                session_name.set(v.to_owned())
+                                            })
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(12.5))
+                                            .text_color(move || {
+                                                st_name_in.palette.get().foreground
+                                            })
+                                            .bg(transparent_black())
+                                            .p(px(0.0)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .gap(px(1.0))
+                                    .child(
+                                        text("断线可恢复（keep）")
+                                            .text_size(px(13.0))
+                                            .text_color(move || {
+                                                st_keep_lbl.palette.get().foreground
+                                            }),
+                                    )
+                                    .child(
+                                        text("弱网重连后按 OSC 7577 或 Shell 恢复会话")
+                                            .text_size(px(11.0))
+                                            .text_color(move || st_keep_sub.palette.get().fg_muted),
+                                    ),
+                            )
+                            .child(press_fx(
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .px(px(12.0))
+                                    .h(px(28.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .on_press(move || keep_alive.update(|v| *v = !*v))
+                                    .style_with(move |s| {
+                                        let p = st_keep_btn.palette.get();
+                                        let on = keep_alive.get();
+                                        s.bg(if on {
+                                            with_alpha(p.primary, 0.16)
+                                        } else {
+                                            p.field_bg
+                                        })
+                                        .border_color(if on {
+                                            with_alpha(p.primary, 0.45)
+                                        } else {
+                                            p.separator
+                                        })
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if keep_alive.get() { "已开启" } else { "已关闭" }
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            let p = st_keep_txt.palette.get();
+                                            if keep_alive.get() {
+                                                p.primary
+                                            } else {
+                                                p.fg_muted
+                                            }
+                                        }),
+                                    ),
+                                &st_adv_body,
+                                0.94,
+                                1.0,
+                            )),
+                    ),
+            )
+        }));
+
+    bottom_sheet_sized(
+        state,
+        state.new_session_open,
+        progress,
+        "新建会话",
+        0.80,
+        view()
+            .gap(px(14.0))
+            .child(host_row)
+            .child(cwd_section)
+            .child(terminal_card)
+            .child(templates_section)
+            .child(agents_section)
+            .child(advanced_section),
+    )
+}

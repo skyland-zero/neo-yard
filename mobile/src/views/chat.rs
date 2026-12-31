@@ -1,0 +1,505 @@
+//! Chat transcript: iMessage-blue user bubbles, collapsible thinking pills,
+//! tool call cards with diff stats and expandable output, and assistant text.
+
+use nsh_core::prelude::*;
+
+use crate::models::{AgentSession, ChatItem, PanelMode, ToolStatus};
+use crate::state::AppState;
+use crate::theme::{
+    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
+    with_alpha,
+};
+use crate::ui::{CardRim, PillTone, action_pill, box_shadow, content_card};
+
+fn enter_animation(state: &AppState, en: View) -> View {
+    let mode = state.motion_mode.get_untracked();
+    if !motion_enabled(mode) {
+        return en;
+    }
+    let shown = animated_value(0.0);
+    let _ = shown.timing(1.0, scaled_ms(mode, 260.0), Easing::EaseOut);
+    en.bind_opacity(&shown)
+        .bind_translate_y(&shown.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
+}
+
+fn chat_block(state: &AppState, item: &ChatItem) -> View {
+    match item {
+        ChatItem::User {
+            text: user_text,
+            time,
+            ..
+        } => {
+            let st_bubble = state.clone();
+            let bubble = view()
+                .max_w(relative(0.84))
+                .rounded(px(20.0))
+                .rounded_br(px(6.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .gap(px(4.0))
+                .style_with(move |s| {
+                    let p = st_bubble.palette.get();
+                    let shadow = if p.dark || !allow_box_shadows() {
+                        Vec::new()
+                    } else {
+                        vec![box_shadow(
+                            0.0,
+                            2.0,
+                            8.0,
+                            0.0,
+                            with_alpha(p.primary, 0.20),
+                            false,
+                        )]
+                    };
+                    s.bg(p.primary).shadow(shadow)
+                })
+                .child(
+                    text(user_text.clone())
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(rgba_u8(255, 255, 255, 1.0)),
+                )
+                .child(
+                    text(time.clone())
+                        .font_family(FONT_MONO)
+                        .self_end()
+                        .text_size(px(10.0))
+                        .text_color(rgba_u8(255, 255, 255, 0.76)),
+                );
+            enter_animation(state, view().w(relative(1.0)).items_end().child(bubble))
+        }
+        ChatItem::Thought {
+            id,
+            text: thought_text,
+            duration,
+        } => {
+            let id_owned = id.clone();
+            let st_pill = state.clone();
+            let st_press = state.clone();
+            let st_text_color = state.clone();
+            let st_arrow_char = state.clone();
+            let st_arrow_color = state.clone();
+            let st_motion = state.clone();
+
+            let open_styles = {
+                let id = id_owned.clone();
+                let st = state.clone();
+                move || st.expanded_thoughts.get().contains(&id)
+            };
+            let open_char = {
+                let id = id_owned.clone();
+                let st = state.clone();
+                move || st.expanded_thoughts.get().contains(&id)
+            };
+            let open_body = {
+                let id = id_owned.clone();
+                let st = state.clone();
+                move || st.expanded_thoughts.get().contains(&id)
+            };
+
+            let pill = view()
+                .role(AccessibilityRole::Button)
+                .label("思考过程")
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .h(px(28.0))
+                .rounded_full()
+                .border_1()
+                .on_press(move || st_press.toggle_thought(&id_owned))
+                .style_with(move |s| {
+                    let p = st_pill.palette.get();
+                    let open = open_styles();
+                    let border = if open {
+                        with_alpha(p.primary, 0.35)
+                    } else {
+                        p.separator
+                    };
+                    s.bg(p.solid_card).border_color(border)
+                })
+                .transition()
+                .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+                .ease_bezier(0.22, 1.0, 0.36, 1.0)
+                .active(|s| s.scale(0.96))
+                .child(
+                    text(move || {
+                        if open_char() {
+                            "▾"
+                        } else {
+                            "▸"
+                        }
+                    })
+                    .text_size(px(11.0))
+                    .text_color(move || st_arrow_char.palette.get().fg_muted),
+                )
+                .child(
+                    text(format!("思考过程 · {duration}"))
+                        .text_size(px(12.0))
+                        .text_color(move || st_text_color.palette.get().fg_secondary),
+                );
+
+            let thought_text_owned = thought_text.clone();
+            let st_thought_card = state.clone();
+            let st_thought_text = state.clone();
+            let thought_body = when(open_body, move || {
+                let st_card = st_thought_card.clone();
+                let st_text = st_thought_text.clone();
+                let body_text = thought_text_owned.clone();
+                view().w(relative(1.0)).child(
+                    content_card(
+                        &st_card,
+                        CardRim::Default,
+                        text(body_text)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(move || st_text.palette.get().fg_muted),
+                    )
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .w(relative(1.0)),
+                )
+            });
+
+            let _ = (st_arrow_char, st_arrow_color, st_text_color);
+            enter_animation(
+                state,
+                view()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(pill)
+                    .child(thought_body),
+            )
+        }
+        ChatItem::Tool {
+            id,
+            name,
+            summary,
+            output,
+            status,
+            diff_stats,
+            file_id,
+        } => {
+            let id_owned = id.clone();
+            let st_open = state.clone();
+            let st_summary = state.clone();
+            let st_diff_bg = state.clone();
+            let st_diff_add = state.clone();
+            let st_diff_del = state.clone();
+            let st_status = state.clone();
+            let st_chevron = state.clone();
+
+            let diff_stats = *diff_stats;
+            let status = *status;
+            let output_str = output.clone().unwrap_or_default();
+
+            let name_owned: String = name.to_owned();
+            let summary_owned: String = summary.to_owned();
+            let dot_color = {
+                let st = state.clone();
+                let tool_name = name_owned.clone();
+                move || {
+                    let p = st.palette.get();
+                    match tool_name.as_str() {
+                        "Edit" => p.blocked,
+                        "Bash" => p.done,
+                        _ => p.primary,
+                    }
+                }
+            };
+
+            let mut header_right_children: Vec<AnyElement> = Vec::new();
+            if let Some((add, del)) = diff_stats {
+                let st_link = state.clone();
+                let id_b = id_owned.clone();
+                let name_b = name_owned.clone();
+                let sum_b = summary_owned.clone();
+                let out_b = output_str.clone();
+                let fid_b = file_id.clone();
+                header_right_children.push(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .h(px(20.0))
+                        .rounded_full()
+                        .border_1()
+                        .style_with(move |s| {
+                            let p = st_diff_bg.palette.get();
+                            s.bg(with_alpha(p.done, 0.16))
+                                .border_color(with_alpha(p.done, 0.36))
+                        })
+                        .on_press(move || {
+                            st_link.open_detail_tool(
+                                id_b.clone(),
+                                name_b.clone(),
+                                sum_b.clone(),
+                                out_b.clone(),
+                                status,
+                                diff_stats,
+                                fid_b.clone(),
+                                true,
+                            );
+                        })
+                        .child(
+                            text(format!("+{add}"))
+                                .font_family(FONT_MONO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(10.5))
+                                .text_color(move || st_diff_add.palette.get().git_add),
+                        )
+                        .child(
+                            text(format!("-{del}"))
+                                .font_family(FONT_MONO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(10.5))
+                                .text_color(move || st_diff_del.palette.get().git_del),
+                        )
+                        .into_element(),
+                );
+            }
+            header_right_children.push(
+                text(match status {
+                    ToolStatus::Running => "…",
+                    ToolStatus::Error => "!",
+                    ToolStatus::Done => "✓",
+                })
+                .font_family(FONT_MONO)
+                .text_size(px(12.0))
+                .text_color(move || {
+                    let p = st_status.palette.get();
+                    match status {
+                        ToolStatus::Running => p.primary,
+                        ToolStatus::Error => p.error,
+                        ToolStatus::Done => p.done,
+                    }
+                })
+                .into_element(),
+            );
+            header_right_children.push(
+                text("›")
+                    .text_size(px(15.0))
+                    .text_color(move || st_chevron.palette.get().fg_dim)
+                    .into_element(),
+            );
+
+            let id_card = id_owned;
+            let name_card = name_owned.clone();
+            let sum_card = summary_owned.clone();
+            let out_card = output_str;
+            let fid_card = file_id.clone();
+
+            let card = content_card(
+                state,
+                CardRim::Default,
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                view()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(dot_color.clone()),
+                            )
+                            .child(
+                                text(name_owned)
+                                    .font_family(FONT_MONO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_shrink_0()
+                                    .text_size(px(12.0))
+                                    .text_color(dot_color),
+                            )
+                            .child(
+                                text(summary_owned)
+                                    .font_family(FONT_MONO)
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .number_of_lines(1)
+                                    .text_color(move || st_summary.palette.get().fg_secondary),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .children(header_right_children),
+                    ),
+            )
+            .px(px(14.0))
+            .py(px(11.0))
+            .role(AccessibilityRole::Button)
+            .on_press(move || {
+                // Open the right-side Liquid Glass inspector drawer inside the
+                // active session instead of jumping away to the Code tab.
+                st_open.open_detail_tool(
+                    id_card.clone(),
+                    name_card.clone(),
+                    sum_card.clone(),
+                    out_card.clone(),
+                    status,
+                    diff_stats,
+                    fid_card.clone(),
+                    fid_card.is_some(),
+                );
+            });
+
+            enter_animation(state, card)
+        }
+        ChatItem::Assistant {
+            text: assistant_text,
+            ..
+        } => {
+            let st_text = state.clone();
+            enter_animation(
+                state,
+                view().px(px(4.0)).py(px(2.0)).child(
+                    text(assistant_text.clone())
+                        .text_size(px(14.0))
+                        .line_height(px(22.0))
+                        .text_color(move || st_text.palette.get().foreground),
+                ),
+            )
+        }
+        ChatItem::SystemNote {
+            text: note_text,
+            ..
+        } => {
+            let st_note = state.clone();
+            enter_animation(
+                state,
+                view()
+                    .w(relative(1.0))
+                    .items_center()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .child(
+                        text(note_text.clone())
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(move || st_note.palette.get().fg_dim),
+                    ),
+            )
+        }
+        ChatItem::RawFallback {
+            text: raw_text,
+            ..
+        } => {
+            let st_box = state.clone();
+            let st_text = state.clone();
+            enter_animation(
+                state,
+                view()
+                    .w(relative(1.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::KEYCAP))
+                    .border_1()
+                    .style_with(move |s| {
+                        let p = st_box.palette.get();
+                        s.bg(p.island).border_color(p.glass_border)
+                    })
+                    .child(
+                        text(raw_text.clone())
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(move || st_text.palette.get().fg_muted),
+                    ),
+            )
+        }
+    }
+}
+
+fn live_transcript_hint(state: &AppState, agent: &AgentSession) -> View {
+    let st_title = state.clone();
+    let st_body = state.clone();
+    let st_switch = state.clone();
+    let (title, body) = if agent.transcript_checked {
+        (
+            "未找到远端 .jsonl 对话日志",
+            "已降级读取终端实时文本，可一键切到「终端」查看完整输出。",
+        )
+    } else {
+        (
+            "正在同步远端对话流…",
+            "正在通过 yard-agent 匹配 .jsonl 会话日志；不可用时自动降级为终端文本。",
+        )
+    };
+    content_card(
+        state,
+        CardRim::Default,
+        view()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(
+                                text(title)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .text_color(move || st_title.palette.get().foreground),
+                            )
+                            .child(
+                                text(body)
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.0))
+                                    .text_color(move || st_body.palette.get().fg_muted),
+                            ),
+                    )
+                    .child(action_pill(
+                        state,
+                        "切到终端",
+                        PillTone::Primary,
+                        true,
+                        false,
+                        move || st_switch.set_panel_mode(PanelMode::Terminal),
+                    )),
+            ),
+    )
+    .px(px(12.0))
+    .py(px(10.0))
+}
+
+pub fn chat_view(state: &AppState, agent: AgentSession) -> AnyElement {
+    let mut blocks: Vec<View> = Vec::new();
+    if agent.is_live && agent.transcript_path.is_none() {
+        blocks.push(live_transcript_hint(state, &agent));
+    }
+    blocks.extend(agent.chat.iter().map(|item| chat_block(state, item)));
+
+    scroll()
+        .flex_1()
+        .scrollbar(false)
+        .child(
+            view()
+                .pt(px(64.0))
+                .pb(px(230.0))
+                .px(px(14.0))
+                .gap(px(12.0))
+                .children(blocks),
+        )
+        .into_element()
+}

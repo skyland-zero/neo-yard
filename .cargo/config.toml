@@ -1,0 +1,10 @@
+# libghostty-vt 1.1.0: build natively for *-windows-msvc with local Zig 0.17.1.
+# Both crates/ and ext/yard-native/ inherit this config from the repo root.
+# Tip: to reuse a pre-built ghostty-vt-static.lib locally without rebuilding Zig,
+# set env vars GHOSTTY_VT_FROM_SOURCE=0 and GHOSTTY_VT_LIB_DIR=<repo>/.cache/ghostty-vt.
+[env]
+GHOSTTY_VT_FROM_SOURCE = "1"
+
+# Faster Windows MSVC linking via bundled rust-lld (shipped with rustup toolchain).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
