@@ -144,6 +144,8 @@ impl MobileHcClient {
     }
 
     /// Send raw keys to a terminal (`terminal.keys`).
+    ///
+    /// `keys` must be a JSON array of key names (herdr-core rejects a bare string).
     pub fn keys(&self, address: &str, keys: Value) -> Result<Value, String> {
         self.call(
             "terminal.keys",
@@ -153,13 +155,12 @@ impl MobileHcClient {
 
     /// Send one key in `keys.json` syntax (for example `"escape"` or `"ctrl+c"`).
     pub fn keys_name(&self, address: &str, key: &str) -> Result<Value, String> {
-        self.keys(address, json!(key))
+        self.keys(address, json!([key]))
     }
 
     /// Send one key followed by Enter (for example `"y"` / `"n"` approvals).
     pub fn keys_then_enter(&self, address: &str, key: &str) -> Result<(), String> {
-        self.keys_name(address, key)?;
-        self.keys_name(address, "enter")?;
+        self.keys(address, json!([key, "enter"]))?;
         Ok(())
     }
 
@@ -304,9 +305,15 @@ mod tests {
         assert_eq!(sent["method"], "terminal.send");
         assert_eq!(sent["params"]["text"], "hello");
 
-        let keys = client.keys("t1", json!("y")).expect("keys");
+        let keys = client.keys_name("t1", "y").expect("keys");
         assert_eq!(keys["method"], "terminal.keys");
-        assert_eq!(keys["params"]["keys"], "y");
+        assert_eq!(keys["params"]["keys"], json!(["y"]));
+
+        let keys = client.keys_name("t1", "up").expect("keys up");
+        assert_eq!(keys["params"]["keys"], json!(["up"]));
+
+        let keys = client.keys("t1", json!(["y", "enter"])).expect("keys seq");
+        assert_eq!(keys["params"]["keys"], json!(["y", "enter"]));
 
         let interrupted = client.interrupt("t1").expect("interrupt");
         assert_eq!(interrupted["method"], "terminal.interrupt");

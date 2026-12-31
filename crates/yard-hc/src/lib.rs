@@ -81,6 +81,22 @@ pub fn is_pinned_label(record: &Value) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Machine-readable error kind from an `HcClient` error string.
+///
+/// JSON-RPC errors carry `data.kind` (e.g. `unavailable`, `finished`,
+/// `not_found`); the CLI prints `kind` at the top level. Non-JSON transport
+/// errors have no kind.
+pub fn error_kind(err: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(err.trim()).ok()?;
+    value
+        .pointer("/data/kind")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("kind").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub const FRAME_HEADER_LEN: usize = 9;
 pub const FRAME_DATA: u8 = 0;
 pub const FRAME_CREDIT: u8 = 1;
@@ -872,6 +888,10 @@ impl HcClient {
         })
     }
 
+    pub fn terminal_get(&self, address: &str) -> Result<Value, String> {
+        self.call("terminal.get", json!({ "terminal": address }), Duration::from_secs(5))
+    }
+
     pub fn terminal_read(&self, address: &str) -> Result<Value, String> {
         self.call("terminal.read", json!({ "terminal": address }), Duration::from_secs(5))
     }
@@ -942,6 +962,22 @@ mod tests {
         assert_eq!(agent_since(&lines.live_terminals()[0]), Some(777));
         let (_, resynced) = lines.take_seen();
         assert!(resynced);
+    }
+
+    #[test]
+    fn error_kind_reads_rpc_data_and_top_level_kind() {
+        let rpc = json!({
+            "code": -32000,
+            "message": "machine is connecting",
+            "data": { "kind": "unavailable" }
+        });
+        assert_eq!(error_kind(&rpc.to_string()).as_deref(), Some("unavailable"));
+        assert_eq!(
+            error_kind(r#"{"kind":"not_found","message":"no terminal"}"#).as_deref(),
+            Some("not_found")
+        );
+        assert_eq!(error_kind("hc connection lost"), None);
+        assert_eq!(error_kind(r#"{"data":{"kind":""}}"#), None);
     }
 
     #[test]

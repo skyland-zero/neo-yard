@@ -6,13 +6,18 @@ use nsh_core::prelude::*;
 use nsh_core::{PanActivation, PanDirection};
 
 use crate::anim::Anim;
-use crate::models::{AgentSession, AgentStatus, InboxFilter, MainTab, sort_agent_sessions};
+use crate::models::{
+    AgentCliKind, AgentSession, AgentStatus, InboxFilter, MainTab, SESSION_PAGE_SIZE,
+    now_epoch_ms, sort_agent_sessions, split_sessions_active_archived,
+};
 use crate::state::AppState;
 use crate::theme::{
     FONT_MONO, allow_box_shadows, motion_enabled, rgba_u8, spring_for, white_a, with_alpha,
 };
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    GlassOpts, box_shadow, glass_surface, press_fx, project_badge, status_dot,
+    GlassOpts, PillTone, action_pill, box_shadow, glass_surface, press_fx, project_badge,
+    status_dot,
 };
 
 const DRAWER_W: f32 = 308.0;
@@ -20,12 +25,12 @@ const DRAWER_W: f32 = 308.0;
 fn drawer_circle_button(
     state: &AppState,
     label: &'static str,
-    glyph: &'static str,
-    font_size: f32,
+    icon_name: IconName,
+    icon_size: f32,
     on_press: impl Fn() + 'static,
 ) -> View {
     let st_style = state.clone();
-    let st_text = state.clone();
+    let st_icon = state.clone();
     press_fx(
         view()
             .role(AccessibilityRole::Button)
@@ -46,11 +51,9 @@ fn drawer_circle_button(
                 };
                 s.bg(bg).border_color(p.glass_border)
             })
-            .child(
-                text(glyph)
-                    .text_size(px(font_size))
-                    .text_color(move || st_text.palette.get().fg_secondary),
-            ),
+            .child(icon(icon_name, icon_size, move || {
+                st_icon.palette.get().fg_secondary
+            })),
         state,
         0.9,
         1.0,
@@ -187,6 +190,9 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
 
 pub fn session_drawer(state: &AppState, anim: Anim) -> View {
     let filter = signal(InboxFilter::All);
+    let visible_limit = signal(SESSION_PAGE_SIZE);
+    let more_open = signal(false);
+    let more_limit = signal(SESSION_PAGE_SIZE);
 
     let st_root = state.clone();
     let st_scrim = state.clone();
@@ -247,8 +253,8 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 .child(drawer_circle_button(
                     state,
                     "设置",
-                    "⚙",
-                    13.0,
+                    IconName::Settings,
+                    15.0,
                     move || {
                         st_settings.drawer_open.set(false);
                         st_settings.settings_open.set(true);
@@ -257,11 +263,77 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 .child(drawer_circle_button(
                     state,
                     "关闭抽屉",
-                    "×",
+                    IconName::Close,
                     15.0,
                     move || st_close.drawer_open.set(false),
                 )),
         );
+
+    // Active-session model switch entry (rare action, tucked in the drawer;
+    // only shown for verified live Agent CLIs).
+    let model_entry = dynamic({
+        let st_entry = state.clone();
+        move || {
+            let agent = st_entry.active_agent.get()?;
+            if !agent.is_live {
+                return None;
+            }
+            let kind = AgentCliKind::from_hint(agent.app_hint.as_deref())?;
+            let st_press = st_entry.clone();
+            let st_style = st_entry.clone();
+            let st_title = st_entry.clone();
+            let st_sub = st_entry.clone();
+            let st_arrow = st_entry.clone();
+            Some(
+                press_fx(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .label("模型切换")
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(14.0))
+                        .border_1()
+                        .on_press(move || {
+                            st_press.drawer_open.set(false);
+                            st_press.open_model_switch();
+                        })
+                        .style_with(move |s| {
+                            let p = st_style.palette.get();
+                            let bg = if p.dark {
+                                rgba_u8(255, 255, 255, 0.06)
+                            } else {
+                                rgba_u8(255, 255, 255, 0.58)
+                            };
+                            s.bg(bg).border_color(p.glass_border)
+                        })
+                        .child(
+                            text("模型")
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.5))
+                                .text_color(move || st_title.palette.get().foreground),
+                        )
+                        .child(
+                            text(format!("{} · 选择模型", kind.display_name()))
+                            .font_family(FONT_MONO)
+                            .flex_1()
+                            .text_size(px(10.5))
+                            .number_of_lines(1)
+                            .text_color(move || st_sub.palette.get().fg_muted),
+                        )
+                        .child(icon(IconName::ChevronRight, 15.0, move || {
+                            st_arrow.palette.get().fg_dim
+                        })),
+                    &st_entry,
+                    0.97,
+                    0.9,
+                )
+                .into_element(),
+            )
+        }
+    });
 
     // Filter pills
     let filters: [(InboxFilter, &str); 4] = [
@@ -283,7 +355,12 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
             .rounded_full()
             .h(px(27.0))
             .border_1()
-            .on_press(move || filter.set(fid))
+            .on_press(move || {
+                filter.set(fid);
+                visible_limit.set(SESSION_PAGE_SIZE);
+                more_open.set(false);
+                more_limit.set(SESSION_PAGE_SIZE);
+            })
             .style_with(move |s| {
                 let p = st_style.palette.get();
                 let on = filter.get() == fid;
@@ -350,10 +427,85 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                         .collect(),
                     InboxFilter::All => sort_agent_sessions(all),
                 };
-                let rows: Vec<View> = filtered
+                let now_ms = now_epoch_ms();
+                let (active, archived) = split_sessions_active_archived(filtered, now_ms);
+                let limit = visible_limit.get().max(SESSION_PAGE_SIZE);
+                let active_visible: Vec<AgentSession> =
+                    active.iter().take(limit).cloned().collect();
+                let mut rows: Vec<View> = active_visible
                     .iter()
                     .map(|a| drawer_item(&st_list, a))
                     .collect();
+
+                if active.len() > active_visible.len() {
+                    let remaining = active.len() - active_visible.len();
+                    rows.push(
+                        view()
+                            .items_center()
+                            .child(action_pill(
+                                &st_list,
+                                format!("加载更多 · 还有 {remaining} 个"),
+                                PillTone::Neutral,
+                                true,
+                                false,
+                                move || {
+                                    visible_limit.update(|limit| {
+                                        *limit = limit.saturating_add(SESSION_PAGE_SIZE);
+                                    });
+                                },
+                            )),
+                    );
+                }
+
+                if !archived.is_empty() {
+                    let open = more_open.get();
+                    rows.push(
+                        view()
+                            .items_center()
+                            .child(action_pill(
+                                &st_list,
+                                format!(
+                                    "更多 · {} 个已归档（超过 7 天）",
+                                    archived.len()
+                                ),
+                                PillTone::Neutral,
+                                true,
+                                open,
+                                move || more_open.update(|v| *v = !*v),
+                            )),
+                    );
+                    if open {
+                        let more_limit_value = more_limit.get().max(SESSION_PAGE_SIZE);
+                        let archived_visible: Vec<AgentSession> =
+                            archived.iter().take(more_limit_value).cloned().collect();
+                        rows.extend(
+                            archived_visible
+                                .iter()
+                                .map(|a| drawer_item(&st_list, a)),
+                        );
+                        if archived.len() > archived_visible.len() {
+                            let remaining = archived.len() - archived_visible.len();
+                            rows.push(
+                                view()
+                                    .items_center()
+                                    .child(action_pill(
+                                        &st_list,
+                                        format!("加载更多 · 还有 {remaining} 个"),
+                                        PillTone::Neutral,
+                                        true,
+                                        false,
+                                        move || {
+                                            more_limit.update(|limit| {
+                                                *limit =
+                                                    limit.saturating_add(SESSION_PAGE_SIZE);
+                                            });
+                                        },
+                                    )),
+                            );
+                        }
+                    }
+                }
+
                 if rows.is_empty() {
                     let st_empty = st_list.clone();
                     return view()
@@ -449,8 +601,13 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                     };
                     s.bg(p.primary).shadow(shadow)
                 })
+                .flex_row()
+                .gap(px(5.0))
+                .child(icon(IconName::Plus, 14.0, move || {
+                    st_cta_style.palette.get().primary_fg
+                }))
                 .child(
-                    text("+ 新建会话")
+                    text("新建会话")
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.0))
                         .text_color(move || st_cta_text.palette.get().primary_fg),
@@ -482,8 +639,13 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                     };
                     s.bg(bg).border_color(p.glass_border)
                 })
+                .flex_row()
+                .gap(px(4.0))
+                .child(icon(IconName::Plus, 13.0, move || {
+                    st_host_btn.palette.get().fg_secondary
+                }))
                 .child(
-                    text("+ 主机")
+                    text("主机")
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.0))
                         .text_color(move || st_host_txt.palette.get().fg_secondary),
@@ -523,6 +685,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
             px((safe_area().bottom.0 + 14.0).max(20.0))
         })
         .child(header)
+        .child(model_entry)
         .child(filter_row)
         .child(list)
         .child(footer);

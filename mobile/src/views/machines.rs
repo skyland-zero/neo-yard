@@ -7,8 +7,10 @@ use nsh_core::prelude::*;
 use crate::models::{Machine, PanelMode};
 use crate::state::{AppState, short_pubkey};
 use crate::theme::{FONT_MONO, radius, with_alpha};
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    CardRim, GlassOpts, PillTone, action_pill, content_card, glass_surface, overlay_open, press_fx,
+    CardRim, GlassOpts, PillTone, action_pill, action_pill_icon, content_card, glass_surface,
+    overlay_open, press_fx,
 };
 
 fn hc_version_label(version: &str) -> String {
@@ -198,10 +200,19 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                         .border_color(with_alpha(p.error, 0.36))
                 })
                 .child(
-                    text("⚠ 主机指纹已变更，连接被拒绝")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.0))
-                        .text_color(move || st_warn_title.palette.get().error),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(IconName::Alert, 13.5, move || {
+                            st_warn_title.palette.get().error
+                        }))
+                        .child(
+                            text("主机指纹已变更，连接被拒绝")
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.0))
+                                .text_color(move || st_warn_title.palette.get().error),
+                        ),
                 )
                 .child(
                     text(format!("原指纹：{expected}"))
@@ -570,9 +581,11 @@ pub fn machines(state: &AppState) -> View {
                             .text_center()
                             .text_color(move || st_desc.palette.get().fg_muted),
                     )
-                    .child(action_pill(
+                    .child(action_pill_icon(
                         &st_cards,
-                        "+ 添加 SSH 主机",
+                        "添加 SSH 主机",
+                        IconName::Plus,
+                        false,
                         PillTone::Primary,
                         true,
                         false,
@@ -671,11 +684,9 @@ pub fn machines(state: &AppState) -> View {
                             .items_center()
                             .justify_center()
                             .on_press(move || st_refresh.refresh_live_hosts())
-                            .child(
-                                text("↻")
-                                    .text_size(px(16.0))
-                                    .text_color(move || st_ref_txt.palette.get().foreground),
-                            ),
+                            .child(icon(IconName::Refresh, 17.0, move || {
+                                st_ref_txt.palette.get().foreground
+                            })),
                         state,
                         0.88,
                         0.72,
@@ -684,14 +695,19 @@ pub fn machines(state: &AppState) -> View {
                         view()
                             .role(AccessibilityRole::Button)
                             .label("添加主机")
+                            .flex_row()
+                            .gap(px(4.0))
                             .h(px(34.0))
                             .px(px(12.0))
                             .rounded_full()
                             .items_center()
                             .justify_center()
                             .on_press(move || st_add.add_host_open.set(true))
+                            .child(icon(IconName::Plus, 15.0, move || {
+                                st_add.palette.get().primary
+                            }))
                             .child(
-                                text("+ 添加")
+                                text("添加")
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(13.5))
                                     .text_color(move || st_add.palette.get().primary),

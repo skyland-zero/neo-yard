@@ -9,8 +9,9 @@ use yard_core::programs::{DetectedAgent, startable_agents};
 
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, parse_hex_color, radius, rgba_u8, with_alpha};
+use crate::ui::icons::{IconName, icon, icon_dyn, icon_static};
 use crate::ui::{
-    CardRim, PillTone, action_pill, bottom_sheet_sized, content_card, press_fx,
+    CardRim, PillTone, action_pill, action_pill_icon, bottom_sheet_sized, content_card, press_fx,
 };
 
 fn cwd_label(path: &str) -> String {
@@ -31,16 +32,22 @@ fn agent_monogram(key: &str, name: &str) -> String {
         "claude" => "C".to_owned(),
         "codex" => "X".to_owned(),
         "pi" => "π".to_owned(),
-        "opencode" => ">_".to_owned(),
         "antigravity" => "A".to_owned(),
-        "gemini" => "✦".to_owned(),
-        "cursor" => "⌘".to_owned(),
-        "copilot" => "⊕".to_owned(),
+        "copilot" => "G".to_owned(),
         _ => name
             .chars()
             .find(|c| c.is_alphanumeric())
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(|| "●".to_owned()),
+    }
+}
+
+fn agent_glyph_icon(key: &str) -> Option<IconName> {
+    match key {
+        "opencode" => Some(IconName::Terminal),
+        "gemini" => Some(IconName::Sparkles),
+        "cursor" => Some(IconName::Command),
+        _ => None,
     }
 }
 
@@ -56,7 +63,15 @@ fn agent_row(
     let tile_color = parse_hex_color(&agent.tile);
     let glyph_color = parse_hex_color(&agent.color);
     let cmd_preview = agent.run.join(" ");
-    let monogram = agent_monogram(&agent.key, &agent.name);
+    let tile_glyph: AnyElement = match agent_glyph_icon(&agent.key) {
+        Some(ico) => icon_static(ico, 16.0, glyph_color).into_element(),
+        None => text(agent_monogram(&agent.key, &agent.name))
+            .font_family(FONT_MONO)
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(12.5))
+            .text_color(glyph_color)
+            .into_element(),
+    };
     let name = agent.name.clone();
 
     let row = view()
@@ -77,13 +92,7 @@ fn agent_row(
                 .justify_center()
                 .flex_shrink_0()
                 .bg(tile_color)
-                .child(
-                    text(monogram)
-                        .font_family(FONT_MONO)
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(12.5))
-                        .text_color(glyph_color),
-                ),
+                .child(tile_glyph),
         )
         .child(
             view()
@@ -105,12 +114,18 @@ fn agent_row(
                         .text_color(move || st_cmd.palette.get().fg_dim),
                 ),
         )
-        .child(
-            text(if enabled { "›" } else { "未安装" })
-                .text_size(px(if enabled { 18.0 } else { 11.0 }))
+        .child(if enabled {
+            icon(IconName::ChevronRight, 15.0, move || {
+                st_tail.palette.get().fg_muted
+            })
+            .into_element()
+        } else {
+            text("未安装")
+                .text_size(px(11.0))
                 .flex_shrink_0()
-                .text_color(move || st_tail.palette.get().fg_muted),
-        );
+                .text_color(move || st_tail.palette.get().fg_muted)
+                .into_element()
+        });
 
     if enabled {
         press_fx(row.on_press(move || on_press()), state, 0.985, 0.88)
@@ -184,9 +199,11 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             pills.push(press_fx(pill, &st_hosts, 0.94, 1.0));
         }
         let st_add = st_hosts.clone();
-        pills.push(action_pill(
+        pills.push(action_pill_icon(
             &st_hosts,
-            "+ 主机",
+            "主机",
+            IconName::Plus,
+            false,
             PillTone::Neutral,
             true,
             false,
@@ -317,13 +334,11 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                         .justify_center()
                         .flex_shrink_0()
                         .bg(rgba_u8(22, 36, 26, 1.0))
-                        .child(
-                            text(">_")
-                                .font_family(FONT_MONO)
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(14.0))
-                                .text_color(rgba_u8(78, 201, 95, 1.0)),
-                        ),
+                        .child(icon_static(
+                            IconName::Terminal,
+                            18.0,
+                            rgba_u8(78, 201, 95, 1.0),
+                        )),
                 )
                 .child(
                     view()
@@ -342,10 +357,19 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                         ),
                 )
                 .child(
-                    text("Shell ›")
-                        .font_family(FONT_MONO)
-                        .text_size(px(12.0))
-                        .text_color(move || st_term_tail.palette.get().primary),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            text("Shell")
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .text_color(move || st_term_tail.palette.get().primary),
+                        )
+                        .child(icon(IconName::ChevronRight, 13.0, move || {
+                            st_term_tail.palette.get().primary
+                        })),
                 ),
         )
         .role(AccessibilityRole::Button)
@@ -451,11 +475,9 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                                     .text_color(move || st_d.palette.get().fg_muted),
                                 ),
                         )
-                        .child(
-                            text("›")
-                                .text_size(px(18.0))
-                                .text_color(move || st_arrow.palette.get().fg_muted),
-                        ),
+                        .child(icon(IconName::ChevronRight, 15.0, move || {
+                            st_arrow.palette.get().fg_muted
+                        })),
                     &st_tpl,
                     0.985,
                     0.88,
@@ -621,19 +643,29 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             let count = uninstalled.len();
             let expanded = show_uninstalled.get();
             let st_tog = st_agents.clone();
+            let st_tog_ico = st_agents.clone();
             container = container.child(
                 view()
                     .role(AccessibilityRole::Button)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
                     .px(px(6.0))
                     .py(px(4.0))
                     .on_press(move || show_uninstalled.update(|v| *v = !*v))
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        13.0,
+                        move || st_tog_ico.palette.get().fg_muted,
+                    ))
                     .child(
-                        text(format!(
-                            "{} 未安装（{count}）",
-                            if expanded { "▾" } else { "▸" }
-                        ))
-                        .text_size(px(12.0))
-                        .text_color(move || st_tog.palette.get().fg_muted),
+                        text(format!("未安装（{count}）"))
+                            .text_size(px(12.0))
+                            .text_color(move || st_tog.palette.get().fg_muted),
                     ),
             );
             if expanded {
@@ -663,24 +695,34 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
 
     // --- Collapsible Advanced Options ---
     let st_adv_tog = state.clone();
+    let st_adv_ico = state.clone();
     let st_adv_body = state.clone();
     let advanced_section = view()
         .gap(px(6.0))
         .child(
             view()
                 .role(AccessibilityRole::Button)
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
                 .px(px(6.0))
                 .py(px(4.0))
                 .on_press(move || advanced_open.update(|v| *v = !*v))
+                .child(icon_dyn(
+                    move || {
+                        if advanced_open.get() {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        }
+                    },
+                    13.0,
+                    move || st_adv_ico.palette.get().fg_muted,
+                ))
                 .child(
-                    text(move || {
-                        format!(
-                            "{} 更多选项（自定义命令 / 名称 / 断线恢复）",
-                            if advanced_open.get() { "▾" } else { "▸" }
-                        )
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || st_adv_tog.palette.get().fg_muted),
+                    text("更多选项（自定义命令 / 名称 / 断线恢复）")
+                        .text_size(px(12.0))
+                        .text_color(move || st_adv_tog.palette.get().fg_muted),
                 ),
         )
         .child(when(move || advanced_open.get(), move || {

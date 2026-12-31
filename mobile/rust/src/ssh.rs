@@ -629,6 +629,16 @@ impl SshConnection {
     /// freezes the caller.
     pub fn run_exec_capture(&self, command: &str) -> Result<String, String> {
         const EXEC_CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+        self.run_exec_capture_with_timeout(command, EXEC_CAPTURE_TIMEOUT)
+    }
+
+    /// Like [`Self::run_exec_capture`] with an explicit timeout for read-only
+    /// CLI queries whose network catalog refresh can take longer.
+    pub fn run_exec_capture_with_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let (mut reader, writer, io) = self.open_exec_io(command)?;
         drop(writer);
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -638,7 +648,7 @@ impl SshConnection {
         let watcher = std::thread::Builder::new()
             .name("yard-ssh-exec-timeout".into())
             .spawn(move || {
-                if cancel_rx.recv_timeout(EXEC_CAPTURE_TIMEOUT).is_err() {
+                if cancel_rx.recv_timeout(timeout).is_err() {
                     timed_out_flag.store(true, Ordering::SeqCst);
                     io_watch.close();
                 }
@@ -654,7 +664,7 @@ impl SshConnection {
         if timed_out.load(Ordering::SeqCst) {
             return Err(format!(
                 "remote command timed out after {}s",
-                EXEC_CAPTURE_TIMEOUT.as_secs()
+                timeout.as_secs()
             ));
         }
         result.map_err(|err| format!("failed to read remote command output: {err}"))?;

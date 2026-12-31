@@ -1,37 +1,50 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
+    <filter id="ambientGlow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="52"/>
+    </filter>
+
     <linearGradient id="baseBg" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#142038"/>
-      <stop offset="46%" stop-color="#0a101d"/>
+      <stop offset="44%" stop-color="#0a101d"/>
       <stop offset="100%" stop-color="#05080f"/>
     </linearGradient>
-    <radialGradient id="baseAura" cx="50%" cy="46%" r="58%">
-      <stop offset="0%" stop-color="#2c7dff" stop-opacity="0.38"/>
-      <stop offset="50%" stop-color="#0ea5e9" stop-opacity="0.14"/>
+    <radialGradient id="baseAura" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#2c7dff" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#0ea5e9" stop-opacity="0.12"/>
       <stop offset="100%" stop-color="#05080f" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glowLeft" cx="38%" cy="38%" r="32%">
-      <stop offset="0%" stop-color="#2563eb" stop-opacity="0.42"/>
-      <stop offset="100%" stop-color="#2563eb" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowRight" cx="64%" cy="36%" r="34%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.36"/>
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowBottom" cx="50%" cy="68%" r="28%">
-      <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.36"/>
-      <stop offset="100%" stop-color="#1d4ed8" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="topSheen" x1="512" y1="0" x2="512" y2="420" gradientUnits="userSpaceOnUse">
+    <linearGradient id="topSheen" x1="512" y1="150" x2="512" y2="470" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#dcecff" stop-opacity="0.14"/>
-      <stop offset="55%" stop-color="#9cc6ff" stop-opacity="0.03"/>
+      <stop offset="50%" stop-color="#9cc6ff" stop-opacity="0.03"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
+
+    <pattern id="microDots" width="52" height="52" patternUnits="userSpaceOnUse">
+      <circle cx="26" cy="26" r="1.8" fill="#9bc2ff" fill-opacity="0.10"/>
+    </pattern>
+    <radialGradient id="gridFade" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="68%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="gridMask">
+      <circle cx="512" cy="512" r="350" fill="url(#gridFade)"/>
+    </mask>
   </defs>
-  <rect width="1024" height="1024" fill="url(#baseBg)"/>
-  <rect width="1024" height="1024" fill="url(#baseAura)"/>
-  <rect width="1024" height="1024" fill="url(#glowLeft)"/>
-  <rect width="1024" height="1024" fill="url(#glowRight)"/>
-  <rect width="1024" height="1024" fill="url(#glowBottom)"/>
-  <rect width="1024" height="420" fill="url(#topSheen)"/>
+
+  <!-- Full-bleed dark navy gradient matching desktop neo-yard.svg -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#baseBg)"/>
+
+  <!-- Scale the desktop tile's inner aura, dot grid, ambient backlights and top sheen
+       to stay centered inside Android's 72dp/108dp adaptive visible viewport -->
+  <g transform="translate(512 512) scale(0.82) translate(-512 -512)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#baseAura)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#microDots)" mask="url(#gridMask)"/>
+
+    <ellipse cx="388" cy="396" rx="190" ry="180" fill="#2563eb" opacity="0.38" filter="url(#ambientGlow)"/>
+    <ellipse cx="642" cy="382" rx="196" ry="178" fill="#22d3ee" opacity="0.32" filter="url(#ambientGlow)"/>
+    <ellipse cx="512" cy="650" rx="135" ry="170" fill="#1d4ed8" opacity="0.32" filter="url(#ambientGlow)"/>
+  </g>
+  <rect x="0" y="0" width="1024" height="470" fill="url(#topSheen)"/>
 </svg>

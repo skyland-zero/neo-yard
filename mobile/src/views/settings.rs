@@ -7,12 +7,15 @@ use nsh_base::{SliderValue, slider};
 use nsh_core::prelude::*;
 
 use crate::models::{BgStyle, InterfaceStyle, MotionMode, ThemePref};
-use crate::state::AppState;
+use crate::state::{AppState, short_pubkey};
 use crate::theme::{
-    WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, wallpaper_swatch_paint, white_a,
-    with_alpha,
+    FONT_MONO, WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, radius,
+    wallpaper_swatch_paint, white_a, with_alpha,
 };
-use crate::ui::{CardRim, bottom_sheet, box_shadow, content_card, press_fx};
+use crate::ui::{
+    CardRim, PillTone, action_pill, bottom_sheet, box_shadow, confirm_dialog, content_card,
+    press_fx,
+};
 
 fn seg_row<T: Copy + PartialEq + 'static>(
     state: &AppState,
@@ -466,6 +469,85 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
             ),
     );
 
+    // --- SSH identity key card (destructive regenerate lives here, behind confirm) ---
+    let st_key_title = state.clone();
+    let st_key_sub = state.clone();
+    let st_key_box = state.clone();
+    let st_key_value = state.clone();
+    let st_key_fp = state.clone();
+    let st_key_copy = state.clone();
+    let st_key_regen = state.clone();
+    let ssh_key_card = content_card(
+        state,
+        CardRim::Default,
+        view()
+            .p(px(14.0))
+            .gap(px(10.0))
+            .child(
+                view()
+                    .gap(px(2.0))
+                    .child(
+                        text("SSH 身份密钥")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.5))
+                            .text_color(move || st_key_title.palette.get().foreground),
+                    )
+                    .child(
+                        text("设备专属 Ed25519 密钥；更换后需把新公钥重新加入各服务器的 ~/.ssh/authorized_keys。")
+                            .text_size(px(11.5))
+                            .text_color(move || st_key_sub.palette.get().fg_muted),
+                    ),
+            )
+            .child(
+                view()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .gap(px(2.0))
+                    .rounded(px(radius::FIELD))
+                    .border_1()
+                    .style_with(move |s| {
+                        let p = st_key_box.palette.get();
+                        s.bg(p.field_bg).border_color(p.glass_border)
+                    })
+                    .child(
+                        text(move || short_pubkey(&st_key_value.device_pub_key.get()))
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .number_of_lines(1)
+                            .text_color(move || st_key_value.palette.get().fg_secondary),
+                    )
+                    .child(
+                        text(move || st_key_fp.device_fingerprint.get())
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .number_of_lines(1)
+                            .text_color(move || st_key_fp.palette.get().fg_dim),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().flex_1().child(action_pill(
+                        state,
+                        "复制公钥",
+                        PillTone::Neutral,
+                        false,
+                        false,
+                        move || st_key_copy.copy_pub_key(),
+                    )))
+                    .child(view().flex_1().child(action_pill(
+                        state,
+                        "重新生成…",
+                        PillTone::Danger,
+                        false,
+                        false,
+                        move || st_key_regen.request_regenerate_pub_key(),
+                    ))),
+            ),
+    );
+
     // --- App update card (NSH built-in updater + UpdateApkProvider) ---
     let st_upd_title = state.clone();
     let st_upd_sub = state.clone();
@@ -556,13 +638,24 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
         .child(sliders_card)
         .child(style_card)
         .child(hooks_card)
+        .child(ssh_key_card)
         .child(update_card);
 
-    bottom_sheet(
+    bottom_sheet(state, state.settings_open, progress, "设置", content)
+}
+
+/// Secondary confirmation before replacing the device SSH identity key.
+pub fn regen_key_confirm_dialog(state: &AppState, progress: AnimatedValue) -> View {
+    let st_confirm = state.clone();
+    confirm_dialog(
         state,
-        state.settings_open,
+        state.regen_key_confirm_open,
         progress,
-        "外观与偏好",
-        content,
+        "重新生成 SSH 密钥？",
+        "这会替换本机 Ed25519 密钥对。已添加的 SSH 主机将无法再使用旧公钥登录，需要把新公钥重新加入各服务器的 ~/.ssh/authorized_keys。此操作无法撤销。",
+        "确认重新生成",
+        "取消",
+        PillTone::Danger,
+        move || st_confirm.confirm_regenerate_pub_key(),
     )
 }

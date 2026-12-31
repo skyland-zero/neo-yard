@@ -186,6 +186,27 @@ pub fn remote_check_posix_argv(commands: &[String]) -> Vec<String> {
     )
 }
 
+const POSIX_CAPTURE_SCRIPT: &str = r#""$@""#;
+const FISH_CAPTURE_SCRIPT: &str = r#"command $argv[2..]"#;
+
+/// Single POSIX `sh -c '...'` command that runs a fixed CLI command in the
+/// remote user's login/interactive shell (so user-installed agents are on
+/// `PATH`) and captures its stdout without opening a terminal.
+pub fn remote_capture_posix_command(argv: &[String]) -> String {
+    let argv = in_shell(
+        POSIX_CAPTURE_SCRIPT,
+        FISH_CAPTURE_SCRIPT,
+        POSIX_CAPTURE_SCRIPT,
+        argv.to_vec(),
+    );
+    let mut command = format!("sh -c {} sh", quote_posix_word(&argv[2]));
+    for command_arg in &argv[4..] {
+        command.push(' ');
+        command.push_str(&quote_posix_word(command_arg));
+    }
+    command
+}
+
 /// PowerShell's single quotes, including curly variants.
 const PS_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
 
@@ -342,6 +363,16 @@ mod tests {
             1,
             "dangerous command must appear only as one literal quoted argument: {command}"
         );
+    }
+
+    #[test]
+    fn remote_capture_posix_command_quotes_argv_and_uses_login_shell() {
+        let argv = vec!["pi".to_owned(), "--list-models".to_owned()];
+        let command = remote_capture_posix_command(&argv);
+        assert!(command.starts_with("sh -c '"));
+        assert!(command.contains("-lic"));
+        assert!(command.contains(r#""$@""#));
+        assert!(command.ends_with(" 'pi' '--list-models'"));
     }
 
     #[test]

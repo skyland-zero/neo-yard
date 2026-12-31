@@ -9,6 +9,7 @@ use crate::state::AppState;
 use crate::theme::{
     FONT_MONO, HOVER_MS, allow_box_shadows, radius, rgba_u8, scaled_ms, with_alpha,
 };
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{
     GlassOpts, PillTone, Tint, action_pill, box_shadow, glass_surface, is_tablet, overlay_open,
     press_fx,
@@ -33,9 +34,9 @@ pub fn compose_bar(state: &AppState) -> View {
         .submit_behavior(SubmitBehavior::Newline)
         .disabled(move || overlay_open(&st_disabled))
         .on_change(move |v: &str| st_input.compose_draft.set(v.to_owned()))
-        .min_h(px(36.0))
         .max_h(px(96.0))
         .text_size(px(14.0))
+        .line_height(px(20.0))
         .text_color(move || st_input.palette.get().foreground)
         .bg(transparent_black())
         .p(px(0.0));
@@ -77,12 +78,9 @@ pub fn compose_bar(state: &AppState) -> View {
                 };
                 s.bg(bg).shadow(shadow)
             })
-            .child(
-                text("↑")
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(16.0))
-                    .text_color(move || st_send_style.palette.get().primary_fg),
-            ),
+            .child(icon(IconName::ArrowUp, 17.0, move || {
+                st_send_style.palette.get().primary_fg
+            })),
         state,
         0.91,
         1.0,
@@ -105,7 +103,17 @@ pub fn compose_bar(state: &AppState) -> View {
             .flex_row()
             .items_end()
             .gap(px(10.0))
-            .child(view().flex_1().min_w(px(0.0)).child(input_el))
+            // Multiline inputs top-align their text, so center the input box
+            // itself in a 36px single-line row; the send button stays bottom
+            // aligned once the draft grows.
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(36.0))
+                    .justify_center()
+                    .child(input_el),
+            )
             .child(send),
     )
     .px(px(14.0))

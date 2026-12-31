@@ -3,12 +3,13 @@
 
 use nsh_core::prelude::*;
 
-use crate::models::{AgentSession, ChatItem, PanelMode, ToolStatus};
+use crate::models::{ChatItem, PanelMode, ToolStatus};
 use crate::state::AppState;
 use crate::theme::{
     FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
     with_alpha,
 };
+use crate::ui::icons::{IconName, icon, icon_dyn};
 use crate::ui::{CardRim, PillTone, action_pill, box_shadow, content_card};
 
 fn enter_animation(state: &AppState, en: View) -> View {
@@ -22,7 +23,15 @@ fn enter_animation(state: &AppState, en: View) -> View {
         .bind_translate_y(&shown.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
 }
 
-fn chat_block(state: &AppState, item: &ChatItem) -> View {
+fn wrap_enter(state: &AppState, en: View, animate: bool) -> View {
+    if animate {
+        enter_animation(state, en)
+    } else {
+        en
+    }
+}
+
+fn chat_block(state: &AppState, item: &ChatItem, animate: bool) -> View {
     match item {
         ChatItem::User {
             text: user_text,
@@ -66,7 +75,11 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                         .text_size(px(10.0))
                         .text_color(rgba_u8(255, 255, 255, 0.76)),
                 );
-            enter_animation(state, view().w(relative(1.0)).items_end().child(bubble))
+            wrap_enter(
+                state,
+                view().w(relative(1.0)).items_end().child(bubble),
+                animate,
+            )
         }
         ChatItem::Thought {
             id,
@@ -122,17 +135,17 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                 .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
                 .ease_bezier(0.22, 1.0, 0.36, 1.0)
                 .active(|s| s.scale(0.96))
-                .child(
-                    text(move || {
+                .child(icon_dyn(
+                    move || {
                         if open_char() {
-                            "▾"
+                            IconName::ChevronDown
                         } else {
-                            "▸"
+                            IconName::ChevronRight
                         }
-                    })
-                    .text_size(px(11.0))
-                    .text_color(move || st_arrow_char.palette.get().fg_muted),
-                )
+                    },
+                    12.5,
+                    move || st_arrow_char.palette.get().fg_muted,
+                ))
                 .child(
                     text(format!("思考过程 · {duration}"))
                         .text_size(px(12.0))
@@ -162,13 +175,14 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
             });
 
             let _ = (st_arrow_char, st_arrow_color, st_text_color);
-            enter_animation(
+            wrap_enter(
                 state,
                 view()
                     .items_start()
                     .gap(px(6.0))
                     .child(pill)
                     .child(thought_body),
+                animate,
             )
         }
         ChatItem::Tool {
@@ -261,28 +275,29 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                 );
             }
             header_right_children.push(
-                text(match status {
-                    ToolStatus::Running => "…",
-                    ToolStatus::Error => "!",
-                    ToolStatus::Done => "✓",
-                })
-                .font_family(FONT_MONO)
-                .text_size(px(12.0))
-                .text_color(move || {
-                    let p = st_status.palette.get();
+                icon(
                     match status {
-                        ToolStatus::Running => p.primary,
-                        ToolStatus::Error => p.error,
-                        ToolStatus::Done => p.done,
-                    }
-                })
+                        ToolStatus::Running => IconName::More,
+                        ToolStatus::Error => IconName::Alert,
+                        ToolStatus::Done => IconName::Check,
+                    },
+                    13.0,
+                    move || {
+                        let p = st_status.palette.get();
+                        match status {
+                            ToolStatus::Running => p.primary,
+                            ToolStatus::Error => p.error,
+                            ToolStatus::Done => p.done,
+                        }
+                    },
+                )
                 .into_element(),
             );
             header_right_children.push(
-                text("›")
-                    .text_size(px(15.0))
-                    .text_color(move || st_chevron.palette.get().fg_dim)
-                    .into_element(),
+                icon(IconName::ChevronRight, 14.0, move || {
+                    st_chevron.palette.get().fg_dim
+                })
+                .into_element(),
             );
 
             let id_card = id_owned;
@@ -358,14 +373,14 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                 );
             });
 
-            enter_animation(state, card)
+            wrap_enter(state, card, animate)
         }
         ChatItem::Assistant {
             text: assistant_text,
             ..
         } => {
             let st_text = state.clone();
-            enter_animation(
+            wrap_enter(
                 state,
                 view().px(px(4.0)).py(px(2.0)).child(
                     text(assistant_text.clone())
@@ -373,6 +388,7 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                         .line_height(px(22.0))
                         .text_color(move || st_text.palette.get().foreground),
                 ),
+                animate,
             )
         }
         ChatItem::SystemNote {
@@ -380,7 +396,7 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
             ..
         } => {
             let st_note = state.clone();
-            enter_animation(
+            wrap_enter(
                 state,
                 view()
                     .w(relative(1.0))
@@ -394,6 +410,7 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                             .line_height(px(16.0))
                             .text_color(move || st_note.palette.get().fg_dim),
                     ),
+                animate,
             )
         }
         ChatItem::RawFallback {
@@ -402,7 +419,7 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
         } => {
             let st_box = state.clone();
             let st_text = state.clone();
-            enter_animation(
+            wrap_enter(
                 state,
                 view()
                     .w(relative(1.0))
@@ -421,16 +438,17 @@ fn chat_block(state: &AppState, item: &ChatItem) -> View {
                             .line_height(px(16.0))
                             .text_color(move || st_text.palette.get().fg_muted),
                     ),
+                animate,
             )
         }
     }
 }
 
-fn live_transcript_hint(state: &AppState, agent: &AgentSession) -> View {
+fn live_transcript_hint(state: &AppState, transcript_checked: bool) -> View {
     let st_title = state.clone();
     let st_body = state.clone();
     let st_switch = state.clone();
-    let (title, body) = if agent.transcript_checked {
+    let (title, body) = if transcript_checked {
         (
             "未找到远端 .jsonl 对话日志",
             "已降级读取终端实时文本，可一键切到「终端」查看完整输出。",
@@ -483,23 +501,103 @@ fn live_transcript_hint(state: &AppState, agent: &AgentSession) -> View {
     .py(px(10.0))
 }
 
-pub fn chat_view(state: &AppState, agent: AgentSession) -> AnyElement {
-    let mut blocks: Vec<View> = Vec::new();
-    if agent.is_live && agent.transcript_path.is_none() {
-        blocks.push(live_transcript_hint(state, &agent));
-    }
-    blocks.extend(agent.chat.iter().map(|item| chat_block(state, item)));
+pub fn chat_view(state: &AppState) -> AnyElement {
+    // One stable, virtualized list for the whole app lifetime. It only reacts
+    // to the active session's chat items (not terminal text/status changes),
+    // so polling never rebuilds or replays the whole transcript.
+    let st_rows = state.clone();
+    let chat_items = computed(move || {
+        let id = st_rows.active_agent_id.get();
+        let list = st_rows.agents.get();
+        let agent = list.iter().find(|a| a.id == id).or_else(|| list.first());
+        let agent_id = agent.map(|a| a.id.clone()).unwrap_or_default();
+        let items = agent.map(|a| a.chat.clone()).unwrap_or_default();
+        (agent_id, items)
+    });
 
-    scroll()
-        .flex_1()
-        .scrollbar(false)
-        .child(
-            view()
-                .pt(px(64.0))
-                .pb(px(230.0))
-                .px(px(14.0))
-                .gap(px(12.0))
-                .children(blocks),
-        )
-        .into_element()
+    let st_hint = state.clone();
+    let hint_state = computed(move || {
+        let id = st_hint.active_agent_id.get();
+        let list = st_hint.agents.get();
+        let agent = list.iter().find(|a| a.id == id).or_else(|| list.first());
+        agent
+            .filter(|a| a.is_live && a.transcript_path.is_none())
+            .map(|a| a.transcript_checked)
+    });
+    let st_hint_view = state.clone();
+    let header = dynamic(move || {
+        hint_state
+            .get()
+            .map(|checked| live_transcript_hint(&st_hint_view, checked).into_element())
+    });
+
+    let st_list = state.clone();
+    let list_ref = element_ref();
+    let st_follow = state.clone();
+    let rows = nsh_core::element::list(
+        move || chat_items.with(|(_, items)| items.len()),
+        move |at: Position| {
+            let st = st_list.clone();
+            let item = computed(move || {
+                chat_items.with(|(agent_id, items)| {
+                    (agent_id.clone(), items.get(at.index()).cloned())
+                })
+            });
+            dynamic(move || {
+                let (agent_id, item) = item.get();
+                let item = item?;
+                // Only items rendered for the first time play the entrance
+                // animation; streaming updates to an existing item update in
+                // place without replaying it.
+                let animate = {
+                    let mut current = st.chat_anim_agent.borrow_mut();
+                    if *current != agent_id {
+                        *current = agent_id.clone();
+                        st.chat_anim_seen.borrow_mut().clear();
+                    }
+                    st.chat_anim_seen.borrow_mut().insert(item.id().to_owned())
+                };
+                Some(chat_block(&st, &item, animate).into_element())
+            })
+        },
+    )
+    .key_at(move |index| {
+        chat_items.with(|(_, items)| {
+            items
+                .get(index)
+                .map(|item| item.id().to_owned())
+                .unwrap_or_default()
+        })
+    })
+    .estimated_item_size(px(96.0))
+    .initial_scroll_at_end()
+    .follow_end(px(48.0))
+    .follow_end_animated(move || motion_enabled(st_follow.motion_mode.get()))
+    .scrollbar(false)
+    .flex_1()
+    .content_padding_top(px(64.0))
+    .content_padding_bottom(px(230.0))
+    .content_padding_x(px(14.0))
+    .row_gap(px(12.0))
+    .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+    .header(header)
+    .element_ref(&list_ref);
+
+    // Jump to the newest message when switching sessions or when the active
+    // session's transcript first loads; while staying in a session, `follow_end`
+    // smoothly follows new rows unless the user scrolled up to read history.
+    let last_scroll = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
+    effect(move || {
+        let (id, len) = chat_items.with(|(id, items)| (id.clone(), items.len()));
+        let mut last = last_scroll.borrow_mut();
+        let switched = last.0 != id;
+        let populated = last.1 == 0 && len > 0;
+        *last = (id, len);
+        drop(last);
+        if switched || populated {
+            list_ref.scroll_to_end(false);
+        }
+    });
+
+    rows.into_element()
 }

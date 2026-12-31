@@ -191,6 +191,527 @@ pub struct TermLine {
     pub tone: TermTone,
 }
 
+/// Agent CLI families with verified, non-invasive in-session model switch
+/// commands (official slash commands only; never config file edits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentCliKind {
+    Claude,
+    Codex,
+    Pi,
+    OpenCode,
+    Antigravity,
+}
+
+impl AgentCliKind {
+    pub fn from_hint(hint: Option<&str>) -> Option<Self> {
+        let lower = hint?.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if lower.starts_with("claude") {
+            Some(Self::Claude)
+        } else if lower.starts_with("codex") {
+            Some(Self::Codex)
+        } else if lower == "pi" || lower.starts_with("pi ") || lower.contains("pi-coding") {
+            Some(Self::Pi)
+        } else if lower.starts_with("opencode") {
+            Some(Self::OpenCode)
+        } else if lower.starts_with("antigravity") || lower == "agy" || lower.starts_with("agy ") {
+            Some(Self::Antigravity)
+        } else {
+            None
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// Official in-session command that opens the CLI's own model picker.
+    pub fn picker_command(self) -> &'static str {
+        match self {
+            Self::OpenCode => "/models",
+            _ => "/model",
+        }
+    }
+
+    /// Whether the CLI officially accepts an inline `/model <arg>` command.
+    pub fn supports_direct_model(self) -> bool {
+        !matches!(self, Self::OpenCode)
+    }
+
+    pub fn direct_placeholder(self) -> &'static str {
+        match self {
+            Self::Claude => "sonnet / opus / haiku / opusplan",
+            Self::Codex => "模型 ID，可加 --reasoning=high",
+            Self::Pi => "provider/model 或 provider/id:thinking",
+            Self::Antigravity => "模型名 / slug / label",
+            Self::OpenCode => "",
+        }
+    }
+
+    pub fn direct_hint(self) -> &'static str {
+        match self {
+            Self::Claude => "例：/model sonnet（CLI 可能保存为新会话默认）",
+            Self::Codex => "例：/model gpt-5.4 --reasoning=high（需较新 Codex）",
+            Self::Pi => "例：/model openai/gpt-4o 或 anthropic/claude-sonnet-4-5:high",
+            Self::Antigravity => "例：/model <name>（CLI 会保存为默认模型）",
+            Self::OpenCode => "",
+        }
+    }
+
+    pub fn behavior_note(self) -> &'static str {
+        match self {
+            Self::Claude => "选择器由 Claude Code 提供；按 s 仅当前会话，Enter 可能保存默认。",
+            Self::Codex => "选择器由 Codex 提供；是否保存默认以 CLI 提示为准。",
+            Self::Pi => "选择器由 Pi 提供；Ctrl+S 才保存默认。",
+            Self::OpenCode => "仅作用于当前会话，不会改写 OpenCode 配置。",
+            Self::Antigravity => "选择器由 Antigravity CLI 提供；切换会持久化为默认模型。",
+        }
+    }
+}
+
+/// Verified non-invasive slash command offered inside the Context & Compact
+/// sheet for a given Agent CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliCommandSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub command: &'static str,
+    pub description: &'static str,
+    /// When true, switches to Terminal mode so the CLI's TUI output is visible.
+    pub reveals_terminal: bool,
+    /// Whether the CLI officially accepts an inline argument (e.g. `/compact <focus>`).
+    pub accepts_arg: bool,
+    /// When true, the UI requires a second tap confirmation before sending.
+    pub destructive: bool,
+}
+
+const CLAUDE_COMMANDS: &[CliCommandSpec] = &[
+    CliCommandSpec {
+        id: "context",
+        label: "上下文详情",
+        command: "/context",
+        description: "在终端查看各类内容占用的 Token 明细",
+        reveals_terminal: true,
+        accepts_arg: false,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "compact",
+        label: "压缩会话",
+        command: "/compact",
+        description: "压缩历史对话以释放上下文空间",
+        reveals_terminal: false,
+        accepts_arg: true,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "cost",
+        label: "用量与费用",
+        command: "/cost",
+        description: "在终端查看本次会话 Token 与预估费用",
+        reveals_terminal: true,
+        accepts_arg: false,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "clear",
+        label: "清空会话",
+        command: "/clear",
+        description: "清空当前对话上下文并重新开始",
+        reveals_terminal: false,
+        accepts_arg: false,
+        destructive: true,
+    },
+];
+
+const CODEX_COMMANDS: &[CliCommandSpec] = &[
+    CliCommandSpec {
+        id: "status",
+        label: "会话状态",
+        command: "/status",
+        description: "在终端查看当前模型、上下文与配置状态",
+        reveals_terminal: true,
+        accepts_arg: false,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "compact",
+        label: "压缩会话",
+        command: "/compact",
+        description: "压缩历史对话以释放上下文空间",
+        reveals_terminal: false,
+        accepts_arg: false,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "new",
+        label: "新建会话",
+        command: "/new",
+        description: "清空当前上下文并开启新对话",
+        reveals_terminal: false,
+        accepts_arg: false,
+        destructive: true,
+    },
+];
+
+const PI_COMMANDS: &[CliCommandSpec] = &[
+    CliCommandSpec {
+        id: "compact",
+        label: "压缩会话",
+        command: "/compact",
+        description: "压缩历史对话以释放上下文空间",
+        reveals_terminal: false,
+        accepts_arg: true,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "new",
+        label: "新建会话",
+        command: "/new",
+        description: "清空当前上下文并开启新对话",
+        reveals_terminal: false,
+        accepts_arg: false,
+        destructive: true,
+    },
+];
+
+const OPENCODE_COMMANDS: &[CliCommandSpec] = &[
+    CliCommandSpec {
+        id: "compact",
+        label: "压缩会话",
+        command: "/compact",
+        description: "压缩历史对话以释放上下文空间",
+        reveals_terminal: false,
+        accepts_arg: false,
+        destructive: false,
+    },
+    CliCommandSpec {
+        id: "new",
+        label: "新建会话",
+        command: "/new",
+        description: "清空当前上下文并开启新对话",
+        reveals_terminal: false,
+        accepts_arg: false,
+        destructive: true,
+    },
+];
+
+impl AgentCliKind {
+    pub fn quick_commands(self) -> &'static [CliCommandSpec] {
+        match self {
+            Self::Claude => CLAUDE_COMMANDS,
+            Self::Codex => CODEX_COMMANDS,
+            Self::Pi => PI_COMMANDS,
+            Self::OpenCode => OPENCODE_COMMANDS,
+            Self::Antigravity => &[],
+        }
+    }
+
+    pub fn compact_command(self) -> Option<&'static CliCommandSpec> {
+        self.quick_commands().iter().find(|c| c.id == "compact")
+    }
+}
+
+/// Build a `/compact` (or `/compact <focus>`) command from a CLI spec.
+pub fn build_compact_command(spec: &CliCommandSpec, focus: &str) -> Option<String> {
+    let base = spec.command.trim();
+    if !base.starts_with('/') {
+        return None;
+    }
+    let trimmed = focus.trim();
+    if !spec.accepts_arg || trimmed.is_empty() {
+        return Some(base.to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(format!("{base} {trimmed}"))
+}
+
+/// Compact human-readable token count (`84_200` -> `"84k"`, `1_250_000` -> `"1.3m"`).
+pub fn format_tokens_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let tenths = (tokens + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}m")
+        } else {
+            format!("{whole}.{frac}m")
+        }
+    } else if tokens >= 10_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        let tenths = (tokens + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}k")
+        } else {
+            format!("{whole}.{frac}k")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Build a CLI-native inline model switch command (`/model <arg>`). Returns
+/// `None` for CLIs without a documented inline form or invalid input.
+pub fn build_direct_model_command(kind: AgentCliKind, model: &str) -> Option<String> {
+    if !kind.supports_direct_model() {
+        return None;
+    }
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(format!("/model {trimmed}"))
+}
+
+/// One selectable model reported by an Agent CLI's official list command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentModelOption {
+    /// Value passed to `/model <id>` (or shown in the CLI picker).
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+/// Cached model list for the active session's Agent CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelListState {
+    pub agent_id: String,
+    pub kind: Option<AgentCliKind>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub models: Vec<AgentModelOption>,
+    pub error: Option<String>,
+}
+
+impl AgentCliKind {
+    /// Official read-only CLI command that prints available models, if the
+    /// CLI provides one. Claude Code has no documented list command, so its
+    /// picker is the source of truth (aliases are offered as static shortcuts).
+    pub fn models_command(self) -> Option<Vec<&'static str>> {
+        match self {
+            Self::Claude => None,
+            Self::Codex => Some(vec!["codex", "debug", "models", "--bundled"]),
+            Self::Pi => Some(vec!["pi", "--list-models"]),
+            Self::OpenCode => Some(vec!["opencode", "models"]),
+            Self::Antigravity => Some(vec!["agy", "models"]),
+        }
+    }
+}
+
+/// Official Claude Code model aliases documented by the CLI; account
+/// availability is still resolved by Claude Code itself.
+pub fn claude_alias_models() -> Vec<AgentModelOption> {
+    [
+        ("opus", "Opus", "官方别名 opus · 复杂任务"),
+        ("sonnet", "Sonnet", "官方别名 sonnet · 日常编码"),
+        ("haiku", "Haiku", "官方别名 haiku · 快速轻量"),
+        ("fable", "Fable", "官方别名 fable · 长任务/高难"),
+        ("opusplan", "Opus Plan", "官方别名 opusplan · 规划 Opus / 执行 Sonnet"),
+        ("default", "默认模型", "官方别名 default · 恢复账号默认"),
+    ]
+    .into_iter()
+    .map(|(id, label, detail)| AgentModelOption {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        detail: detail.to_owned(),
+    })
+    .collect()
+}
+
+pub fn parse_agent_models(kind: AgentCliKind, output: &str) -> Vec<AgentModelOption> {
+    match kind {
+        AgentCliKind::Claude => claude_alias_models(),
+        AgentCliKind::Codex => parse_codex_models(output),
+        AgentCliKind::Pi => parse_pi_models(output),
+        AgentCliKind::OpenCode => parse_opencode_models(output),
+        AgentCliKind::Antigravity => parse_agy_models(output),
+    }
+}
+
+fn parse_pi_models(output: &str) -> Vec<AgentModelOption> {
+    let mut out: Vec<AgentModelOption> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        // provider model context max-out thinking images
+        if cols.len() < 6
+            || !matches!(cols[4], "yes" | "no")
+            || !matches!(cols[5], "yes" | "no")
+        {
+            continue;
+        }
+        let (provider, model) = (cols[0], cols[1]);
+        if provider == "provider" || model == "model" {
+            continue;
+        }
+        let id = format!("{provider}/{model}");
+        if out.iter().any(|item| item.id == id) {
+            continue;
+        }
+        out.push(AgentModelOption {
+            id,
+            label: model.to_owned(),
+            detail: format!("{provider} · {} ctx", cols[2]),
+        });
+    }
+    out
+}
+
+fn parse_opencode_models(output: &str) -> Vec<AgentModelOption> {
+    let mut out: Vec<AgentModelOption> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(char::is_whitespace)
+            || !trimmed.contains('/')
+            || trimmed.starts_with("Error")
+        {
+            continue;
+        }
+        if out.iter().any(|item| item.id == trimmed) {
+            continue;
+        }
+        let provider = trimmed.split('/').next().unwrap_or("");
+        out.push(AgentModelOption {
+            id: trimmed.to_owned(),
+            label: trimmed.to_owned(),
+            detail: provider.to_owned(),
+        });
+    }
+    out
+}
+
+fn parse_agy_models(output: &str) -> Vec<AgentModelOption> {
+    let mut out: Vec<AgentModelOption> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((id, label)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let label = label.trim();
+        if id.is_empty() || id.chars().any(char::is_whitespace) || id.starts_with("Fetching") {
+            continue;
+        }
+        if out.iter().any(|item| item.id == id) {
+            continue;
+        }
+        out.push(AgentModelOption {
+            id: id.to_owned(),
+            label: if label.is_empty() {
+                id.to_owned()
+            } else {
+                label.to_owned()
+            },
+            detail: "Antigravity".to_owned(),
+        });
+    }
+    out
+}
+
+fn collect_codex_models(value: &serde_json::Value, out: &mut Vec<AgentModelOption>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_codex_models(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let model_shaped = map.contains_key("slug")
+                || map.contains_key("context_window")
+                || map.contains_key("contextWindow")
+                || map.contains_key("visibility")
+                || map.contains_key("supported_reasoning_levels")
+                || map.contains_key("reasoning_levels");
+            if model_shaped
+                && let Some(id) = map
+                    .get("slug")
+                    .or_else(|| map.get("id"))
+                    .or_else(|| map.get("model"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            {
+                let hidden = map
+                    .get("hidden")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || map
+                        .get("visibility")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|v| {
+                            v.eq_ignore_ascii_case("hide") || v.eq_ignore_ascii_case("hidden")
+                        });
+                if !hidden && !out.iter().any(|item| item.id == id) {
+                    let label = map
+                        .get("display_name")
+                        .or_else(|| map.get("displayName"))
+                        .or_else(|| map.get("name"))
+                        .or_else(|| map.get("title"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or(id);
+                    let detail = map
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or("Codex");
+                    out.push(AgentModelOption {
+                        id: id.to_owned(),
+                        label: label.to_owned(),
+                        detail: detail.to_owned(),
+                    });
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_codex_models(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_codex_models(output: &str) -> Vec<AgentModelOption> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_codex_models(&value, &mut out);
+    out
+}
+
+/// Sessions with no activity for longer than this are collapsed into the
+/// "更多" archive section instead of being listed inline.
+pub const SESSION_ARCHIVE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Page size for the Inbox and session drawer lists.
+pub const SESSION_PAGE_SIZE: usize = 20;
+
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSession {
     pub id: String,
@@ -202,6 +723,8 @@ pub struct AgentSession {
     pub status: AgentStatus,
     pub summary: String,
     pub updated_at: String,
+    /// Epoch milliseconds of the last observed activity (status/creation/exit).
+    pub last_activity_ms: u64,
     pub pinned: bool,
     pub progress: Option<f32>,
     pub blocked_prompt: Option<String>,
@@ -219,16 +742,36 @@ pub struct AgentSession {
     pub pid_hint: Option<u32>,
     /// True after the initial transcript.match attempt completed (found or not).
     pub transcript_checked: bool,
+    /// Latest observed context window usage from `yard-agent` transcript tail.
+    pub context_usage: Option<yard_core::ContextUsage>,
 }
 
-/// Sort sessions for display: live remote sessions first, then pinned ones.
+/// Sort sessions newest-activity first; live and pinned only break ties.
 pub fn sort_agent_sessions(mut list: Vec<AgentSession>) -> Vec<AgentSession> {
     list.sort_by(|a, b| {
-        b.is_live
-            .cmp(&a.is_live)
+        b.last_activity_ms
+            .cmp(&a.last_activity_ms)
+            .then_with(|| b.is_live.cmp(&a.is_live))
             .then_with(|| b.pinned.cmp(&a.pinned))
     });
     list
+}
+
+pub fn is_archived_session(session: &AgentSession, now_ms: u64) -> bool {
+    now_ms.saturating_sub(session.last_activity_ms) > SESSION_ARCHIVE_AFTER_MS
+}
+
+/// Split sessions into the recent list and the >7-day archive, both sorted
+/// newest-activity first.
+pub fn split_sessions_active_archived(
+    list: Vec<AgentSession>,
+    now_ms: u64,
+) -> (Vec<AgentSession>, Vec<AgentSession>) {
+    let sorted = sort_agent_sessions(list);
+    let (archived, active): (Vec<_>, Vec<_>) = sorted
+        .into_iter()
+        .partition(|session| is_archived_session(session, now_ms));
+    (active, archived)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +899,7 @@ pub fn initial_machines() -> Vec<Machine> {
 }
 
 pub fn initial_agents() -> Vec<AgentSession> {
+    let now = now_epoch_ms();
     vec![
         AgentSession {
             id: "a1".into(),
@@ -367,6 +911,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             status: AgentStatus::Blocked,
             summary: "需要确认执行 git push origin main".into(),
             updated_at: "2m".into(),
+            last_activity_ms: now.saturating_sub(2 * 60 * 1000),
             pinned: false,
             progress: None,
             blocked_prompt: Some("执行 git push origin main？".into()),
@@ -433,6 +978,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            context_usage: None,
         },
         AgentSession {
             id: "a2".into(),
@@ -444,6 +990,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             status: AgentStatus::Done,
             summary: "PR #142 已完成 · 4 个文件变更".into(),
             updated_at: "8m".into(),
+            last_activity_ms: now.saturating_sub(8 * 60 * 1000),
             pinned: true,
             progress: None,
             blocked_prompt: None,
@@ -482,6 +1029,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            context_usage: None,
         },
         AgentSession {
             id: "a3".into(),
@@ -493,6 +1041,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             status: AgentStatus::Working,
             summary: "正在编写 Liquid Glass 组件…".into(),
             updated_at: "now".into(),
+            last_activity_ms: now,
             pinned: false,
             progress: Some(0.68),
             blocked_prompt: None,
@@ -533,6 +1082,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            context_usage: None,
         },
         AgentSession {
             id: "a4".into(),
@@ -544,6 +1094,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             status: AgentStatus::Working,
             summary: "运行 pnpm build 中…".into(),
             updated_at: "1m".into(),
+            last_activity_ms: now.saturating_sub(60 * 1000),
             pinned: false,
             progress: Some(0.42),
             blocked_prompt: None,
@@ -578,6 +1129,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            context_usage: None,
         },
         AgentSession {
             id: "a5".into(),
@@ -589,6 +1141,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             status: AgentStatus::Idle,
             summary: "idle".into(),
             updated_at: "18m".into(),
+            last_activity_ms: now.saturating_sub(18 * 60 * 1000),
             pinned: false,
             progress: None,
             blocked_prompt: None,
@@ -610,6 +1163,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
+            context_usage: None,
         },
     ]
 }
@@ -708,4 +1262,120 @@ pub fn repo_files() -> Vec<RepoFileNode> {
         RepoFileNode { path: "docs/MOBILE_DESIGN.md".into(), name: "MOBILE_DESIGN.md".into(), depth: 0, is_dir: false, status: None },
         RepoFileNode { path: "docs/MOBILE_PLAN.md".into(), name: "MOBILE_PLAN.md".into(), depth: 0, is_dir: false, status: None },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_cli_kind_and_model_commands_match_official_cli_forms() {
+        assert_eq!(AgentCliKind::from_hint(Some("claude")), Some(AgentCliKind::Claude));
+        assert_eq!(
+            AgentCliKind::from_hint(Some("claude-code")),
+            Some(AgentCliKind::Claude)
+        );
+        assert_eq!(AgentCliKind::from_hint(Some("codex")), Some(AgentCliKind::Codex));
+        assert_eq!(AgentCliKind::from_hint(Some("pi")), Some(AgentCliKind::Pi));
+        assert_eq!(
+            AgentCliKind::from_hint(Some("opencode")),
+            Some(AgentCliKind::OpenCode)
+        );
+        assert_eq!(AgentCliKind::from_hint(Some("agy")), Some(AgentCliKind::Antigravity));
+        assert_eq!(
+            AgentCliKind::from_hint(Some("antigravity")),
+            Some(AgentCliKind::Antigravity)
+        );
+        assert_eq!(AgentCliKind::from_hint(Some("pwsh.exe")), None);
+        assert_eq!(AgentCliKind::from_hint(Some("pig")), None);
+
+        assert_eq!(AgentCliKind::Claude.picker_command(), "/model");
+        assert_eq!(AgentCliKind::Codex.picker_command(), "/model");
+        assert_eq!(AgentCliKind::Pi.picker_command(), "/model");
+        assert_eq!(AgentCliKind::Antigravity.picker_command(), "/model");
+        assert_eq!(AgentCliKind::OpenCode.picker_command(), "/models");
+
+        assert_eq!(
+            build_direct_model_command(AgentCliKind::Claude, " sonnet "),
+            Some("/model sonnet".to_owned())
+        );
+        assert_eq!(
+            build_direct_model_command(AgentCliKind::Pi, "openai/gpt-4o:high"),
+            Some("/model openai/gpt-4o:high".to_owned())
+        );
+        assert_eq!(
+            build_direct_model_command(AgentCliKind::Codex, "gpt-5.4 --reasoning=high"),
+            Some("/model gpt-5.4 --reasoning=high".to_owned())
+        );
+        assert_eq!(
+            build_direct_model_command(AgentCliKind::OpenCode, "x/y"),
+            None
+        );
+        assert_eq!(build_direct_model_command(AgentCliKind::Claude, "   "), None);
+        assert_eq!(
+            build_direct_model_command(AgentCliKind::Claude, "sonnet\nrm"),
+            None
+        );
+    }
+
+    #[test]
+    fn agent_model_list_parsers_handle_official_cli_outputs() {
+        let pi = "provider     model             context  max-out  thinking  images\n\
+                  magpie       group/dsf4.1      1.0M     232K     yes       yes\n\
+                  openai-codex gpt-5.4           272K     128K     yes       no\n\
+                  Only showing models from configured providers.\n";
+        let pi_models = parse_agent_models(AgentCliKind::Pi, pi);
+        assert_eq!(pi_models.len(), 2);
+        assert_eq!(pi_models[0].id, "magpie/group/dsf4.1");
+        assert_eq!(pi_models[0].label, "group/dsf4.1");
+        assert!(pi_models[0].detail.contains("magpie"));
+        assert_eq!(pi_models[1].id, "openai-codex/gpt-5.4");
+
+        let opencode = "magpie-group/dsf4.1\nopencode/big-pickle\nError: no provider\n";
+        let oc = parse_agent_models(AgentCliKind::OpenCode, opencode);
+        assert_eq!(
+            oc.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["magpie-group/dsf4.1", "opencode/big-pickle"]
+        );
+
+        let agy = "Fetching available models...\n\
+                   gemini-4-neon-high\tGemini Neon (High)\n\
+                   claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n";
+        let agy_models = parse_agent_models(AgentCliKind::Antigravity, agy);
+        assert_eq!(agy_models.len(), 2);
+        assert_eq!(agy_models[0].id, "gemini-4-neon-high");
+        assert_eq!(agy_models[0].label, "Gemini Neon (High)");
+
+        let codex = r#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"gpt-6-sol"}]}"#;
+        let cx = parse_agent_models(AgentCliKind::Codex, codex);
+        assert_eq!(
+            cx.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["gpt-5.4", "gpt-6-sol"]
+        );
+        assert_eq!(cx[0].label, "GPT-5.4");
+
+        let claude = parse_agent_models(AgentCliKind::Claude, "");
+        assert!(claude.iter().any(|m| m.id == "sonnet"));
+        assert!(claude.iter().any(|m| m.id == "opus"));
+    }
+
+    #[test]
+    fn context_token_formatting_and_cli_compact_commands() {
+        assert_eq!(format_tokens_compact(850), "850");
+        assert_eq!(format_tokens_compact(1_240), "1.2k");
+        assert_eq!(format_tokens_compact(84_200), "84k");
+        assert_eq!(format_tokens_compact(1_250_000), "1.3m");
+
+        let claude_compact = AgentCliKind::Claude.compact_command().expect("claude compact");
+        assert_eq!(build_compact_command(claude_compact, ""), Some("/compact".into()));
+        assert_eq!(
+            build_compact_command(claude_compact, "keep diff"),
+            Some("/compact keep diff".into())
+        );
+        assert_eq!(build_compact_command(claude_compact, "bad\nline"), None);
+
+        let codex_compact = AgentCliKind::Codex.compact_command().expect("codex compact");
+        assert_eq!(build_compact_command(codex_compact, "ignored"), Some("/compact".into()));
+        assert!(AgentCliKind::Antigravity.compact_command().is_none());
+    }
 }

@@ -11,6 +11,7 @@ use crate::state::AppState;
 use crate::theme::{
     FONT_MONO, allow_box_shadows, black_a, radius, rgba_u8, with_alpha,
 };
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{
     CardRim, GlassFill, GlassOpts, PillTone, action_pill, bottom_sheet, box_shadow, content_card,
     glass_surface, overlay_open, press_fx, project_badge,
@@ -397,11 +398,9 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
                             }),
                     );
                 let pill = if staged {
-                    pill.child(
-                        text("✓")
-                            .text_size(px(10.0))
-                            .text_color(move || st_badge.palette.get().git_add),
-                    )
+                    pill.child(icon(IconName::Check, 11.0, move || {
+                        st_badge.palette.get().git_add
+                    }))
                 } else {
                     pill
                 };

@@ -85,6 +85,9 @@ pub struct AppState {
     pub panel_mode: Signal<PanelMode>,
     pub code_mode: Signal<CodeMode>,
     pub inbox_filter: Signal<InboxFilter>,
+    pub inbox_visible_limit: Signal<usize>,
+    pub inbox_more_open: Signal<bool>,
+    pub inbox_more_limit: Signal<usize>,
 
     pub machines: Signal<Vec<Machine>>,
     pub agents: Signal<Vec<AgentSession>>,
@@ -106,6 +109,8 @@ pub struct AppState {
 
     pub device_pub_key: Signal<String>,
     pub device_fingerprint: Signal<String>,
+    /// Secondary confirmation before replacing the device SSH identity key.
+    pub regen_key_confirm_open: Signal<bool>,
     pub add_host_open: Signal<bool>,
     pub new_session_open: Signal<bool>,
     pub new_session_host_id: Signal<String>,
@@ -115,6 +120,12 @@ pub struct AppState {
     pub agents_probe_error_by_host: Signal<HashMap<String, String>>,
     pub templates_by_host: Signal<HashMap<String, Vec<(String, String)>>>,
     pub settings_open: Signal<bool>,
+    /// Bottom sheet for non-invasive Agent CLI model switching.
+    pub model_switch_open: Signal<bool>,
+    /// Bottom sheet for context usage inspection, compaction and CLI slash commands.
+    pub context_sheet_open: Signal<bool>,
+    /// Cached selectable model list for the active session's Agent CLI.
+    pub model_list: Signal<ModelListState>,
     pub update_checking: Signal<bool>,
     pub commit_open: Signal<bool>,
     pub drawer_open: Signal<bool>,
@@ -142,6 +153,15 @@ pub struct AppState {
     pub live_inflight: Rc<RefCell<HashSet<String>>>,
     /// Generation counter used to stop stale live polling loops.
     pub live_poll_gen: Rc<Cell<u64>>,
+    /// Last transcript-match retry time per session (throttles re-matching
+    /// while a new session's `.jsonl` file is not created yet).
+    pub live_match_retry: Rc<RefCell<HashMap<String, Instant>>>,
+    /// Generation counter that discards stale model-list fetch results.
+    pub model_list_gen: Rc<Cell<u64>>,
+    /// Session whose chat items have already been rendered/animated.
+    pub chat_anim_agent: Rc<RefCell<String>>,
+    /// Chat item ids already shown for `chat_anim_agent`; only new ids animate.
+    pub chat_anim_seen: Rc<RefCell<HashSet<String>>>,
     /// Root reactive owner so async tasks started from transient buttons,
     /// cards, or drawers are not cancelled when that child unmounts.
     pub app_owner: Owner,
@@ -331,17 +351,122 @@ struct LiveRefreshResult {
     terminal_err: Option<String>,
 }
 
-fn pick_transcript_candidate(candidates: &[TranscriptCandidate]) -> Option<&TranscriptCandidate> {
-    let mut best: Option<&TranscriptCandidate> = None;
+fn pick_transcript_candidate<'a>(
+    candidates: &'a [TranscriptCandidate],
+    app_hint: Option<&str>,
+) -> Option<&'a TranscriptCandidate> {
+    use yard_core::TranscriptSource;
+    let hint = app_hint.unwrap_or("").trim().to_ascii_lowercase();
+    let cwd_scoped = hint.starts_with("claude")
+        || hint.starts_with("codex")
+        || hint == "pi"
+        || hint.starts_with("pi ")
+        || hint.starts_with("opencode");
+    let strong = |candidate: &TranscriptCandidate| {
+        candidate.reason.contains("session cwd matches")
+            || candidate.reason.contains("open .jsonl fd")
+            || matches!(
+                candidate.source,
+                TranscriptSource::Antigravity | TranscriptSource::Unknown
+            )
+    };
+    let mut best_strong: Option<&TranscriptCandidate> = None;
+    let mut best_any: Option<&TranscriptCandidate> = None;
     for candidate in candidates {
         if candidate.path.trim().is_empty() {
             continue;
         }
-        if best.is_none_or(|current| candidate.score > current.score) {
-            best = Some(candidate);
+        if best_any.is_none_or(|current| candidate.score > current.score) {
+            best_any = Some(candidate);
+        }
+        if strong(candidate)
+            && best_strong.is_none_or(|current| candidate.score > current.score)
+        {
+            best_strong = Some(candidate);
         }
     }
-    best
+    // For cwd-scoped agents, never attach another directory's conversation
+    // just because its file is recent: a new session shows the syncing hint
+    // until its own transcript file exists.
+    if best_strong.is_some() {
+        best_strong
+    } else if cwd_scoped {
+        None
+    } else {
+        best_any
+    }
+}
+
+/// Merge a transcript tail into a session's chat list. Returns
+/// `(session_changed, chat_changed)`.
+fn merge_transcript_items(
+    chat: &mut Vec<ChatItem>,
+    converted: Vec<ChatItem>,
+    truncated_reset: bool,
+) -> (bool, bool) {
+    if truncated_reset {
+        if *chat == converted {
+            return (false, false);
+        }
+        *chat = converted;
+        return (true, true);
+    }
+    let mut changed = false;
+    let mut chat_changed = false;
+    for mut item in converted {
+        let id = item.id().to_owned();
+        if let Some(pos) = chat.iter().position(|existing| existing.id() == id) {
+            // An incremental tool result arrives without the original call's
+            // arguments, so its summary falls back to the tool name. Keep the
+            // richer summary already shown on the card.
+            if let ChatItem::Tool {
+                name, summary, ..
+            } = &mut item
+                && summary == name
+                && let Some(ChatItem::Tool {
+                    name: old_name,
+                    summary: old_summary,
+                    ..
+                }) = chat.get(pos)
+                && old_summary != old_name
+            {
+                *summary = old_summary.clone();
+            }
+            if chat[pos] != item {
+                chat[pos] = item;
+                changed = true;
+                chat_changed = true;
+            }
+            continue;
+        }
+        // A message sent from this device is shown optimistically with a
+        // local `u-*` id before the transcript tail echoes it. Merge the
+        // echoed user message into that bubble instead of duplicating it.
+        if let ChatItem::User { text, .. } = &item {
+            let optimistic = chat.iter().position(|existing| {
+                existing.id().starts_with("u-")
+                    && matches!(existing, ChatItem::User { text: t, .. } if t == text)
+            });
+            if let Some(pos) = optimistic {
+                if let ChatItem::User {
+                    time: existing_time,
+                    ..
+                } = &mut chat[pos]
+                    && let ChatItem::User { time, .. } = &item
+                    && existing_time != time
+                {
+                    *existing_time = time.clone();
+                    changed = true;
+                    chat_changed = true;
+                }
+                continue;
+            }
+        }
+        chat.push(item);
+        changed = true;
+        chat_changed = true;
+    }
+    (changed, chat_changed)
 }
 
 fn sync_sessions_blocking(
@@ -429,9 +554,11 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
         terminal_err: None,
     };
 
-    // Always read live terminal text first (takes ~6ms via `hc connect`) so
-    // the Terminal view never stalls behind `yard-agent` transcript matching.
-    if request.read_terminal || request.transcript_path.is_none() {
+    // In Terminal mode read terminal text first (takes ~6ms via `hc connect`)
+    // so the Terminal view never stalls behind `yard-agent` transcript
+    // matching. Chat mode skips this round-trip on first open: it only falls
+    // back to terminal text when transcript matching/tailing fails.
+    if request.read_terminal {
         match core.hc_client_for(Some(&request.host_id)) {
             Ok(client) => match client.read_text(&request.address) {
                 Ok(text) => result.terminal_text = Some(text),
@@ -470,7 +597,9 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
             None,
         ) {
             Ok(candidates) => {
-                if let Some(candidate) = pick_transcript_candidate(&candidates) {
+                if let Some(candidate) =
+                    pick_transcript_candidate(&candidates, request.app_hint.as_deref())
+                {
                     let path = candidate.path.clone();
                     match try_tail(&path, None) {
                         Ok(tail) => {
@@ -493,7 +622,10 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
         result.transcript_failed = true;
     }
 
-    if result.terminal_text.is_none() && result.tail.is_none() {
+    if result.terminal_text.is_none()
+        && result.terminal_err.is_none()
+        && result.tail.is_none()
+    {
         if let Ok(client) = core.hc_client_for(Some(&request.host_id)) {
             if let Ok(text) = client.read_text(&request.address) {
                 result.terminal_text = Some(text);
@@ -627,6 +759,9 @@ impl AppState {
             panel_mode: signal(PanelMode::Chat),
             code_mode: signal(CodeMode::Diff),
             inbox_filter: signal(InboxFilter::All),
+            inbox_visible_limit: signal(SESSION_PAGE_SIZE),
+            inbox_more_open: signal(false),
+            inbox_more_limit: signal(SESSION_PAGE_SIZE),
             machines,
             agents,
             active_agent_id,
@@ -644,6 +779,7 @@ impl AppState {
             term_font_size: signal(12.0),
             device_pub_key: signal(pubkey),
             device_fingerprint: signal(fingerprint),
+            regen_key_confirm_open: signal(false),
             add_host_open: signal(false),
             new_session_open: signal(false),
             new_session_host_id: signal(String::new()),
@@ -652,6 +788,9 @@ impl AppState {
             agents_probe_error_by_host: signal(HashMap::new()),
             templates_by_host: signal(HashMap::new()),
             settings_open: signal(false),
+            model_switch_open: signal(false),
+            context_sheet_open: signal(false),
+            model_list: signal(ModelListState::default()),
             update_checking: signal(false),
             commit_open: signal(false),
             drawer_open: signal(false),
@@ -673,6 +812,10 @@ impl AppState {
             seq: Rc::new(Cell::new(0)),
             live_inflight: Rc::new(RefCell::new(HashSet::new())),
             live_poll_gen: Rc::new(Cell::new(0)),
+            live_match_retry: Rc::new(RefCell::new(HashMap::new())),
+            model_list_gen: Rc::new(Cell::new(0)),
+            chat_anim_agent: Rc::new(RefCell::new(String::new())),
+            chat_anim_seen: Rc::new(RefCell::new(HashSet::new())),
             app_owner: Owner::current(),
         }
     }
@@ -681,6 +824,30 @@ impl AppState {
         let n = self.seq.get().wrapping_add(1);
         self.seq.set(n);
         n
+    }
+
+    pub fn set_inbox_filter(&self, filter: InboxFilter) {
+        if self.inbox_filter.get_untracked() == filter {
+            return;
+        }
+        self.inbox_filter.set(filter);
+        self.inbox_visible_limit.set(SESSION_PAGE_SIZE);
+        self.inbox_more_open.set(false);
+        self.inbox_more_limit.set(SESSION_PAGE_SIZE);
+    }
+
+    pub fn show_more_inbox(&self) {
+        self.inbox_visible_limit
+            .update(|limit| *limit = limit.saturating_add(SESSION_PAGE_SIZE));
+    }
+
+    pub fn toggle_inbox_more(&self) {
+        self.inbox_more_open.update(|open| *open = !*open);
+    }
+
+    pub fn show_more_archived(&self) {
+        self.inbox_more_limit
+            .update(|limit| *limit = limit.saturating_add(SESSION_PAGE_SIZE));
     }
 
     /// Spawn a future under the root `app_owner` so unmounting the triggering
@@ -822,54 +989,106 @@ impl AppState {
     }
 
     fn apply_live_refresh(&self, result: LiveRefreshResult) {
-        self.agents.update(|list| {
-            let Some(agent) = list.iter_mut().find(|a| a.id == result.agent_id) else {
-                return;
-            };
-            if !agent.is_live {
-                return;
-            }
-            if let Some(path) = &result.transcript_path {
+        let Some(original) = self
+            .agents
+            .get_untracked()
+            .into_iter()
+            .find(|a| a.id == result.agent_id)
+        else {
+            return;
+        };
+        if !original.is_live {
+            return;
+        }
+        let mut agent = original;
+        let mut changed = false;
+        let mut chat_changed = false;
+
+        if let Some(path) = &result.transcript_path {
+            if agent.transcript_path.as_deref() != Some(path.as_str()) {
                 agent.transcript_path = Some(path.clone());
-                agent.transcript_checked = true;
-                if let Some(tail) = &result.tail {
-                    let converted: Vec<ChatItem> =
-                        tail.items.iter().cloned().map(core_io::convert_transcript_item).collect();
-                    if tail.truncated_reset {
-                        agent.chat = converted;
-                    } else {
-                        for item in converted {
-                            let id = item.id().to_owned();
-                            if let Some(pos) =
-                                agent.chat.iter().position(|existing| existing.id() == id)
-                            {
-                                agent.chat[pos] = item;
-                            } else {
-                                agent.chat.push(item);
-                            }
-                        }
-                    }
-                    agent.transcript_cursor = Some(tail.cursor.clone());
-                }
-            } else if result.transcript_failed {
-                agent.transcript_path = None;
-                agent.transcript_cursor = None;
-                agent.transcript_checked = true;
+                changed = true;
             }
-            if let Some(text) = &result.terminal_text {
-                let lines = core_io::terminal_lines_from_text(text);
-                if !lines.is_empty() {
-                    agent.terminal = lines;
+            if !agent.transcript_checked {
+                agent.transcript_checked = true;
+                changed = true;
+            }
+            if let Some(tail) = &result.tail {
+                let converted: Vec<ChatItem> = tail
+                    .items
+                    .iter()
+                    .cloned()
+                    .map(core_io::convert_transcript_item)
+                    .collect();
+                let (chat_diff, chat_mutated) =
+                    merge_transcript_items(&mut agent.chat, converted, tail.truncated_reset);
+                changed |= chat_diff;
+                chat_changed |= chat_mutated;
+                if agent.transcript_cursor.as_ref() != Some(&tail.cursor) {
+                    agent.transcript_cursor = Some(tail.cursor.clone());
+                    changed = true;
                 }
-            } else if let Some(err) = &result.terminal_err {
-                let only_placeholder = agent.terminal.len() == 1
-                    && agent.terminal[0].text.starts_with("已连接远端终端 ");
-                if only_placeholder {
-                    agent.terminal = vec![TermLine {
-                        text: format!("读取远端终端失败：{err}"),
-                        tone: TermTone::Red,
-                    }];
+                if tail.truncated_reset && tail.context_usage.is_none() && agent.context_usage.is_some() {
+                    agent.context_usage = None;
+                    changed = true;
+                } else if let Some(usage) = &tail.context_usage
+                    && agent.context_usage.as_ref() != Some(usage)
+                {
+                    agent.context_usage = Some(usage.clone());
+                    changed = true;
                 }
+            }
+        } else if result.transcript_failed
+            && (agent.transcript_path.is_some()
+                || agent.transcript_cursor.is_some()
+                || agent.context_usage.is_some()
+                || !agent.transcript_checked)
+        {
+            agent.transcript_path = None;
+            agent.transcript_cursor = None;
+            agent.context_usage = None;
+            agent.transcript_checked = true;
+            changed = true;
+        }
+
+        if let Some(text) = &result.terminal_text {
+            let lines = core_io::terminal_lines_from_text(text);
+            if !lines.is_empty() && agent.terminal != lines {
+                agent.terminal = lines;
+                changed = true;
+            }
+        } else if let Some(err) = &result.terminal_err {
+            let only_placeholder = agent.terminal.len() == 1
+                && agent.terminal[0].text.starts_with("已连接远端终端 ");
+            if only_placeholder {
+                let next = vec![TermLine {
+                    text: format!("读取远端终端失败：{err}"),
+                    tone: TermTone::Red,
+                }];
+                if agent.terminal != next {
+                    agent.terminal = next;
+                    changed = true;
+                }
+            }
+        }
+
+        // Skip the signal update entirely when nothing changed: polling the
+        // same snapshot must not rebuild the whole AgentPanel/chat every tick.
+        if !changed {
+            return;
+        }
+        if chat_changed && motion_enabled(self.motion_mode.get_untracked()) {
+            let mode = self.motion_mode.get_untracked();
+            animate_layout(LayoutAnimation {
+                create: None,
+                update: Some(LayoutTransition::spring(spring_for(mode, "gentle"))),
+                delete: None,
+            });
+        }
+        let id = agent.id.clone();
+        self.agents.update(|list| {
+            if let Some(slot) = list.iter_mut().find(|a| a.id == id) {
+                *slot = agent;
             }
         });
     }
@@ -897,6 +1116,21 @@ impl AppState {
             .insert(agent_id.to_owned())
         {
             return;
+        }
+        // A new agent session may not have written its `.jsonl` file when the
+        // first match runs. Retry matching occasionally (and on the next poll
+        // after a failure) so a newly created session picks up its transcript.
+        let mut allow_match = allow_match;
+        if !allow_match && agent.transcript_path.is_none() && agent.transcript_checked {
+            let now = Instant::now();
+            let mut retries = self.live_match_retry.borrow_mut();
+            let due = retries
+                .get(agent_id)
+                .is_none_or(|last| now.duration_since(*last) >= Duration::from_secs(4));
+            if due {
+                retries.insert(agent_id.to_owned(), now);
+                allow_match = true;
+            }
         }
         let request = LiveRefreshRequest {
             agent_id: agent_id.to_owned(),
@@ -939,7 +1173,14 @@ impl AppState {
         let id = agent_id.to_owned();
         self.spawn_app(async move {
             loop {
-                timer(Duration::from_millis(2500)).await;
+                // Chat mode polls faster so assistant turns/tool cards appear
+                // promptly; Terminal mode can relax slightly.
+                let delay_ms = if st.panel_mode.get_untracked() == PanelMode::Chat {
+                    700
+                } else {
+                    1200
+                };
+                timer(Duration::from_millis(delay_ms)).await;
                 if st.live_poll_gen.get() != generation {
                     break;
                 }
@@ -999,6 +1240,8 @@ impl AppState {
         }
         self.active_agent_id.set(id.to_owned());
         self.panel_mode.set(mode);
+        *self.chat_anim_agent.borrow_mut() = id.to_owned();
+        self.chat_anim_seen.borrow_mut().clear();
         self.active_tab.set(MobileTab::Agent);
         self.agents.update(|list| {
             for a in list.iter_mut() {
@@ -1242,6 +1485,210 @@ impl AppState {
         self.detail_drawer_open.set(false);
     }
 
+    pub fn open_context_sheet(&self) {
+        self.context_sheet_open.set(true);
+    }
+
+    /// Open the model sheet and start loading the active CLI's model catalog
+    /// (cached per session; a failed load retries on the next open).
+    pub fn open_model_switch(&self) {
+        self.context_sheet_open.set(false);
+        self.model_switch_open.set(true);
+        self.load_model_list(false);
+    }
+
+    /// Force a fresh read-only model catalog query for the active CLI.
+    pub fn refresh_model_list(&self) {
+        self.load_model_list(true);
+    }
+
+    fn load_model_list(&self, force: bool) {
+        let Some(agent) = self.active_agent.get_untracked() else {
+            self.model_list.set(ModelListState::default());
+            return;
+        };
+        if !agent.is_live {
+            self.model_list.set(ModelListState::default());
+            return;
+        }
+        let Some(kind) = AgentCliKind::from_hint(agent.app_hint.as_deref()) else {
+            self.model_list.set(ModelListState::default());
+            return;
+        };
+
+        let existing = self.model_list.get_untracked();
+        let same_session = existing.agent_id == agent.id && existing.kind == Some(kind);
+        // Claude Code has no documented list command: its picker is the source
+        // of truth, and these official aliases are static shortcuts.
+        let Some(command) = kind.models_command() else {
+            if force
+                || !same_session
+                || !existing.loaded
+                || existing.models.is_empty()
+            {
+                self.model_list.set(ModelListState {
+                    agent_id: agent.id.clone(),
+                    kind: Some(kind),
+                    loading: false,
+                    loaded: true,
+                    models: claude_alias_models(),
+                    error: None,
+                });
+            }
+            return;
+        };
+
+        if !force
+            && same_session
+            && (existing.loading || (existing.loaded && existing.error.is_none()))
+        {
+            return;
+        }
+
+        let generation = self.model_list_gen.get().wrapping_add(1);
+        self.model_list_gen.set(generation);
+        let agent_id = agent.id.clone();
+        let keep_models = if same_session {
+            existing.models
+        } else {
+            Vec::new()
+        };
+        self.model_list.set(ModelListState {
+            agent_id: agent_id.clone(),
+            kind: Some(kind),
+            loading: true,
+            loaded: false,
+            models: keep_models,
+            error: None,
+        });
+
+        let Some(core) = core_io::core() else {
+            self.model_list.set(ModelListState {
+                agent_id,
+                kind: Some(kind),
+                loading: false,
+                loaded: true,
+                models: Vec::new(),
+                error: Some("核心不可用，无法读取模型列表".to_owned()),
+            });
+            return;
+        };
+        let Some((host_id, _address)) = live_target(&agent) else {
+            self.model_list.set(ModelListState {
+                agent_id,
+                kind: Some(kind),
+                loading: false,
+                loaded: true,
+                models: Vec::new(),
+                error: Some("当前会话未连接到远端终端".to_owned()),
+            });
+            return;
+        };
+
+        let argv: Vec<String> = command.iter().map(|part| (*part).to_owned()).collect();
+        let command_label = command.join(" ");
+        let argv_for_work = argv.clone();
+        let core_for_work = core;
+        let host_for_work = host_id;
+        let agent_for_apply = agent_id;
+        let work = move || -> Result<Vec<AgentModelOption>, String> {
+            let output = core_for_work.capture_agent_cli(Some(&host_for_work), &argv_for_work)?;
+            let models = parse_agent_models(kind, &output);
+            if models.is_empty() {
+                Err(format!("{command_label} 未返回可用模型"))
+            } else {
+                Ok(models)
+            }
+        };
+        self.run_background(work, move |st, result| {
+            if st.model_list_gen.get() != generation {
+                return;
+            }
+            match result {
+                Ok(models) => {
+                    let mode = st.motion_mode.get_untracked();
+                    if motion_enabled(mode) {
+                        animate_layout(LayoutAnimation {
+                            create: None,
+                            update: Some(LayoutTransition::spring(spring_for(mode, "gentle"))),
+                            delete: None,
+                        });
+                    }
+                    st.model_list.set(ModelListState {
+                        agent_id: agent_for_apply,
+                        kind: Some(kind),
+                        loading: false,
+                        loaded: true,
+                        models,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    st.model_list.set(ModelListState {
+                        agent_id: agent_for_apply,
+                        kind: Some(kind),
+                        loading: false,
+                        loaded: true,
+                        models: Vec::new(),
+                        error: Some(err),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Send an official Agent CLI slash command (for example `/model` or
+    /// `/models`) to the active live terminal via `terminal.send`.
+    ///
+    /// Deliberately non-invasive: only slash commands are accepted, and no
+    /// agent config, transcript, or chat state is modified. Switches to the
+    /// Terminal pane immediately so pickers/confirmations are visible.
+    pub fn send_cli_slash_command(&self, command: &str) -> bool {
+        self.send_cli_slash_command_opts(command, true)
+    }
+
+    /// Same as [`Self::send_cli_slash_command`], optionally staying in Chat
+    /// mode (for background actions such as `/compact` or `/clear`).
+    pub fn send_cli_slash_command_opts(&self, command: &str, reveal_terminal: bool) -> bool {
+        let command = command.trim();
+        if !command.starts_with('/') || command.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let Some(target) = self.active_agent.get_untracked() else {
+            self.show_toast("当前没有活动会话");
+            return false;
+        };
+        let Some((host_id, address)) = live_target(&target) else {
+            self.show_toast("当前会话未连接到远端终端");
+            return false;
+        };
+        let Some(core) = core_io::core() else {
+            self.show_toast("核心不可用，无法发送 CLI 命令");
+            return false;
+        };
+        let command_owned = command.to_owned();
+        let command_for_work = command_owned.clone();
+        let work = move || -> Result<(), String> {
+            let client = core.hc_client_for(Some(&host_id))?;
+            client.send(&address, &command_for_work)?;
+            Ok(())
+        };
+        self.model_switch_open.set(false);
+        self.context_sheet_open.set(false);
+        if reveal_terminal {
+            self.set_panel_mode(PanelMode::Terminal);
+            self.show_toast(format!("已发送 CLI 命令：{command_owned}"));
+        } else {
+            self.show_toast(format!("已发送 {command_owned}，可切到终端查看进度"));
+        }
+        self.run_background(work, move |st, result| {
+            if let Err(err) = result {
+                st.show_toast(format!("发送 CLI 命令失败：{err}"));
+            }
+        });
+        true
+    }
+
     pub fn send_message(&self, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1266,6 +1713,7 @@ impl AppState {
         let previous_status = target.status;
         let previous_summary = target.summary.clone();
         let previous_updated = target.updated_at.clone();
+        let previous_activity = target.last_activity_ms;
 
         self.agents.update(|list| {
             for a in list.iter_mut() {
@@ -1273,6 +1721,7 @@ impl AppState {
                     a.status = AgentStatus::Working;
                     a.summary = "正在处理你的指令…".into();
                     a.updated_at = "now".into();
+                    a.last_activity_ms = now_epoch_ms();
                     a.chat.push(ChatItem::User {
                         id: msg_id.clone(),
                         text: trimmed_owned.clone(),
@@ -1295,6 +1744,7 @@ impl AppState {
                             a.status = previous_status;
                             a.summary = previous_summary.clone();
                             a.updated_at = previous_updated.clone();
+                            a.last_activity_ms = previous_activity;
                         }
                     }
                 });
@@ -1315,6 +1765,7 @@ impl AppState {
                             if a.id == id_for_apply {
                                 a.summary = "已发送，等待 Agent 响应…".into();
                                 a.updated_at = "now".into();
+                                a.last_activity_ms = now_epoch_ms();
                             }
                         }
                     });
@@ -1328,6 +1779,7 @@ impl AppState {
                                 a.status = previous_status;
                                 a.summary = previous_summary.clone();
                                 a.updated_at = previous_updated.clone();
+                                a.last_activity_ms = previous_activity;
                                 a.chat.push(ChatItem::SystemNote {
                                     id: err_note_id.clone(),
                                     text: format!("发送失败：{err}"),
@@ -1357,6 +1809,7 @@ impl AppState {
         let previous_status = target.status;
         let previous_summary = target.summary.clone();
         let previous_updated = target.updated_at.clone();
+        let previous_activity = target.last_activity_ms;
         let previous_prompt = target.blocked_prompt.clone();
         let target_id = target.id.clone();
 
@@ -1376,6 +1829,7 @@ impl AppState {
                             "已拒绝操作".into()
                         };
                         a.updated_at = "now".into();
+                        a.last_activity_ms = now_epoch_ms();
                     }
                 }
             });
@@ -1386,6 +1840,7 @@ impl AppState {
                             a.status = previous_status;
                             a.summary = previous_summary.clone();
                             a.updated_at = previous_updated.clone();
+                            a.last_activity_ms = previous_activity;
                             a.blocked_prompt = previous_prompt.clone();
                         }
                     }
@@ -1415,6 +1870,7 @@ impl AppState {
                                 a.status = previous_status;
                                 a.summary = previous_summary.clone();
                                 a.updated_at = previous_updated.clone();
+                                a.last_activity_ms = previous_activity;
                                 a.blocked_prompt = previous_prompt.clone();
                             }
                         }
@@ -1452,6 +1908,7 @@ impl AppState {
                         "已拒绝操作".into()
                     };
                     a.updated_at = "now".into();
+                    a.last_activity_ms = now_epoch_ms();
                     a.chat.push(ChatItem::Assistant {
                         id: format!("ap-{n}"),
                         text: text.clone(),
@@ -1546,6 +2003,15 @@ impl AppState {
         let key = self.device_pub_key.get_untracked();
         let _ = set_clipboard_text(key);
         self.show_toast("已复制本机 Ed25519 公钥");
+    }
+
+    pub fn request_regenerate_pub_key(&self) {
+        self.regen_key_confirm_open.set(true);
+    }
+
+    pub fn confirm_regenerate_pub_key(&self) {
+        self.regen_key_confirm_open.set(false);
+        self.regenerate_pub_key();
     }
 
     pub fn regenerate_pub_key(&self) {
@@ -1917,6 +2383,78 @@ impl AppState {
         });
     }
 
+    /// Run once per app process: after the first frame, auto-connect all saved
+    /// hosts and start the background session refresh loop. Guarded so repeated
+    /// component renders never spawn duplicate loops.
+    pub fn bootstrap_startup(&self) {
+        static STARTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            timer(Duration::from_millis(120)).await;
+            st.auto_connect_saved_hosts();
+            st.start_live_session_sync();
+        });
+    }
+
+    /// Auto-connect every persisted host on startup so its live `herdr-core`
+    /// sessions (including terminals opened from the desktop app) are restored
+    /// without requiring a manual tap. Already-online or in-flight hosts are
+    /// skipped, so this is safe to call repeatedly.
+    pub fn auto_connect_saved_hosts(&self) {
+        if !self.core_status.core_available {
+            return;
+        }
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let hosts = core.hosts_list();
+        if hosts.is_empty() {
+            return;
+        }
+        let machines = self.machines.get_untracked();
+        for cfg in hosts {
+            let id = cfg.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if machines
+                .iter()
+                .any(|m| m.id == id && (m.online || m.connecting))
+            {
+                continue;
+            }
+            self.connect_and_sync_host(id);
+        }
+    }
+
+    /// Keep online hosts' session lists fresh in the background so terminals
+    /// opened from the desktop app appear in the Inbox without manual refresh.
+    pub fn start_live_session_sync(&self) {
+        if !self.runtime_available {
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            loop {
+                timer(Duration::from_secs(10)).await;
+                let ids: Vec<String> = st
+                    .machines
+                    .get_untracked()
+                    .into_iter()
+                    .filter(|m| m.saved && m.online && !m.connecting)
+                    .map(|m| m.id)
+                    .collect();
+                for id in ids {
+                    st.sync_host_sessions_impl(&id, false);
+                }
+            }
+        });
+    }
+
     /// Manual refresh entry: resync sessions for all connected real hosts.
     pub fn refresh_live_hosts(&self) {
         let ids: Vec<String> = self
@@ -1939,8 +2477,14 @@ impl AppState {
 
     /// Background `terminal.list` sync for one connected host.
     pub fn sync_host_sessions(&self, host_id: &str) {
+        self.sync_host_sessions_impl(host_id, true);
+    }
+
+    fn sync_host_sessions_impl(&self, host_id: &str, announce: bool) {
         let Some(core) = core_io::core() else {
-            self.show_toast("核心不可用，无法同步会话");
+            if announce {
+                self.show_toast("核心不可用，无法同步会话");
+            }
             return;
         };
         let machine_name = self
@@ -1978,9 +2522,11 @@ impl AppState {
                         sessions,
                     );
                 });
-                st.show_toast(format!(
-                    "已刷新 {name_for_apply} · {count} 个会话"
-                ));
+                if announce {
+                    st.show_toast(format!(
+                        "已刷新 {name_for_apply} · {count} 个会话"
+                    ));
+                }
             }
             Err(err) => {
                 let disconnected = err.contains("no active SSH connection")
@@ -2000,10 +2546,12 @@ impl AppState {
                 });
                 if disconnected {
                     st.remove_live_sessions_for_host(&host_for_apply);
-                    st.show_toast(format!(
-                        "主机 {name_for_apply} 连接已断开：{err}"
-                    ));
-                } else {
+                    if announce {
+                        st.show_toast(format!(
+                            "主机 {name_for_apply} 连接已断开：{err}"
+                        ));
+                    }
+                } else if announce {
                     st.show_toast(format!("同步 {name_for_apply} 失败：{err}"));
                 }
             }
@@ -2592,6 +3140,41 @@ mod tests {
     }
 
     #[test]
+    fn inbox_sessions_sort_by_activity_and_archive_after_seven_days() {
+        let now = now_epoch_ms();
+        let mut agents = initial_agents();
+        agents[0].last_activity_ms = now.saturating_sub(60 * 60 * 1000);
+        agents[1].last_activity_ms = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
+        agents[2].last_activity_ms = now;
+        agents[3].last_activity_ms = now.saturating_sub(SESSION_ARCHIVE_AFTER_MS);
+        agents[4].last_activity_ms = now.saturating_sub(30 * 24 * 60 * 60 * 1000);
+        let (active, archived) = split_sessions_active_archived(agents, now);
+        let active_ids: Vec<&str> = active.iter().map(|a| a.id.as_str()).collect();
+        let archived_ids: Vec<&str> = archived.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(active_ids, vec!["a3", "a1", "a4"]);
+        assert_eq!(archived_ids, vec!["a2", "a5"]);
+
+        with_state(|s| {
+            s.show_more_inbox();
+            assert_eq!(
+                s.inbox_visible_limit.get_untracked(),
+                SESSION_PAGE_SIZE * 2
+            );
+            s.toggle_inbox_more();
+            assert!(s.inbox_more_open.get_untracked());
+            s.show_more_archived();
+            assert_eq!(s.inbox_more_limit.get_untracked(), SESSION_PAGE_SIZE * 2);
+            s.set_inbox_filter(InboxFilter::Done);
+            assert_eq!(
+                s.inbox_visible_limit.get_untracked(),
+                SESSION_PAGE_SIZE
+            );
+            assert!(!s.inbox_more_open.get_untracked());
+            assert_eq!(s.inbox_more_limit.get_untracked(), SESSION_PAGE_SIZE);
+        });
+    }
+
+    #[test]
     fn production_build_starts_empty_without_mock_data() {
         let rt = Runtime::default();
         let _entered = rt.enter();
@@ -2621,6 +3204,251 @@ mod tests {
     }
 
     #[test]
+    fn cli_slash_command_rejects_non_slash_and_control_input() {
+        with_state(|s| {
+            assert!(!s.send_cli_slash_command(""));
+            assert!(!s.send_cli_slash_command("hello"));
+            assert!(!s.send_cli_slash_command("/model\nrm -rf /"));
+            assert!(!s.send_cli_slash_command("/model\r"));
+            assert!(!s.send_cli_slash_command_opts("/compact\nrm", false));
+            assert!(!s.model_switch_open.get_untracked());
+            assert!(!s.context_sheet_open.get_untracked());
+        });
+    }
+
+    #[test]
+    fn live_agent_refresh_updates_preserves_and_resets_context_usage() {
+        use yard_core::{ContextUsage, TranscriptSource};
+
+        with_state(|s| {
+            s.motion_mode.set(MotionMode::Off);
+            let mut agent = s.agents.get_untracked().into_iter().next().unwrap();
+            agent.is_live = true;
+            agent.machine_id = Some("vps".into());
+            agent.terminal_address = Some("t1".into());
+            agent.app_hint = Some("claude".into());
+            let id = agent.id.clone();
+            s.agents.set(vec![agent]);
+
+            let usage = ContextUsage {
+                used_tokens: 84_000,
+                window_tokens: Some(200_000),
+                model: Some("claude-sonnet-4-5".into()),
+                ts_ms: Some(1_000),
+            };
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: id.clone(),
+                transcript_path: Some("/tmp/s.jsonl".into()),
+                tail: Some(TranscriptTailResult {
+                    items: Vec::new(),
+                    cursor: TranscriptCursor::new("/tmp/s.jsonl"),
+                    truncated_reset: false,
+                    source: TranscriptSource::Claude,
+                    context_usage: Some(usage.clone()),
+                }),
+                transcript_failed: false,
+                terminal_text: None,
+                terminal_err: None,
+            });
+            assert_eq!(
+                s.agents.get_untracked()[0].context_usage.as_ref(),
+                Some(&usage)
+            );
+
+            // Incremental poll without a new usage line keeps the last reading.
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: id.clone(),
+                transcript_path: Some("/tmp/s.jsonl".into()),
+                tail: Some(TranscriptTailResult {
+                    items: Vec::new(),
+                    cursor: TranscriptCursor::new("/tmp/s.jsonl"),
+                    truncated_reset: false,
+                    source: TranscriptSource::Claude,
+                    context_usage: None,
+                }),
+                transcript_failed: false,
+                terminal_text: None,
+                terminal_err: None,
+            });
+            assert_eq!(
+                s.agents.get_untracked()[0].context_usage.as_ref(),
+                Some(&usage)
+            );
+
+            // Truncated/rotated log clears stale context usage.
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: id.clone(),
+                transcript_path: Some("/tmp/s.jsonl".into()),
+                tail: Some(TranscriptTailResult {
+                    items: Vec::new(),
+                    cursor: TranscriptCursor::new("/tmp/s.jsonl"),
+                    truncated_reset: true,
+                    source: TranscriptSource::Claude,
+                    context_usage: None,
+                }),
+                transcript_failed: false,
+                terminal_text: None,
+                terminal_err: None,
+            });
+            assert!(s.agents.get_untracked()[0].context_usage.is_none());
+
+            // Switching from context sheet to model sheet closes context sheet.
+            s.open_context_sheet();
+            assert!(s.context_sheet_open.get_untracked());
+            s.open_model_switch();
+            assert!(!s.context_sheet_open.get_untracked());
+            assert!(s.model_switch_open.get_untracked());
+        });
+    }
+
+    #[test]
+    fn model_switch_loads_claude_aliases_and_reports_pi_without_core() {
+        with_state(|s| {
+            let mut agent = s.agents.get_untracked().into_iter().next().unwrap();
+            agent.is_live = true;
+            agent.machine_id = Some("gatewayvm".into());
+            agent.terminal_address = Some("t1".into());
+            agent.app_hint = Some("claude".into());
+            let id = agent.id.clone();
+            s.agents.set(vec![agent]);
+            s.active_agent_id.set(id);
+
+            s.open_model_switch();
+            assert!(s.model_switch_open.get_untracked());
+            let state = s.model_list.get_untracked();
+            assert_eq!(state.kind, Some(AgentCliKind::Claude));
+            assert!(state.loaded && !state.loading && state.error.is_none());
+            assert!(state.models.iter().any(|m| m.id == "sonnet"));
+            assert!(state.models.iter().any(|m| m.id == "opus"));
+
+            // Without a real core, Pi must show an inline error instead of mock models.
+            let mut agent = s.agents.get_untracked().into_iter().next().unwrap();
+            agent.app_hint = Some("pi".into());
+            s.agents.set(vec![agent]);
+            s.open_model_switch();
+            let state = s.model_list.get_untracked();
+            assert_eq!(state.kind, Some(AgentCliKind::Pi));
+            assert!(state.loaded && !state.loading);
+            assert!(state.models.is_empty());
+            assert!(state.error.as_deref().is_some_and(|err| !err.is_empty()));
+        });
+    }
+
+    #[test]
+    fn transcript_candidate_prefers_cwd_match_and_rejects_unrelated_pi_sessions() {
+        use yard_core::{TranscriptCandidate, TranscriptSource};
+        let wrong = TranscriptCandidate {
+            path: "/root/.pi/agent/sessions/--tmp-a--/new.jsonl".into(),
+            source: TranscriptSource::Pi,
+            mtime_ms: Some(2),
+            score: 110,
+            reason: "pi sessions dir; app hint matches; modified 5s ago".into(),
+            size_bytes: 10,
+        };
+        let own = TranscriptCandidate {
+            path: "/root/.pi/agent/sessions/--tmp-b--/old.jsonl".into(),
+            source: TranscriptSource::Pi,
+            mtime_ms: Some(1),
+            score: 105,
+            reason: "pi sessions dir; session cwd matches; app hint matches; older session file".into(),
+            size_bytes: 10,
+        };
+        assert_eq!(
+            pick_transcript_candidate(&[wrong.clone(), own.clone()], Some("pi"))
+                .map(|c| c.path.as_str()),
+            Some(own.path.as_str())
+        );
+        // A new session with no file of its own must not borrow another
+        // directory's recent transcript.
+        assert!(pick_transcript_candidate(&[wrong.clone()], Some("pi")).is_none());
+        // Non-cwd-scoped sources (antigravity) still fall back normally.
+        let agy = TranscriptCandidate {
+            source: TranscriptSource::Antigravity,
+            ..wrong
+        };
+        assert_eq!(
+            pick_transcript_candidate(&[agy.clone()], Some("antigravity"))
+                .map(|c| c.path.as_str()),
+            Some(agy.path.as_str())
+        );
+    }
+
+    #[test]
+    fn transcript_tail_merges_optimistic_user_and_avoids_noop_updates() {
+        let mut chat = vec![ChatItem::User {
+            id: "u-7".into(),
+            text: "hello".into(),
+            time: "13:19".into(),
+        }];
+        let echoed = vec![
+            ChatItem::User {
+                id: "pi:user:abc".into(),
+                text: "hello".into(),
+                time: "13:20".into(),
+            },
+            ChatItem::Assistant {
+                id: "pi:msg:abc:0".into(),
+                text: "hi".into(),
+            },
+        ];
+        let (changed, chat_changed) = merge_transcript_items(&mut chat, echoed.clone(), false);
+        assert!(changed && chat_changed);
+        assert_eq!(chat.len(), 2);
+        assert!(matches!(
+            &chat[0],
+            ChatItem::User { id, time, .. } if id == "u-7" && time == "13:20"
+        ));
+        // The same tail again is a no-op (polling must not rebuild the chat).
+        let (changed, chat_changed) = merge_transcript_items(&mut chat, echoed, false);
+        assert!(!changed && !chat_changed);
+        // An existing item updating in place counts as a chat change.
+        let updated = vec![ChatItem::Assistant {
+            id: "pi:msg:abc:0".into(),
+            text: "hi there".into(),
+        }];
+        let (changed, chat_changed) = merge_transcript_items(&mut chat, updated, false);
+        assert!(changed && chat_changed);
+        assert!(matches!(&chat[1], ChatItem::Assistant { text, .. } if text == "hi there"));
+        // A tool result update keeps the richer tool-call summary.
+        let mut tools = vec![ChatItem::Tool {
+            id: "pi:tool:1".into(),
+            name: "Bash".into(),
+            summary: "echo done".into(),
+            output: Some("echo done".into()),
+            status: ToolStatus::Running,
+            diff_stats: None,
+            file_id: None,
+        }];
+        let result = vec![ChatItem::Tool {
+            id: "pi:tool:1".into(),
+            name: "Bash".into(),
+            summary: "Bash".into(),
+            output: Some("done".into()),
+            status: ToolStatus::Done,
+            diff_stats: None,
+            file_id: None,
+        }];
+        let (changed, chat_changed) = merge_transcript_items(&mut tools, result, false);
+        assert!(changed && chat_changed);
+        assert!(matches!(
+            &tools[0],
+            ChatItem::Tool { summary, status, .. }
+                if summary == "echo done" && *status == ToolStatus::Done
+        ));
+        // Truncated resets replace the whole list once.
+        let reset = vec![ChatItem::User {
+            id: "pi:user:new".into(),
+            text: "fresh".into(),
+            time: "13:21".into(),
+        }];
+        let (changed, chat_changed) = merge_transcript_items(&mut chat, reset.clone(), true);
+        assert!(changed && chat_changed);
+        assert_eq!(chat, reset);
+        let (changed, chat_changed) = merge_transcript_items(&mut chat, reset, true);
+        assert!(!changed && !chat_changed);
+    }
+
+    #[test]
     fn tofu_mismatch_error_text_parses_expected_and_actual() {
         let err = "SSH handshake with example.com:22 failed: SSH host key mismatch for example.com:22: expected SHA256:old, got SHA256:new; connection rejected (reset TOFU trust explicitly to accept a new key)";
         assert_eq!(
@@ -2634,6 +3462,19 @@ mod tests {
         );
         assert_eq!(parse_tofu_mismatch("connection refused"), None);
         assert_eq!(parse_tofu_mismatch("SSH handshake timed out"), None);
+    }
+
+    #[test]
+    fn regenerate_pub_key_requires_confirmation() {
+        with_state(|s| {
+            let before = s.device_pub_key.get_untracked();
+            s.request_regenerate_pub_key();
+            assert!(s.regen_key_confirm_open.get_untracked());
+            assert_eq!(s.device_pub_key.get_untracked(), before);
+
+            s.confirm_regenerate_pub_key();
+            assert!(!s.regen_key_confirm_open.get_untracked());
+        });
     }
 
     #[test]

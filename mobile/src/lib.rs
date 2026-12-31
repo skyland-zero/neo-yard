@@ -19,7 +19,8 @@ use crate::state::AppState;
 use crate::theme::{ambient_base, ambient_blobs};
 use crate::ui::{tab_bar, toast};
 use crate::views::{
-    add_host_sheet, agent_panel, commit_sheet, new_session_sheet, settings_sheet, tablet_layout,
+    add_host_sheet, agent_panel, commit_sheet, context_sheet, model_switch_sheet,
+    new_session_sheet, regen_key_confirm_dialog, settings_sheet, tablet_layout,
 };
 use crate::views::code_diff::code_diff;
 use crate::views::inbox::inbox;
@@ -209,12 +210,29 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    // Restore real hosts/sessions on startup: connect every persisted host so
+    // terminals opened on the desktop (or a previous mobile run) show up in the
+    // Inbox automatically, and keep online hosts' session lists fresh.
+    state.bootstrap_startup();
+
     // Android system back button / predictive back priority stack.
     {
         let st = state.clone();
         on_back_press(move || {
+            if st.model_switch_open.get_untracked() {
+                st.model_switch_open.set(false);
+                return true;
+            }
+            if st.context_sheet_open.get_untracked() {
+                st.context_sheet_open.set(false);
+                return true;
+            }
             if st.new_session_open.get_untracked() {
                 st.new_session_open.set(false);
+                return true;
+            }
+            if st.regen_key_confirm_open.get_untracked() {
+                st.regen_key_confirm_open.set(false);
                 return true;
             }
             if st.settings_open.get_untracked() {
@@ -265,7 +283,10 @@ pub fn App() -> impl IntoElement {
     let st_add = state.clone();
     let st_new_session = state.clone();
     let st_settings = state.clone();
+    let st_model = state.clone();
+    let st_context = state.clone();
     let st_commit = state.clone();
+    let st_regen_confirm = state.clone();
     let st_toast = state.clone();
 
     view()
@@ -283,7 +304,10 @@ pub fn App() -> impl IntoElement {
         })
         .pb(move || {
             let _ = &st_pad_bottom;
-            px(safe_area().bottom.0)
+            // Keep the whole page (chat list + compose dock) above the
+            // software keyboard; NSH animates this with the keyboard's own
+            // motion.
+            px(safe_area().bottom.0.max(keyboard_height().0))
         })
         .pl(move || {
             let _ = &st_pad_left;
@@ -300,7 +324,10 @@ pub fn App() -> impl IntoElement {
         .child(add_host_sheet(&st_add, anim.add_sheet))
         .child(new_session_sheet(&st_new_session, anim.new_session_sheet))
         .child(settings_sheet(&st_settings, anim.settings_sheet))
+        .child(model_switch_sheet(&st_model, anim.model_sheet))
+        .child(context_sheet(&st_context, anim.context_sheet))
         .child(commit_sheet(&st_commit, anim))
+        .child(regen_key_confirm_dialog(&st_regen_confirm, anim.regen_confirm))
         .child(toast::toast(&st_toast, anim))
 }
 

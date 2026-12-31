@@ -13,8 +13,10 @@ use crate::anim::Anim;
 use crate::models::ToolStatus;
 use crate::state::{AppState, ToolDetailTab};
 use crate::theme::{FONT_MONO, motion_enabled, radius, rgba_u8, spring_for, white_a, with_alpha};
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    CardRim, GlassOpts, PillTone, action_pill, content_card, glass_surface, press_fx,
+    CardRim, GlassOpts, PillTone, action_pill, action_pill_icon, content_card, glass_surface,
+    press_fx,
 };
 use crate::views::code_diff::diff_row;
 
@@ -44,11 +46,9 @@ fn close_circle(state: &AppState, on_press: impl Fn() + 'static) -> View {
                 };
                 s.bg(bg).border(px(0.0))
             })
-            .child(
-                text("×")
-                    .text_size(px(16.0))
-                    .text_color(move || st_fg.palette.get().fg_secondary),
-            ),
+            .child(icon(IconName::Close, 15.0, move || {
+                st_fg.palette.get().fg_secondary
+            })),
         state,
         0.9,
         0.8,
@@ -404,9 +404,11 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
                             },
                         )),
                 )
-                .child(action_pill(
+                .child(action_pill_icon(
                     &st_body,
-                    "代码页 ›",
+                    "代码页",
+                    IconName::ChevronRight,
+                    true,
                     PillTone::Neutral,
                     true,
                     false,

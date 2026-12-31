@@ -446,6 +446,28 @@ impl MobileCore {
         }
     }
 
+    /// Run a fixed read-only Agent CLI command (for example
+    /// `pi --list-models` or `opencode models`) on a connected host over the
+    /// existing SSH connection and return its stdout. Never opens a terminal
+    /// and never touches agent config or transcripts.
+    pub fn capture_agent_cli(
+        &self,
+        host_id: Option<&str>,
+        argv: &[String],
+    ) -> Result<String, String> {
+        let (resolved_id, connection) = self.connection_for(host_id)?;
+        if argv.is_empty() {
+            return Err("empty agent CLI command".to_owned());
+        }
+        if self.is_windows_host(Some(&resolved_id)) {
+            return Err("Windows 主机暂不支持自动读取模型列表".to_owned());
+        }
+        let command = yard_core::programs::remote_capture_posix_command(argv);
+        // Network catalog commands such as `agy models` can take ~10s on a
+        // cold cache; allow 30s without blocking the UI thread.
+        connection.run_exec_capture_with_timeout(&command, Duration::from_secs(30))
+    }
+
     /// Forward `transcript.match` to the attached `yard-agent` backend.
     pub fn transcript_match(
         &self,

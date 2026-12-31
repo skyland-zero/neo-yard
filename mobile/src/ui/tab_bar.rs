@@ -6,14 +6,15 @@ use nsh_core::prelude::*;
 use crate::anim::Anim;
 use crate::models::{MainTab, MobileTab};
 use crate::state::AppState;
-use crate::theme::{FONT_MONO, radius, rgba_u8, with_alpha};
+use crate::theme::{radius, rgba_u8, with_alpha};
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{GlassOpts, glass_surface, overlay_open, press_fx};
 
-const ITEMS: [(MobileTab, &str, &str); 4] = [
-    (MobileTab::Inbox, "▣", "收件箱"),
-    (MobileTab::Agent, "▸_", "终端"),
-    (MobileTab::Code, "</>", "代码"),
-    (MobileTab::Machines, "☰", "主机"),
+const ITEMS: [(MobileTab, IconName, &str); 4] = [
+    (MobileTab::Inbox, IconName::Inbox, "收件箱"),
+    (MobileTab::Agent, IconName::Terminal, "终端"),
+    (MobileTab::Code, IconName::Code, "代码"),
+    (MobileTab::Machines, IconName::Server, "主机"),
 ];
 
 pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
@@ -54,7 +55,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
         });
 
     let mut item_views: Vec<View> = Vec::with_capacity(ITEMS.len());
-    for (tab, glyph, label) in ITEMS {
+    for (tab, icon_name, label) in ITEMS {
         let st_press = state.clone();
         let st_text = state.clone();
         let st_label = state.clone();
@@ -82,20 +83,14 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
                     .relative()
                     .items_center()
                     .justify_center()
-                    .child(
-                        text(glyph)
-                            .font_family(FONT_MONO)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.0))
-                            .text_color(move || {
-                                let p = st_text.palette.get();
-                                if st_text.active_tab.get() == tab {
-                                    p.primary
-                                } else {
-                                    p.fg_secondary
-                                }
-                            }),
-                    )
+                    .child(icon(icon_name, 19.0, move || {
+                        let p = st_text.palette.get();
+                        if st_text.active_tab.get() == tab {
+                            p.primary
+                        } else {
+                            p.fg_secondary
+                        }
+                    }))
                     .child(when(
                         move || {
                             tab == MobileTab::Inbox
@@ -107,7 +102,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
                                 .absolute()
                                 .w(px(7.0))
                                 .h(px(7.0))
-                                .right(px(-7.0))
+                                .right(px(-5.0))
                                 .top(px(-2.0))
                                 .rounded_full()
                                 .bg(move || st_badge_paint.palette.get().blocked)

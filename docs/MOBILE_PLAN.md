@@ -120,7 +120,7 @@ pub enum ChatItemKind {
 1. **密钥生成与存储**（`mobile/rust/src/keys.rs`）：
    - 首次启动自动生成 Ed25519 密钥对，格式为标准 OpenSSH 公钥：`ssh-ed25519 AAAA... yard@android`。
    - 私钥通过 **Android Keystore**（硬件/系统级加密密钥包装）加密保存，永不明文落盘、永不离开设备。
-   - UI 提供一键 `复制公钥` 和二次确认 `重新生成`。
+   - UI 提供一键 `复制公钥`；`重新生成` 藏在「设置 → SSH 身份密钥」中并需要二次确认弹框。
 2. **添加主机流程**（详见 [03-add-ssh-host-dark.jpg](assets/mobile/03-add-ssh-host-dark.jpg)）：
    - 必填：`SSH 地址`（IP / 域名 / Tailscale，自动识别粘贴 `user@host:port`）、`端口`（默认 `22`）、`用户名`（默认 `root`）。
    - 高级（默认折叠）：自定义显示别名、主机指纹（**TOFU**：首次连接记录 SHA-256 指纹，后续变更强警告阻断，支持手动重置信任）。

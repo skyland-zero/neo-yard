@@ -8,10 +8,11 @@ use nsh_core::prelude::*;
 use nsh_core::{PanActivation, PanDirection};
 
 use crate::anim::Anim;
-use crate::models::{AgentStatus, PanelMode};
+use crate::models::{AgentCliKind, AgentStatus, PanelMode, format_tokens_compact};
 use crate::state::AppState;
-use crate::theme::{FONT_MONO, allow_box_shadows, radius, rgba_u8};
+use crate::theme::{FONT_MONO, allow_box_shadows, motion_enabled, radius, rgba_u8, with_alpha};
 use crate::ui::compose::{approval_bar, compose_bar, key_strip};
+use crate::ui::icons::{IconName, icon};
 use crate::ui::{
     GlassFill, GlassOpts, box_shadow, glass_button, glass_surface, overlay_open, press_fx,
     project_badge, status_dot,
@@ -21,7 +22,7 @@ use crate::views::terminal::terminal_view;
 
 pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     // Trigger one background transcript/terminal fetch whenever a live session
-    // enters the AgentPanel (the state action also starts the 2.5s poll loop).
+    // enters the AgentPanel (the state action also starts the adaptive poll loop).
     {
         let st = state.clone();
         let last_key = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
@@ -52,43 +53,38 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     let st_pill_press = state.clone();
     let st_drawer_glyph = state.clone();
     let st_detail = state.clone();
-    let st_count = state.clone();
+    let st_ctx_press = state.clone();
+    let st_ctx_zone = state.clone();
+    let st_ctx_sep = state.clone();
     let st_arrow = state.clone();
 
-    let drawer_glyph = view()
-        .gap(px(2.0))
-        .flex_shrink_0()
-        .pr(px(2.0))
-        .child(
-            view()
-                .w(px(11.0))
-                .h(px(1.5))
-                .rounded_full()
-                .bg(move || st_drawer_glyph.palette.get().fg_muted),
-        )
-        .child(
-            view()
-                .w(px(8.0))
-                .h(px(1.5))
-                .rounded_full()
-                .bg(move || st_drawer_glyph.palette.get().fg_muted),
-        )
-        .child(
-            view()
-                .w(px(10.0))
-                .h(px(1.5))
-                .rounded_full()
-                .bg(move || st_drawer_glyph.palette.get().fg_muted),
-        );
+    let drawer_glyph = icon(IconName::Sidebar, 15.0, move || {
+        st_drawer_glyph.palette.get().fg_muted
+    });
+
+    // Context badge is shown ONLY in Chat mode for recognized live Agent CLIs;
+    // in Terminal mode it hides completely (neither percentage nor icon shows).
+    let show_context_badge = computed(move || {
+        if st_ctx_zone.panel_mode.get() != PanelMode::Chat {
+            return None;
+        }
+        let agent = st_ctx_zone.active_agent.get()?;
+        if !agent.is_live {
+            return None;
+        }
+        AgentCliKind::from_hint(agent.app_hint.as_deref())?;
+        Some(agent.context_usage)
+    });
 
     let agent_details = dynamic(move || {
         let st = st_detail.clone();
+        let has_ctx = show_context_badge.get().is_some();
         if let Some(agent) = st.active_agent.get() {
             let badge_color = crate::ui::badge_color_from_hex(&agent.badge_color);
             let badge = agent.project_badge.clone();
             let title = agent.title.clone();
             let status = agent.status;
-            view()
+            let mut row = view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -103,52 +99,163 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                     text(title)
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(12.5))
                         .number_of_lines(1)
                         .text_color(move || st_arrow.palette.get().foreground),
-                )
-                .child(
-                    text(move || st_count.agents.get().len().to_string())
-                        .text_size(px(10.5))
-                        .text_color(move || st_count.palette.get().fg_muted),
-                )
-                .child(
-                    text("▾")
-                        .text_size(px(10.0))
-                        .text_color(move || st_arrow.palette.get().fg_dim),
-                )
-                .into_element()
+                );
+            if !has_ctx {
+                row = row.child(icon(IconName::ChevronDown, 13.0, move || {
+                    st_arrow.palette.get().fg_dim
+                }));
+            }
+            row.into_element()
         } else {
             view().into_element()
         }
     });
 
-    let session_pill = press_fx(
-        glass_surface(
-            state,
-            GlassOpts::new(radius::FULL).strong().interactive(),
+    let st_badge_paint = state.clone();
+    let st_badge_text = state.clone();
+    let st_badge_ico = state.clone();
+    let st_badge_motion = state.clone();
+    let context_badge_zone = dynamic(move || {
+        let usage = show_context_badge.get()?;
+        let pct = usage.as_ref().and_then(yard_core::ContextUsage::percent);
+        let label = match (pct, usage.as_ref()) {
+            (Some(p), _) => Some(format!("{p}%")),
+            (None, Some(u)) if u.used_tokens > 0 => Some(format_tokens_compact(u.used_tokens)),
+            _ => None,
+        };
+        let st_press = st_ctx_press.clone();
+        let st_sep = st_ctx_sep.clone();
+        let st_bg = st_badge_paint.clone();
+        let st_fg = st_badge_text.clone();
+        let st_ico = st_badge_ico.clone();
+        let animate = motion_enabled(st_badge_motion.motion_mode.get());
+        let pulse = pct.is_some_and(|v| v >= 85) && animate;
+
+        let badge_content: AnyElement = match label {
+            Some(txt) => {
+                let mut pill = view()
+                    .px(px(6.0))
+                    .h(px(22.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .style_with(move |s| {
+                        let p = st_bg.palette.get();
+                        match pct {
+                            Some(v) if v >= 80 => s
+                                .bg(with_alpha(p.error, 0.16))
+                                .border_1()
+                                .border_color(with_alpha(p.error, 0.40)),
+                            Some(v) if v >= 60 => s
+                                .bg(with_alpha(p.blocked, 0.16))
+                                .border_1()
+                                .border_color(with_alpha(p.blocked, 0.38)),
+                            _ => s.bg(transparent_black()).border(px(0.0)),
+                        }
+                    })
+                    .child(
+                        text(txt)
+                            .font_family(FONT_MONO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(11.0))
+                            .text_color(move || {
+                                let p = st_fg.palette.get();
+                                match pct {
+                                    Some(v) if v >= 80 => p.error,
+                                    Some(v) if v >= 60 => p.blocked,
+                                    _ => p.fg_secondary,
+                                }
+                            }),
+                    );
+                if pulse {
+                    pill = pill.animate_pulse();
+                }
+                pill.into_element()
+            }
+            None => icon(IconName::Gauge, 14.5, move || {
+                st_ico.palette.get().fg_secondary
+            })
+            .into_element(),
+        };
+
+        Some(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .px(px(12.0))
                 .h(px(38.0))
-                .flex_1()
-                .min_w(px(0.0))
-                .child(drawer_glyph)
-                .child(agent_details),
+                .flex_shrink_0()
+                .child(
+                    view()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .bg(move || st_sep.palette.get().glass_border),
+                )
+                .child(press_fx(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .label("上下文与压缩")
+                        .h(px(38.0))
+                        .min_w(px(40.0))
+                        .pl(px(7.0))
+                        .pr(px(10.0))
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || st_press.open_context_sheet())
+                        .child(badge_content),
+                    &st_badge_motion,
+                    0.92,
+                    0.78,
+                ))
+                .into_element(),
         )
-        .role(AccessibilityRole::Button)
-        .label("打开会话抽屉")
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_row()
-        .items_center()
-        .on_press(move || st_pill_press.drawer_open.set(true)),
+    });
+
+    let drawer_zone = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .label("打开会话抽屉")
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .pl(px(12.0))
+            .pr(move || {
+                if show_context_badge.get().is_some() {
+                    px(8.0)
+                } else {
+                    px(12.0)
+                }
+            })
+            .h(px(38.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .on_press(move || st_pill_press.drawer_open.set(true))
+            .child(drawer_glyph)
+            .child(agent_details),
         state,
         0.97,
-        1.0,
+        0.86,
     );
+
+    let session_pill = glass_surface(
+        state,
+        GlassOpts::new(radius::FULL).strong().interactive(),
+        view()
+            .flex_row()
+            .items_center()
+            .h(px(38.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .child(drawer_zone)
+            .child(context_badge_zone),
+    )
+    .flex_1()
+    .min_w(px(0.0))
+    .flex_row()
+    .items_center();
 
     // [对话 | 终端] segmented lens (recessed glass track + elevated centered thumb)
     let st_lens = state.clone();
@@ -330,11 +437,9 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 "返回",
                 38.0,
                 move || st_back.exit_agent(),
-                text("‹")
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(22.0))
-                    .line_height(px(24.0))
-                    .text_color(move || st_back_text.palette.get().foreground),
+                icon(IconName::ChevronLeft, 20.0, move || {
+                    st_back_text.palette.get().foreground
+                }),
             )
             .into_element(),
         );
@@ -379,17 +484,22 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 PointerEvents::None
             }
         })
-        .child(dynamic({
-            let st = state.clone();
-            move || st.active_agent.get().map(|a| chat_view(&st, a))
-        }));
+        .child(chat_view(state));
+
+    // Measure the floating bottom dock (ComposeBar + KeyStrip) so the
+    // terminal card ends right above the KeyStrip instead of leaving a fixed
+    // gap sized for the tallest possible multiline input.
+    let dock_h = signal(66.0_f32);
+    let key_wrap_h = signal(46.0_f32);
+    let st_term_pb_dock = dock_h;
+    let st_term_pb_key = key_wrap_h;
 
     let st_term_pe = state.clone();
     let terminal_pane = view()
         .absolute()
         .inset_0()
         .pt(px(62.0))
-        .pb(px(184.0))
+        .pb(move || px(st_term_pb_dock.get() + st_term_pb_key.get() + 8.0))
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
@@ -443,6 +553,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         }));
 
     let st_key_pe = state.clone();
+    let st_key_measure = key_wrap_h;
     let key_wrap = view()
         .absolute()
         .left_0()
@@ -459,8 +570,15 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
         .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
+        .on_layout(move |frame: &Bounds<Points>| {
+            let h = frame.size.height.0;
+            if (st_key_measure.get_untracked() - h).abs() > 0.01 {
+                st_key_measure.set(h);
+            }
+        })
         .child(key_strip(state));
 
+    let st_dock_measure = dock_h;
     let bottom_dock = view()
         .absolute()
         .left_0()
@@ -472,6 +590,12 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .pointer_events(PointerEvents::BoxNone)
         .bind_opacity(&anim.agent_visible)
         .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
+        .on_layout(move |frame: &Bounds<Points>| {
+            let h = frame.size.height.0;
+            if (st_dock_measure.get_untracked() - h).abs() > 0.01 {
+                st_dock_measure.set(h);
+            }
+        })
         .child(
             view()
                 .relative()

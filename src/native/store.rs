@@ -3,12 +3,17 @@
 //!
 //! - One shared `HcClient` connection drives machine/terminal state updates and
 //!   multiplexes all terminal byte streams.
-//! - Owned sessions (spawned by Neo Yard with `keep: false`) are killed on close.
-//! - Attached sessions (existing `hc` agents/shells opened from the sidebar) are
-//!   ONLY detached on close and are never killed.
+//! - New terminals are created with `keep: true` (like `herdr-app`) so their
+//!   machine's core recovers them in place after a core restart/loss.
+//! - Owned sessions (spawned by Neo Yard) are killed only on an explicit tab
+//!   close; dropping the hub (app exit) detaches streams and never kills.
+//! - Attached sessions (existing `hc` agents/shells) are ONLY detached on close
+//!   and are never killed.
+//! - Lost/closed streams and transient attach failures retry automatically when
+//!   the core reconnects, a remote machine reconnects, or the terminal is live.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +65,14 @@ pub struct SessionStats {
     pub cursor_x: u16,
     pub cursor_y: u16,
     pub error: Option<String>,
+}
+
+/// Whether a terminal stream close reason means the program ended for good.
+/// Other reasons (`lost`, `restarted`, `server_stop`, …) are recoverable for
+/// kept terminals and should be reattached.
+fn close_reason_is_final(reason: &str) -> bool {
+    let r = reason.strip_prefix("closed:").unwrap_or("");
+    matches!(r, "exited" | "killed" | "finished")
 }
 
 /// Bounded absolute-scrollback `RowPaint` cache for scrubbing history without
@@ -497,11 +510,9 @@ impl HcHub {
                     })
                     .ok();
 
-                // Kick any sessions waiting for a client connection.
-                let waiting: Vec<Rc<LiveTerm>> = self.sessions.borrow().values().cloned().collect();
-                for t in waiting {
-                    t.retry_if_waiting();
-                }
+                // Kick sessions waiting for a client connection and reattach
+                // streams that were lost with the previous connection.
+                self.retry_sessions_on_connect();
 
                 // Refresh `machine.list` periodically (events.subscribe only pushes terminals/docs).
                 self.start_machine_poll();
@@ -546,10 +557,19 @@ impl HcHub {
                     }
                 }
                 if changed {
+                    let live_addrs: HashSet<String> = terminals
+                        .iter()
+                        .filter_map(|t| {
+                            t.get("address")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect();
                     let mut s = self.state.get_untracked();
                     s.terminals = terminals;
                     s.seq = seq;
                     self.state.set(s);
+                    self.retry_sessions_for_live(&live_addrs);
                 }
                 if missed {
                     self.refresh_machines();
@@ -560,6 +580,7 @@ impl HcHub {
                 if s.machines != machines {
                     s.machines = machines;
                     self.state.set(s);
+                    self.retry_sessions_after_machines();
                 }
             }
             HubEvent::Lost(reason) => {
@@ -573,6 +594,30 @@ impl HcHub {
                 self.state.set(s);
                 self.schedule_reconnect();
             }
+        }
+    }
+
+    fn retry_sessions_on_connect(&self) {
+        let sessions: Vec<Rc<LiveTerm>> = self.sessions.borrow().values().cloned().collect();
+        for t in sessions {
+            t.on_hub_connected();
+        }
+    }
+
+    fn retry_sessions_for_live(&self, live: &HashSet<String>) {
+        if live.is_empty() {
+            return;
+        }
+        let sessions: Vec<Rc<LiveTerm>> = self.sessions.borrow().values().cloned().collect();
+        for t in sessions {
+            t.retry_if_address_live(live);
+        }
+    }
+
+    fn retry_sessions_after_machines(&self) {
+        let sessions: Vec<Rc<LiveTerm>> = self.sessions.borrow().values().cloned().collect();
+        for t in sessions {
+            t.retry_attach_now();
         }
     }
 
@@ -591,7 +636,7 @@ impl HcHub {
 
     pub fn close_session(self: &Rc<Self>, id: &str) {
         if let Some(term) = self.sessions.borrow_mut().remove(id) {
-            term.stop_io();
+            term.teardown(true);
         }
     }
 
@@ -660,6 +705,13 @@ pub struct LiveTerm {
     last_scroll: Cell<Option<(usize, usize, u16, u16, u64)>>,
     starting: Cell<bool>,
     stopped: Cell<bool>,
+    /// Explicit close (`close_session`): owned terminals are killed. Dropping
+    /// the hub on app exit leaves this false so terminals keep running.
+    close_requested: Cell<bool>,
+    /// The terminal is gone for good (`finished` / `not_found`): no auto retry.
+    ended: Cell<bool>,
+    retry_gen: Cell<u64>,
+    retry_attempt: Cell<u32>,
     owner: Owner,
 }
 
@@ -716,6 +768,10 @@ impl LiveTerm {
                 last_scroll: Cell::new(None),
                 starting: Cell::new(false),
                 stopped: Cell::new(false),
+                close_requested: Cell::new(false),
+                ended: Cell::new(false),
+                retry_gen: Cell::new(0),
+                retry_attempt: Cell::new(0),
                 owner,
             });
             term.invalidate(true);
@@ -982,6 +1038,45 @@ impl LiveTerm {
         self.start_with_argv(cols, rows, cwd, on_host, address, argv, keep);
     }
 
+    fn display_facts(&self) -> Value {
+        let (cell_w, cell_h) = self.cell_px.get();
+        let pal = self.theme.borrow().palette.clone();
+        let hex = |(r, g, b): (u8, u8, u8)| format!("#{r:02x}{g:02x}{b:02x}");
+        json!({
+            "bg": hex(pal.background),
+            "fg": hex(pal.foreground),
+            "cursor": hex(pal.cursor),
+            "cell": [cell_w, cell_h],
+        })
+    }
+
+    /// Whether starting with `address` attaches to a terminal we do not own, or
+    /// reuses an address this session already created/attached.
+    fn resolve_start_mode(&self, address: Option<String>) -> (Option<String>, bool) {
+        let existing = self.address.borrow().clone();
+        match address {
+            Some(addr) => {
+                let ours = self.owned.get() && existing.as_deref() == Some(addr.as_str());
+                (Some(addr), ours)
+            }
+            None => match existing {
+                Some(addr) => (Some(addr), self.owned.get()),
+                None => (None, true),
+            },
+        }
+    }
+
+    fn set_stats_connecting(&self, address: Option<String>) {
+        self.owner.run(|| {
+            let mut s = self.stats.get_untracked();
+            s.state = "connecting".into();
+            s.owned = self.owned.get();
+            s.address = address;
+            s.error = None;
+            self.stats.set(s);
+        });
+    }
+
     /// Store the program command to launch on the next [`Self::start`] call.
     pub fn set_launch_argv(&self, argv: Option<Vec<String>>) {
         *self.launch_argv.borrow_mut() = argv;
@@ -994,7 +1089,7 @@ impl LiveTerm {
 
     /// Start or attach this session over the shared `HcHub` connection.
     /// - When `address` is `Some(addr)`, attaches without ownership (never kills on close).
-    /// - When `address` is `None`, spawns a `keep: false` shell in `cwd` on optional `on_host`.
+    /// - When `address` is `None`, spawns a `keep: true` shell in `cwd` on optional `on_host`.
     pub fn start(
         self: &Rc<Self>,
         cols: u16,
@@ -1004,7 +1099,7 @@ impl LiveTerm {
         address: Option<String>,
     ) {
         let launch_argv = self.launch_argv.borrow().clone();
-        self.start_with_argv(cols, rows, cwd, on_host, address, launch_argv, false);
+        self.start_with_argv(cols, rows, cwd, on_host, address, launch_argv, true);
     }
 
     /// Like [`Self::start`], but launches an optional program `argv` with `keep`.
@@ -1027,272 +1122,485 @@ impl LiveTerm {
             return;
         }
         self.stopped.set(false);
+        self.close_requested.set(false);
+        self.ended.set(false);
+        self.retry_attempt.set(0);
+        self.retry_gen.set(self.retry_gen.get().wrapping_add(1));
         let (cols, rows) = (cols.clamp(20, 400), rows.clamp(4, 200));
         self.resize(cols, rows);
+
+        let (resolved_addr, owned) = self.resolve_start_mode(address);
+        self.owned.set(owned);
 
         let hub = hc_hub();
         hub.ensure_started();
         let Some(client) = hub.client() else {
             *self.pending_start.borrow_mut() =
-                Some((cols, rows, cwd, on_host, address, argv, keep));
-            self.owner.run(|| {
-                let mut s = self.stats.get_untracked();
-                s.state = "connecting".into();
-                s.error = None;
-                self.stats.set(s);
-            });
+                Some((cols, rows, cwd, on_host, resolved_addr.clone(), argv, keep));
+            self.set_stats_connecting(resolved_addr);
             return;
         };
 
-        self.starting.set(true);
-        let attaching = address.is_some();
-        self.owned.set(!attaching);
-        self.owner.run(|| {
-            let mut s = self.stats.get_untracked();
-            s.state = "connecting".into();
-            s.owned = !attaching;
-            s.address = address.clone();
-            s.error = None;
-            self.stats.set(s);
-        });
+        match resolved_addr {
+            Some(addr) => self.attach_to_address(client, addr),
+            None => self.launch_new(client, cols, rows, cwd, on_host, argv, keep),
+        }
+    }
 
-        let (cell_w, cell_h) = self.cell_px.get();
-        let pal = self.theme.borrow().palette.clone();
-        let hex = |(r, g, b): (u8, u8, u8)| format!("#{r:02x}{g:02x}{b:02x}");
-        let display = json!({
-            "bg": hex(pal.background),
-            "fg": hex(pal.foreground),
-            "cursor": hex(pal.cursor),
-            "cell": [cell_w, cell_h],
-        });
+    #[allow(clippy::too_many_arguments)]
+    fn launch_new(
+        self: &Rc<Self>,
+        client: Arc<HcClient>,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        on_host: Option<String>,
+        argv: Option<Vec<String>>,
+        keep: bool,
+    ) {
+        if self.starting.replace(true) {
+            return;
+        }
+        self.owned.set(true);
+        self.set_stats_connecting(None);
+        let display = self.display_facts();
         let session_label = self.session_id.clone();
         let stored_shell = self.shell.borrow().clone();
         let me = Rc::clone(self);
-        let (tx, mut rx) = mpsc::unbounded::<Vec<u8>>();
-        let (closed_tx, mut closed_rx) = mpsc::unbounded::<String>();
-
         self.owner.run(|| {
             spawn(async move {
                 let c_work = Arc::clone(&client);
-                let res = blocking(move || -> Result<(String, u32, std::sync::mpsc::Receiver<StreamEvent>), String> {
-                    let addr = match address {
-                        Some(existing) => existing,
-                        None => {
-                            let shell = if let Some(host) = on_host.as_deref() {
-                                let target = crate::native::ssh_hosts::remembered_ssh_target(host)
-                                    .unwrap_or_else(|| host.to_owned());
-                                if matches!(
-                                    yard_backend::remote_target_os(&target),
-                                    Some(yard_backend::RemoteTargetOs::Windows)
-                                ) {
-                                    "pwsh.exe".to_owned()
-                                } else {
-                                    "sh".to_owned()
-                                }
-                            } else if let Some(shell) =
-                                stored_shell.clone().filter(|s| !s.trim().is_empty())
-                            {
-                                shell
-                            } else if cfg!(windows) {
-                                "pwsh.exe".to_owned()
-                            } else {
-                                "sh".to_owned()
-                            };
-                            let labels = json!({
-                                "neo-yard.session": session_label,
-                                "title": session_label,
-                                "herdr.seen": "0",
-                            });
-                            let local_windows = on_host.is_none() && cfg!(windows);
-                            let (launch_argv, no_parent) = match argv.filter(|cmd| !cmd.is_empty()) {
-                                Some(cmd) if local_windows => (cmd, true),
-                                Some(cmd) => {
-                                    (yard_core::programs::remote_launch_posix_argv(&cmd), false)
-                                }
-                                None => (vec![shell], false),
-                            };
-                            let spec = yard_hc::TerminalRunSpec {
-                                argv: launch_argv,
-                                line: None,
-                                cwd,
-                                labels,
-                                on: on_host,
-                                size: Some((cols, rows)),
-                                keep,
-                                display: Some(display.clone()),
-                                name: None,
-                                no_parent,
-                            };
-                            let run = c_work.terminal_run_spec(&spec)?;
-                            run.get("address")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .ok_or_else(|| format!("terminal.run returned no address: {run}"))?
+                let res = blocking(move || -> Result<String, String> {
+                    let shell = if let Some(host) = on_host.as_deref() {
+                        let target = crate::native::ssh_hosts::remembered_ssh_target(host)
+                            .unwrap_or_else(|| host.to_owned());
+                        if matches!(
+                            yard_backend::remote_target_os(&target),
+                            Some(yard_backend::RemoteTargetOs::Windows)
+                        ) {
+                            "pwsh.exe".to_owned()
+                        } else {
+                            "sh".to_owned()
                         }
+                    } else if let Some(shell) =
+                        stored_shell.clone().filter(|s| !s.trim().is_empty())
+                    {
+                        shell
+                    } else if cfg!(windows) {
+                        "pwsh.exe".to_owned()
+                    } else {
+                        "sh".to_owned()
                     };
-                    let attached = c_work.terminal_attach(&addr, cols, rows, 800, display)?;
-                    Ok((addr, attached.channel, attached.stream))
+                    let labels = json!({
+                        "neo-yard.session": session_label,
+                        "title": session_label,
+                        "herdr.seen": "0",
+                    });
+                    let local_windows = on_host.is_none() && cfg!(windows);
+                    let (launch_argv, no_parent) = match argv.filter(|cmd| !cmd.is_empty()) {
+                        Some(cmd) if local_windows => (cmd, true),
+                        Some(cmd) => {
+                            (yard_core::programs::remote_launch_posix_argv(&cmd), false)
+                        }
+                        None => (vec![shell], false),
+                    };
+                    let spec = yard_hc::TerminalRunSpec {
+                        argv: launch_argv,
+                        line: None,
+                        cwd,
+                        labels,
+                        on: on_host,
+                        size: Some((cols, rows)),
+                        keep,
+                        display: Some(display.clone()),
+                        name: None,
+                        no_parent,
+                    };
+                    let run = c_work.terminal_run_spec(&spec)?;
+                    run.get("address")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("terminal.run returned no address: {run}"))
                 })
                 .await;
 
                 me.starting.set(false);
                 match res {
-                    Ok(Ok((addr, ch, stream_rx))) => {
+                    Ok(Ok(addr)) => {
                         if me.stopped.get() {
-                            let owned = me.owned.get();
-                            std::thread::spawn(move || {
-                                client.close_stream(ch);
-                                if owned {
-                                    let _ = client.terminal_kill(&addr);
-                                }
-                            });
+                            if me.close_requested.get() && me.owned.get() {
+                                let c = Arc::clone(&client);
+                                let a = addr.clone();
+                                std::thread::spawn(move || {
+                                    let _ = c.terminal_kill(&a);
+                                });
+                            }
                             return;
                         }
-                        *me.client.borrow_mut() = Some(Arc::clone(&client));
-                        me.channel.set(Some(ch));
                         *me.address.borrow_mut() = Some(addr.clone());
-
-                        client.send_credit(ch, 1024 * 1024);
-
-                        let reader_client = Arc::clone(&client);
-                        std::thread::Builder::new()
-                            .name(format!("yard-rx-{}", me.session_id))
-                            .spawn(move || {
-                                for ev in stream_rx {
-                                    match ev {
-                                        StreamEvent::Data(bytes) => {
-                                            let len = bytes.len();
-                                            if tx.unbounded_send(bytes).is_err() {
-                                                break;
-                                            }
-                                            reader_client.send_credit(ch, len);
-                                        }
-                                        StreamEvent::Closed(info) => {
-                                            let _ = closed_tx
-                                                .unbounded_send(format!("closed: {info}"));
-                                            break;
-                                        }
-                                        StreamEvent::Lost => {
-                                            let _ = closed_tx
-                                                .unbounded_send("hc connection lost".into());
-                                            break;
-                                        }
-                                    }
-                                }
-                            })
-                            .ok();
-
                         let mut s = me.stats.get_untracked();
-                        s.state = "live".into();
                         s.address = Some(addr.clone());
-                        s.owned = me.owned.get();
-                        s.error = None;
                         me.stats.set(s);
                         hc_hub().note_session_address(me.session_id.clone(), addr.clone());
+                        if let Some(client) = hc_hub().client() {
+                            me.attach_to_address(client, addr);
+                        } else {
+                            me.retry_attach_now();
+                        }
+                    }
+                    Ok(Err(err)) => me.handle_attach_error(err),
+                    Err(err) => me.handle_attach_error(err.to_string()),
+                }
+            });
+        });
+    }
 
-                        let me_rx = Rc::clone(&me);
-                        spawn(async move {
-                            while let Some(chunk) = rx.next().await {
-                                let mut total = chunk.len() as u64;
-                                {
-                                    let mut emu = me_rx.emu.borrow_mut();
-                                    emu.feed(&chunk);
-                                    while let Ok(more) = rx.try_recv() {
-                                        total += more.len() as u64;
-                                        emu.feed(&more);
-                                    }
-                                    let events = emu.take_events();
-                                    let reply_client = me_rx.client.borrow().clone();
-                                    let reply_ch = me_rx.channel.get();
-                                    for ev in events {
-                                        match ev {
-                                            EmuEvent::Reply(reply) => {
-                                                if let (Some(c), Some(channel)) =
-                                                    (reply_client.as_ref(), reply_ch)
-                                                {
-                                                    c.send_automatic_input(channel, &reply);
-                                                }
-                                            }
-                                            EmuEvent::Title(title) => {
-                                                if me_rx.live_title.get_untracked() != title {
-                                                    me_rx.live_title.set(title);
-                                                }
-                                            }
-                                            EmuEvent::Pwd(pwd) => {
-                                                if me_rx.live_pwd.get_untracked() != pwd {
-                                                    me_rx.live_pwd.set(pwd);
-                                                }
-                                            }
-                                            EmuEvent::Progress(progress) => {
-                                                if me_rx.live_progress.get_untracked() != progress {
-                                                    me_rx.live_progress.set(progress);
-                                                }
-                                            }
-                                            EmuEvent::Notify { title, body } => {
-                                                hc_hub().push_notification(
-                                                    me_rx.session_id.clone(),
-                                                    title,
-                                                    body,
-                                                );
-                                            }
-                                            EmuEvent::Bell => {
-                                                me_rx
-                                                    .bell_seq
-                                                    .set(me_rx.bell_seq.get_untracked().wrapping_add(1));
-                                            }
-                                            EmuEvent::Clipboard(_) => {}
-                                        }
+    fn attach_to_address(self: &Rc<Self>, client: Arc<HcClient>, addr: String) {
+        if self.starting.replace(true) {
+            return;
+        }
+        self.retry_gen.set(self.retry_gen.get().wrapping_add(1));
+        self.set_stats_connecting(Some(addr.clone()));
+        let (cols, rows) = {
+            let emu = self.emu.borrow();
+            (emu.cols(), emu.rows())
+        };
+        let display = self.display_facts();
+        let me = Rc::clone(self);
+        self.owner.run(|| {
+            spawn(async move {
+                let res = {
+                    let c = Arc::clone(&client);
+                    let a = addr.clone();
+                    blocking(move || c.terminal_attach(&a, cols, rows, 800, display)).await
+                };
+                me.starting.set(false);
+                match res {
+                    Ok(Ok(attached)) => me.finish_attach(client, addr, attached),
+                    Ok(Err(err)) => me.handle_attach_error(err),
+                    Err(err) => me.handle_attach_error(err.to_string()),
+                }
+            });
+        });
+    }
+
+    fn finish_attach(self: &Rc<Self>, client: Arc<HcClient>, addr: String, attached: yard_hc::Attached) {
+        if self.stopped.get() {
+            let kill = self.close_requested.get() && self.owned.get();
+            let c = Arc::clone(&client);
+            let a = addr.clone();
+            let ch = attached.channel;
+            std::thread::spawn(move || {
+                c.close_stream(ch);
+                if kill {
+                    let _ = c.terminal_kill(&a);
+                }
+            });
+            return;
+        }
+        self.reset_for_attach();
+        *self.client.borrow_mut() = Some(Arc::clone(&client));
+        self.channel.set(Some(attached.channel));
+        *self.address.borrow_mut() = Some(addr.clone());
+        self.retry_attempt.set(0);
+
+        if attached.terminal.get("keep").and_then(Value::as_bool) != Some(true) {
+            let c = Arc::clone(&client);
+            let a = addr.clone();
+            hc_hub().spawn_bg(async move {
+                let _ = blocking(move || c.terminal_keep(&a, true)).await;
+            });
+        }
+
+        client.send_credit(attached.channel, 1024 * 1024);
+        let ch = attached.channel;
+        let stream_rx = attached.stream;
+        let (tx, mut rx) = mpsc::unbounded::<Vec<u8>>();
+        let (closed_tx, mut closed_rx) = mpsc::unbounded::<String>();
+
+        let reader_client = Arc::clone(&client);
+        std::thread::Builder::new()
+            .name(format!("yard-rx-{}", self.session_id))
+            .spawn(move || {
+                for ev in stream_rx {
+                    match ev {
+                        StreamEvent::Data(bytes) => {
+                            let len = bytes.len();
+                            if tx.unbounded_send(bytes).is_err() {
+                                break;
+                            }
+                            reader_client.send_credit(ch, len);
+                        }
+                        StreamEvent::Closed(info) => {
+                            let reason = info
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ended");
+                            let _ = closed_tx.unbounded_send(format!("closed:{reason}"));
+                            break;
+                        }
+                        StreamEvent::Lost => {
+                            let _ = closed_tx.unbounded_send("hc connection lost".into());
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let mut s = self.stats.get_untracked();
+        s.state = "live".into();
+        s.address = Some(addr.clone());
+        s.owned = self.owned.get();
+        s.error = None;
+        self.stats.set(s);
+        hc_hub().note_session_address(self.session_id.clone(), addr.clone());
+
+        let me_rx = Rc::clone(self);
+        let me_closed = Rc::clone(self);
+        self.owner.run(|| {
+            spawn(async move {
+                while let Some(chunk) = rx.next().await {
+                    let mut total = chunk.len() as u64;
+                    {
+                        let mut emu = me_rx.emu.borrow_mut();
+                        emu.feed(&chunk);
+                        while let Ok(more) = rx.try_recv() {
+                            total += more.len() as u64;
+                            emu.feed(&more);
+                        }
+                        let events = emu.take_events();
+                        let reply_client = me_rx.client.borrow().clone();
+                        let reply_ch = me_rx.channel.get();
+                        for ev in events {
+                            match ev {
+                                EmuEvent::Reply(reply) => {
+                                    if let (Some(c), Some(channel)) =
+                                        (reply_client.as_ref(), reply_ch)
+                                    {
+                                        c.send_automatic_input(channel, &reply);
                                     }
                                 }
-                                me_rx.content_gen.set(me_rx.content_gen.get().wrapping_add(1));
-                                me_rx.bytes_rx.set(me_rx.bytes_rx.get() + total);
-                                me_rx.invalidate(false);
+                                EmuEvent::Title(title) => {
+                                    if me_rx.live_title.get_untracked() != title {
+                                        me_rx.live_title.set(title);
+                                    }
+                                }
+                                EmuEvent::Pwd(pwd) => {
+                                    if me_rx.live_pwd.get_untracked() != pwd {
+                                        me_rx.live_pwd.set(pwd);
+                                    }
+                                }
+                                EmuEvent::Progress(progress) => {
+                                    if me_rx.live_progress.get_untracked() != progress {
+                                        me_rx.live_progress.set(progress);
+                                    }
+                                }
+                                EmuEvent::Notify { title, body } => {
+                                    hc_hub().push_notification(
+                                        me_rx.session_id.clone(),
+                                        title,
+                                        body,
+                                    );
+                                }
+                                EmuEvent::Bell => {
+                                    me_rx.bell_seq.set(
+                                        me_rx.bell_seq.get_untracked().wrapping_add(1),
+                                    );
+                                }
+                                EmuEvent::Clipboard(_) => {}
                             }
-                        });
+                        }
+                    }
+                    me_rx.content_gen.set(me_rx.content_gen.get().wrapping_add(1));
+                    me_rx.bytes_rx.set(me_rx.bytes_rx.get() + total);
+                    me_rx.invalidate(false);
+                }
+            });
 
-                        let me_closed = Rc::clone(&me);
-                        spawn(async move {
-                            if let Some(reason) = closed_rx.next().await {
-                                me_closed.channel.set(None);
-                                let mut s = me_closed.stats.get_untracked();
-                                s.state = "closed".into();
-                                s.error = Some(reason);
-                                me_closed.stats.set(s);
-                            }
-                        });
-                    }
-                    Ok(Err(err)) => {
-                        let mut s = me.stats.get_untracked();
-                        s.state = "error".into();
-                        s.error = Some(err);
-                        me.stats.set(s);
-                    }
-                    Err(err) => {
-                        let mut s = me.stats.get_untracked();
-                        s.state = "error".into();
-                        s.error = Some(err.to_string());
-                        me.stats.set(s);
+            spawn(async move {
+                if let Some(reason) = closed_rx.next().await {
+                    me_closed.channel.set(None);
+                    *me_closed.client.borrow_mut() = None;
+                    let final_end = close_reason_is_final(&reason);
+                    let mut s = me_closed.stats.get_untracked();
+                    s.state = "closed".into();
+                    s.error = Some(reason);
+                    me_closed.stats.set(s);
+                    if !final_end {
+                        me_closed.schedule_retry(Duration::from_millis(500));
                     }
                 }
             });
         });
     }
 
+    /// Rebuild the emulator before replaying a fresh attach snapshot so a
+    /// reattach never duplicates scrollback.
+    fn reset_for_attach(self: &Rc<Self>) {
+        let (cols, rows) = {
+            let emu = self.emu.borrow();
+            (emu.cols(), emu.rows())
+        };
+        let theme = self.theme.borrow().clone();
+        let cell = self.cell_px.get();
+        let mut emu = Emulator::new(cols.max(1), rows.max(1), SCROLLBACK);
+        emu.set_palette(theme.palette.clone());
+        emu.set_cell_size(cell.0, cell.1);
+        *self.emu.borrow_mut() = emu;
+        self.scroll_cache.borrow_mut().clear();
+        let mut spare = self.spare.borrow_mut();
+        self.slot_cache.borrow_mut().clear_into(&mut spare);
+        self.last_scroll.set(None);
+        self.prev_cursor_visible.set(false);
+        self.pending_full.set(true);
+        self.content_gen.set(self.content_gen.get().wrapping_add(1));
+        self.invalidate(true);
+    }
+
+    fn handle_attach_error(self: &Rc<Self>, err: String) {
+        let kind = yard_hc::error_kind(&err);
+        let permanent = matches!(
+            kind.as_deref(),
+            Some("finished" | "not_found" | "machine_unknown")
+        );
+        if permanent {
+            self.ended.set(true);
+        }
+        let can_retry = !permanent && self.address.borrow().is_some();
+        let mut s = self.stats.get_untracked();
+        s.error = Some(err);
+        s.state = if can_retry { "connecting".into() } else { "error".into() };
+        self.stats.set(s);
+        if can_retry {
+            let attempt = self.retry_attempt.get().saturating_add(1);
+            self.retry_attempt.set(attempt);
+            let ms = match attempt {
+                1 => 800,
+                2 => 1500,
+                3 => 3000,
+                _ => 5000,
+            };
+            self.schedule_retry(Duration::from_millis(ms));
+        }
+    }
+
+    fn schedule_retry(self: &Rc<Self>, delay: Duration) {
+        if self.stopped.get()
+            || self.ended.get()
+            || self.close_requested.get()
+            || self.starting.get()
+            || self.channel.get().is_some()
+            || self.address.borrow().is_none()
+        {
+            return;
+        }
+        let my_gen = self.retry_gen.get().wrapping_add(1);
+        self.retry_gen.set(my_gen);
+        let me = Rc::clone(self);
+        self.owner.run(|| {
+            spawn(async move {
+                timer(delay).await;
+                if me.retry_gen.get() != my_gen
+                    || me.stopped.get()
+                    || me.ended.get()
+                    || me.close_requested.get()
+                    || me.starting.get()
+                    || me.channel.get().is_some()
+                {
+                    return;
+                }
+                me.retry_attach_now();
+            });
+        });
+    }
+
+    /// Reattach to this session's existing address when the core connection or
+    /// remote machine is available again.
+    pub fn retry_attach_now(self: &Rc<Self>) {
+        if self.stopped.get()
+            || self.ended.get()
+            || self.close_requested.get()
+            || self.starting.get()
+            || self.channel.get().is_some()
+        {
+            return;
+        }
+        let Some(addr) = self.address.borrow().clone() else {
+            return;
+        };
+        let Some(client) = hc_hub().client() else {
+            self.schedule_retry(Duration::from_millis(1000));
+            return;
+        };
+        if let Some((machine, _)) = addr.split_once('/') {
+            let machines = hc_hub().state.get_untracked().machines;
+            let state = machines
+                .iter()
+                .find(|m| m.get("name").and_then(Value::as_str) == Some(machine))
+                .and_then(|m| m.get("state").and_then(Value::as_str));
+            if matches!(state, Some("unreachable" | "needs_login")) {
+                self.schedule_retry(Duration::from_secs(5));
+                return;
+            }
+        }
+        self.attach_to_address(client, addr);
+    }
+
+    pub fn on_hub_connected(self: &Rc<Self>) {
+        if self.stopped.get() || self.close_requested.get() {
+            return;
+        }
+        if self.pending_start.borrow().is_some() {
+            self.retry_if_waiting();
+            return;
+        }
+        if self.ended.get() || self.starting.get() || self.channel.get().is_some() {
+            return;
+        }
+        if self.address.borrow().is_some() {
+            self.retry_attach_now();
+        }
+    }
+
+    pub fn retry_if_address_live(self: &Rc<Self>, live: &HashSet<String>) {
+        if self.stopped.get()
+            || self.ended.get()
+            || self.close_requested.get()
+            || self.starting.get()
+            || self.channel.get().is_some()
+        {
+            return;
+        }
+        let Some(addr) = self.address.borrow().clone() else {
+            return;
+        };
+        if live.contains(&addr) {
+            self.retry_attach_now();
+        }
+    }
+
     /// Pure IO teardown with zero reactive signal access (safe inside `Drop`).
-    fn stop_io(&self) {
+    /// `kill_owned` is true only for an explicit tab close; app exit detaches.
+    fn teardown(&self, kill_owned: bool) {
+        if kill_owned {
+            self.close_requested.set(true);
+        }
         self.stopped.set(true);
         self.starting.set(false);
+        self.retry_gen.set(self.retry_gen.get().wrapping_add(1));
         self.pending_start.borrow_mut().take();
         let ch = self.channel.take();
         let addr = self.address.borrow_mut().take();
         let owned = self.owned.get();
         let client = self.client.borrow_mut().take();
         if let Some(client) = client {
+            let kill = kill_owned && owned && addr.is_some();
             std::thread::spawn(move || {
                 if let Some(ch) = ch {
                     client.close_stream(ch);
                 }
-                if owned && let Some(addr) = addr {
+                if kill && let Some(addr) = addr {
                     let _ = client.terminal_kill(&addr);
                 }
             });
@@ -1673,7 +1981,9 @@ impl LiveTerm {
 
 impl Drop for LiveTerm {
     fn drop(&mut self) {
-        self.stop_io();
+        // App exit / hub teardown must never kill terminals: like herdr-app,
+        // closing Yard only detaches, and the core keeps them running.
+        self.teardown(false);
     }
 }
 
@@ -1728,6 +2038,17 @@ thread_local! {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    #[test]
+    fn stream_close_reasons_distinguish_final_exits_from_recoverable_loss() {
+        assert!(close_reason_is_final("closed:exited"));
+        assert!(close_reason_is_final("closed:killed"));
+        assert!(close_reason_is_final("closed:finished"));
+        assert!(!close_reason_is_final("closed:lost"));
+        assert!(!close_reason_is_final("closed:restarted"));
+        assert!(!close_reason_is_final("closed:server_stop"));
+        assert!(!close_reason_is_final("hc connection lost"));
+    }
 
     #[test]
     fn search_highlights_cover_current_and_other_matches() {

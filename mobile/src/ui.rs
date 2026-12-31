@@ -4,6 +4,7 @@
 pub mod compose;
 pub mod detail_drawer;
 pub mod drawer;
+pub mod icons;
 pub mod tab_bar;
 pub mod toast;
 
@@ -494,6 +495,68 @@ pub fn action_pill(
         .active(|s| s.scale(0.94).opacity(0.88))
 }
 
+pub fn action_pill_icon(
+    state: &AppState,
+    label: impl Into<String>,
+    icon_name: icons::IconName,
+    trailing: bool,
+    tone: PillTone,
+    compact: bool,
+    active: bool,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let label: String = label.into();
+    let st_style = state.clone();
+    let st_text = state.clone();
+    let st_icon = state.clone();
+    let height = if compact { 28.0 } else { 32.0 };
+    let px_h = if compact { 10.0 } else { 13.0 };
+    let font_size = if compact { 12.0 } else { 12.5 };
+    let icon_size = if compact { 12.5 } else { 13.5 };
+
+    let icon_el = icons::icon(icon_name, icon_size, move || {
+        let p = st_icon.palette.get();
+        pill_tone_colors(&p, tone, active).2
+    });
+    let text_el = text(label.clone())
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(font_size))
+        .text_color(move || {
+            let p = st_text.palette.get();
+            pill_tone_colors(&p, tone, active).2
+        });
+
+    let mut root = view()
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .h(px(height))
+        .pl(px(px_h))
+        .pr(px(px_h))
+        .rounded_full()
+        .border_1()
+        .style_with(move |s| {
+            let p = st_style.palette.get();
+            let (bg, border, _) = pill_tone_colors(&p, tone, active);
+            s.bg(bg).border_color(border)
+        });
+    root = if trailing {
+        root.child(text_el).child(icon_el)
+    } else {
+        root.child(icon_el).child(text_el)
+    };
+    let mode = state.motion_mode;
+    root.on_press(move || on_press())
+        .transition()
+        .duration(move || scaled_ms(mode.get(), HOVER_MS))
+        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+        .active(|s| s.scale(0.94).opacity(0.88))
+}
+
 fn pill_tone_colors(p: &Palette, tone: PillTone, active: bool) -> (Hsla, Hsla, Hsla) {
     match tone {
         PillTone::Primary => (
@@ -695,11 +758,9 @@ pub fn bottom_sheet_sized(
                                 s.bg(bg).border_color(p.glass_border)
                             })
                             .on_press(move || close_press())
-                            .child(
-                                text("×")
-                                    .text_size(px(15.0))
-                                    .text_color(move || st_close_active.palette.get().fg_secondary),
-                            ),
+                            .child(icons::icon(icons::IconName::Close, 15.0, move || {
+                                st_close_active.palette.get().fg_secondary
+                            })),
                         state,
                         0.9,
                         1.0,
@@ -763,6 +824,143 @@ pub fn bottom_sheet_sized(
         .child(panel)
 }
 
+/// A centered confirmation dialog with a fading scrim and spring pop-in.
+/// `progress` is animated by the caller's effect (0 closed … 1 open).
+pub fn confirm_dialog(
+    state: &AppState,
+    open: Signal<bool>,
+    progress: AnimatedValue,
+    title: &'static str,
+    message: impl Into<String>,
+    confirm_label: &'static str,
+    cancel_label: &'static str,
+    confirm_tone: PillTone,
+    on_confirm: impl Fn() + 'static,
+) -> View {
+    let message: String = message.into();
+    let st_scrim = state.clone();
+    let st_blur = state.clone();
+    let st_badge_bg = state.clone();
+    let st_badge_text = state.clone();
+    let st_title = state.clone();
+    let st_msg = state.clone();
+
+    let scrim = view()
+        .absolute()
+        .inset_0()
+        .bg(move || st_scrim.palette.get().scrim)
+        .bind_opacity(&progress)
+        .style_with(move |s| {
+            let blur = st_blur.glass_blur_px.get();
+            if open.get() && blur > 0.0 {
+                let raduis = (blur * 0.28).round().max(2.0);
+                s.backdrop_blur(px(raduis))
+            } else {
+                s
+            }
+        })
+        .on_press(move || open.set(false));
+
+    let badge = view()
+        .w(px(34.0))
+        .h(px(34.0))
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .border_1()
+        .style_with(move |s| {
+            let p = st_badge_bg.palette.get();
+            s.bg(with_alpha(p.error, 0.14))
+                .border_color(with_alpha(p.error, 0.36))
+        })
+        .child(icons::icon(icons::IconName::Alert, 17.0, move || {
+            st_badge_text.palette.get().error
+        }));
+
+    let confirm_press = move || {
+        open.set(false);
+        on_confirm();
+    };
+
+    let panel_content = view()
+        .p(px(18.0))
+        .gap(px(14.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(badge)
+                .child(
+                    view().flex_1().child(
+                        text(title)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(16.0))
+                            .text_color(move || st_title.palette.get().foreground),
+                    ),
+                ),
+        )
+        .child(
+            text(message)
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+                .text_color(move || st_msg.palette.get().fg_secondary),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(view().flex_1().child(action_pill(
+                    state,
+                    cancel_label,
+                    PillTone::Neutral,
+                    false,
+                    false,
+                    move || open.set(false),
+                )))
+                .child(view().flex_1().child(action_pill(
+                    state,
+                    confirm_label,
+                    confirm_tone,
+                    false,
+                    false,
+                    confirm_press,
+                ))),
+        );
+
+    let panel = view()
+        .w(relative(0.86))
+        .max_w(px(360.0))
+        .bind_opacity(&progress)
+        .bind_scale(&progress.interpolate(&[0.0, 1.0], &[0.92, 1.0]))
+        .bind_translate_y(&progress.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
+        .child(
+            glass_surface(
+                state,
+                GlassOpts::new(radius::CARD).strong(),
+                panel_content,
+            ),
+        );
+
+    view()
+        .absolute()
+        .inset_0()
+        .z_index(70)
+        .items_center()
+        .justify_center()
+        .pointer_events(move || {
+            if open.get() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(scrim)
+        .child(panel)
+}
+
 fn st_pointer_open(_st: &AppState, open: Signal<bool>) -> bool {
     open.get()
 }
@@ -780,6 +978,9 @@ pub fn overlay_open(state: &AppState) -> bool {
         || state.add_host_open.get()
         || state.new_session_open.get()
         || state.settings_open.get()
+        || state.regen_key_confirm_open.get()
+        || state.model_switch_open.get()
+        || state.context_sheet_open.get()
         || state.commit_open.get()
 }
 

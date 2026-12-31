@@ -374,6 +374,32 @@ impl TranscriptCursor {
     }
 }
 
+/// Latest observed context window usage parsed from an agent's transcript.
+///
+/// Reflects the active prompt/response size of the latest turn (not cumulative
+/// session billing totals). Older `yard-agent` binaries omit this field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ContextUsage {
+    #[serde(default)]
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<u64>,
+}
+
+impl ContextUsage {
+    /// Rounded percentage `0..=100` when `window_tokens` is known and non-zero.
+    pub fn percent(&self) -> Option<u8> {
+        let window = self.window_tokens.filter(|&w| w > 0)?;
+        let pct = (u128::from(self.used_tokens) * 100 + u128::from(window) / 2)
+            / u128::from(window);
+        Some(pct.min(100) as u8)
+    }
+}
+
 /// Result of an incremental transcript tail. `truncated_reset` is true when the
 /// file was truncated or rotated and `items` restarts from the beginning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -386,6 +412,8 @@ pub struct TranscriptTailResult {
     pub truncated_reset: bool,
     #[serde(default)]
     pub source: TranscriptSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
 }
 
 /// Line-delimited JSON request envelope sent to `yard-agent` over stdio.
@@ -722,6 +750,12 @@ mod tests {
                 cursor: TranscriptCursor::new("/tmp/s.jsonl"),
                 truncated_reset: false,
                 source: TranscriptSource::Claude,
+                context_usage: Some(ContextUsage {
+                    used_tokens: 84_000,
+                    window_tokens: Some(200_000),
+                    model: Some("claude-sonnet-4-5".into()),
+                    ts_ms: Some(1_700_000_000_000),
+                }),
             }),
         ];
         for (idx, resp) in responses.into_iter().enumerate() {
@@ -776,5 +810,32 @@ mod tests {
         assert!(wire.contains("\"op\":\"transcript_tail\""));
         let back: AgentEnvelope = serde_json::from_str(&wire).unwrap();
         assert_eq!(back, req);
+
+        // Older yard-agent replies omit `context_usage`; verify lenient decode and percent math.
+        let legacy: TranscriptTailResult =
+            serde_json::from_str(r#"{"items":[],"cursor":{"path":"/tmp/a.jsonl"}}"#)
+                .expect("legacy transcript tail");
+        assert!(legacy.context_usage.is_none());
+        let usage = ContextUsage {
+            used_tokens: 84_000,
+            window_tokens: Some(200_000),
+            model: None,
+            ts_ms: None,
+        };
+        assert_eq!(usage.percent(), Some(42));
+        let unknown_window = ContextUsage {
+            used_tokens: 84_000,
+            window_tokens: None,
+            model: None,
+            ts_ms: None,
+        };
+        assert_eq!(unknown_window.percent(), None);
+        let capped = ContextUsage {
+            used_tokens: 250_000,
+            window_tokens: Some(200_000),
+            model: None,
+            ts_ms: None,
+        };
+        assert_eq!(capped.percent(), Some(100));
     }
 }

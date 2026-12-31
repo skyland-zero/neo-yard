@@ -232,18 +232,11 @@ pub fn badge_color_for_badge(badge: &str) -> &'static str {
     COLORS[(sum as usize) % COLORS.len()]
 }
 
-fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn format_epoch_age(ms: Option<u64>) -> String {
     let Some(ms) = ms else {
         return "now".to_owned();
     };
-    let age_s = now_epoch_ms().saturating_sub(ms) / 1000;
+    let age_s = crate::models::now_epoch_ms().saturating_sub(ms) / 1000;
     if age_s < 60 {
         "now".to_owned()
     } else if age_s < 3600 {
@@ -258,6 +251,42 @@ fn format_epoch_age(ms: Option<u64>) -> String {
 /// Stable session id for a live remote terminal.
 pub fn live_session_id(host_id: &str, address: &str) -> String {
     format!("live:{host_id}:{address}")
+}
+
+/// Whether a live core terminal belongs in the mobile session list.
+///
+/// Mirrors herdr-app: parked/closed terminals are not shown. A terminal placed
+/// in a herdr-app tab carries a non-empty `herdr.space` label; an explicitly
+/// empty `herdr.space` is a parked terminal. Terminals created by Neo Yard
+/// desktop keep `neo-yard.session` + `keep=true`; old keep=false leftovers are
+/// treated as closed. Mobile-created sessions (`neo-yard.source=mobile`) stay
+/// visible regardless of their keep option. Unknown terminals without any
+/// owner label are only shown when they are kept.
+pub fn terminal_is_visible(record: &serde_json::Value) -> bool {
+    let keep = record["keep"].as_bool().unwrap_or(true);
+    let labels = &record["labels"];
+    if let Some(space) = labels.get("herdr.space") {
+        if space.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return true;
+        }
+        // Parked: herdr-app cleared herdr.space when the pane was taken away.
+        return false;
+    }
+    if labels
+        .get("neo-yard.source")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("mobile"))
+    {
+        return true;
+    }
+    if labels
+        .get("neo-yard.session")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return keep;
+    }
+    keep
 }
 
 /// Convert one `hc terminal.list` terminal record into a live `AgentSession`.
@@ -277,6 +306,9 @@ pub fn map_hc_terminal_record(
         .to_owned();
     let state = record["state"].as_str().unwrap_or("live");
     if matches!(state, "finished" | "exited" | "dead") {
+        return None;
+    }
+    if !terminal_is_visible(record) {
         return None;
     }
 
@@ -359,8 +391,18 @@ pub fn map_hc_terminal_record(
         project_badge_from_cwd(&cwd)
     };
     let badge_color = badge_color_for_badge(&badge).to_owned();
-    let updated_at =
-        format_epoch_age(record["status_ms"].as_u64().or_else(|| agent_since(record)));
+    let last_activity_ms = [
+        record["status_ms"].as_u64(),
+        record["created_ms"].as_u64(),
+        record["finished_ms"].as_u64(),
+        agent_since(record),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|&ms| ms > 0)
+    .max()
+    .unwrap_or_else(crate::models::now_epoch_ms);
+    let updated_at = format_epoch_age(Some(last_activity_ms));
 
     Some(AgentSession {
         id: live_session_id(host_id, &address),
@@ -372,6 +414,7 @@ pub fn map_hc_terminal_record(
         status,
         summary,
         updated_at,
+        last_activity_ms,
         pinned,
         progress,
         blocked_prompt,
@@ -390,6 +433,7 @@ pub fn map_hc_terminal_record(
         app_hint,
         pid_hint,
         transcript_checked: false,
+        context_usage: None,
     })
 }
 
@@ -430,6 +474,7 @@ pub fn merge_live_sessions(
             fresh.transcript_path = old.transcript_path;
             fresh.transcript_cursor = old.transcript_cursor;
             fresh.transcript_checked = old.transcript_checked;
+            fresh.context_usage = old.context_usage;
         }
         fresh.machine_name = machine_name.to_owned();
         out.push(fresh);
@@ -572,12 +617,30 @@ pub fn terminal_lines_from_text(text: &str) -> Vec<TermLine> {
         }
     }
     let start = compact.len().saturating_sub(400);
-    compact[start..]
+    let visible = &compact[start..];
+    // Full-screen TUIs running in a tall headless buffer (for example
+    // OpenCode in a 200-column screen) center their UI with a wide common
+    // left margin. Strip that shared margin (only when it is large enough to
+    // be a TUI frame) so the phone viewport starts on the actual content
+    // instead of showing a blank left band.
+    let common_indent = visible
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
+        .min()
+        .unwrap_or(0);
+    let dedent = common_indent >= 8;
+    visible
         .iter()
         .map(|&trimmed| {
-            let tone = classify_terminal_line(trimmed);
+            let text = if dedent && trimmed.len() >= common_indent {
+                &trimmed[common_indent..]
+            } else {
+                trimmed
+            };
+            let tone = classify_terminal_line(text);
             TermLine {
-                text: trimmed.to_owned(),
+                text: text.to_owned(),
                 tone,
             }
         })
@@ -799,6 +862,32 @@ mod tests {
     }
 
     #[test]
+    fn closed_and_parked_terminals_are_filtered_out() {
+        let list = serde_json::json!({
+            "terminals": [
+                { "address": "t1", "state": "live", "keep": false, "labels": { "herdr.space": "", "herdr.tab": "" } },
+                { "address": "t2", "state": "live", "keep": false, "labels": { "neo-yard.session": "sess-1", "title": "sess-1" } },
+                { "address": "t3", "state": "live", "keep": true, "labels": { "neo-yard.session": "sess-1", "title": "sess-1" }, "created_ms": 1_700_000_000_000u64 },
+                { "address": "t4", "state": "live", "keep": false, "labels": { "neo-yard.source": "mobile" } },
+                { "address": "t5", "state": "live", "keep": false, "labels": { "herdr.space": "sp1", "herdr.tab": "tb1" } },
+                { "address": "t6", "state": "live", "keep": false, "labels": {} },
+                { "address": "t7", "state": "finished", "keep": true, "labels": { "herdr.space": "sp1" } }
+            ]
+        });
+        let sessions = map_hc_terminal_list("vps", "VPS", &list);
+        let addresses: Vec<&str> = sessions
+            .iter()
+            .filter_map(|s| s.terminal_address.as_deref())
+            .collect();
+        assert_eq!(addresses, vec!["t3", "t4", "t5"]);
+        let t3 = sessions
+            .iter()
+            .find(|s| s.terminal_address.as_deref() == Some("t3"))
+            .unwrap();
+        assert_eq!(t3.last_activity_ms, 1_700_000_000_000);
+    }
+
+    #[test]
     fn transcript_items_convert_for_every_kind() {
         use yard_core::{ChatItem as CoreItem, ChatItemKind, ToolStatus as CoreToolStatus};
 
@@ -953,6 +1042,17 @@ mod tests {
         assert_eq!(lines[2].tone, TermTone::Green);
 
         assert!(terminal_lines_from_text("\n   \r\n\t\n").is_empty());
+
+        // Centered wide TUI frames drop their shared left margin; a small
+        // intentional indentation (below 8 columns) is preserved.
+        let centered = "\n          Search models\n          Big Pickle\n\n          Build · dsf4.1\n";
+        let centered_lines = terminal_lines_from_text(centered);
+        let texts: Vec<&str> = centered_lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["Search models", "Big Pickle", "", "Build · dsf4.1"]);
+        let indented = "  one\n    two\n";
+        let indented_lines = terminal_lines_from_text(indented);
+        assert_eq!(indented_lines[0].text, "  one");
+        assert_eq!(indented_lines[1].text, "    two");
     }
 
     #[test]

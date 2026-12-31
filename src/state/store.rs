@@ -35,6 +35,131 @@ use crate::state::types::*;
 const MAX_CLOSED_TABS: usize = 20;
 const MAX_NAV_HISTORY: usize = 60;
 
+fn build_session_snapshot(
+    projs: Vec<Project>,
+    active_pid: String,
+    expanded: Vec<String>,
+    cur_tabs: Vec<TabItem>,
+    cur_active: Option<TabItem>,
+    split_dir: SplitDir,
+    split_ratio: f32,
+    cur_groups: Vec<PaneGroup>,
+    cur_active_gid: String,
+) -> PersistedSession {
+    let terminal_tabs: Vec<SessionTerminalTab> = cur_tabs
+        .iter()
+        .filter(|t| t.kind == TabKind::Terminal)
+        .filter_map(|t| {
+            t.hc_address
+                .as_ref()
+                .filter(|a| !a.trim().is_empty())
+                .map(|addr| SessionTerminalTab {
+                    project_id: t.project_id.clone(),
+                    hc_address: addr.clone(),
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                    named: t.named,
+                })
+        })
+        .collect();
+    let active_terminal = cur_active
+        .as_ref()
+        .filter(|t| t.kind == TabKind::Terminal)
+        .and_then(|t| t.hc_address.clone());
+    let session_tabs: Vec<persist::SessionTab> = cur_tabs
+        .iter()
+        .filter_map(|t| match t.kind {
+            TabKind::Terminal => t
+                .hc_address
+                .as_ref()
+                .filter(|a| !a.trim().is_empty())
+                .map(|addr| persist::SessionTab {
+                    id: t.id.clone(),
+                    project_id: t.project_id.clone(),
+                    kind: "terminal".into(),
+                    hc_address: Some(addr.clone()),
+                    path: None,
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                    named: t.named,
+                }),
+            TabKind::Editor => t.path.as_ref().map(|p| persist::SessionTab {
+                id: t.id.clone(),
+                project_id: t.project_id.clone(),
+                kind: "editor".into(),
+                hc_address: None,
+                path: Some(p.clone()),
+                title: t.title.clone(),
+                pinned: t.pinned,
+                named: t.named,
+            }),
+            _ => None,
+        })
+        .collect();
+    let saved_ids: HashSet<&str> = session_tabs.iter().map(|t| t.id.as_str()).collect();
+    let session_groups: Vec<persist::SessionGroup> = cur_groups
+        .iter()
+        .filter_map(|g| {
+            let tab_ids: Vec<String> = g
+                .tab_ids
+                .iter()
+                .filter(|id| saved_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            if tab_ids.is_empty() {
+                return None;
+            }
+            let active_tab_id = if tab_ids.contains(&g.active_tab_id) {
+                g.active_tab_id.clone()
+            } else {
+                tab_ids[0].clone()
+            };
+            Some(persist::SessionGroup {
+                id: g.id.clone(),
+                tab_ids,
+                active_tab_id,
+            })
+        })
+        .collect();
+    PersistedSession {
+        version: 1,
+        projects: projs
+            .into_iter()
+            .map(|p| SessionProject {
+                id: p.id,
+                name: p.name,
+                code: p.code,
+                accent: p.accent,
+                host_id: p.host_id,
+                cwd: p.cwd,
+            })
+            .collect(),
+        active_project_id: Some(active_pid),
+        expanded_dirs: expanded,
+        open_files: cur_tabs
+            .iter()
+            .filter(|t| t.kind == TabKind::Editor && t.path.is_some())
+            .map(|t| SessionOpenFile {
+                path: t.path.clone().unwrap_or_default(),
+                project_id: t.project_id.clone(),
+                pinned: t.pinned,
+                named: t.named,
+                custom_title: if t.named { Some(t.title.clone()) } else { None },
+            })
+            .collect(),
+        active_file_path: cur_active
+            .filter(|t| t.kind == TabKind::Editor)
+            .and_then(|t| t.path),
+        split_dir,
+        split_ratio,
+        terminal_tabs,
+        active_terminal,
+        tabs: session_tabs,
+        groups: session_groups,
+        active_group_id: Some(cur_active_gid),
+    }
+}
+
 thread_local! {
     /// Non-reactive per-tab text buffer cache so keystrokes never mutate `Signal<Vec<TabItem>>`
     /// and never cascade into `agents`, the tab strip, persistence, or the file watcher.
@@ -1566,14 +1691,45 @@ impl AppState {
         });
 
         // Once herdr-core reports its live terminals, drop restored tabs whose
-        // local session ended while Yard was closed (remote addresses may
-        // belong to a machine that is still reconnecting — keep those).
+        // session ended while Yard was closed. Remote tabs are checked only
+        // after their machine is connected (a still-connecting or unreachable
+        // machine keeps its tabs so they can reattach when it comes back).
         if !restored_links.is_empty() {
             let st = *self;
             let links = restored_links;
             spawn(async move {
                 for _ in 0..200 {
                     if hc_hub().state.get_untracked().connected {
+                        break;
+                    }
+                    timer(Duration::from_millis(100)).await;
+                }
+                // Give machines referenced by restored remote tabs a moment to
+                // finish dialing so a live remote terminal is not mistaken gone.
+                for _ in 0..100 {
+                    let snap = hc_hub().state.get_untracked();
+                    if !snap.connected {
+                        break;
+                    }
+                    let machines: HashMap<String, String> = snap
+                        .machines
+                        .iter()
+                        .filter_map(|m| {
+                            Some((
+                                m.get("name").and_then(|v| v.as_str())?.to_owned(),
+                                m.get("state")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            ))
+                        })
+                        .collect();
+                    let still_connecting = links.iter().any(|(_, addr)| {
+                        addr.split_once('/').is_some_and(|(machine, _)| {
+                            machines.get(machine).is_some_and(|s| s == "connecting")
+                        })
+                    });
+                    if !still_connecting {
                         break;
                     }
                     timer(Duration::from_millis(100)).await;
@@ -1589,8 +1745,52 @@ impl AppState {
                                 .map(str::to_owned)
                         })
                         .collect();
+                    let machine_states: HashMap<String, String> = snap
+                        .machines
+                        .iter()
+                        .filter_map(|m| {
+                            Some((
+                                m.get("name").and_then(|v| v.as_str())?.to_owned(),
+                                m.get("state")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            ))
+                        })
+                        .collect();
+                    let client = hc_hub().client();
                     for (tid, addr) in &links {
-                        if addr.contains('/') || live.contains(addr) {
+                        if live.contains(addr) {
+                            continue;
+                        }
+                        let gone = match addr.split_once('/') {
+                            Some((machine, _)) => {
+                                if !machine_states
+                                    .get(machine)
+                                    .is_some_and(|s| s == "connected")
+                                {
+                                    false
+                                } else if let Some(client) = client.as_ref() {
+                                    let c = std::sync::Arc::clone(client);
+                                    let a = addr.clone();
+                                    match blocking(move || c.terminal_get(&a)).await {
+                                        Ok(Ok(rec)) => rec
+                                            .get("state")
+                                            .and_then(|v| v.as_str())
+                                            .is_some_and(|s| s == "finished"),
+                                        Ok(Err(err)) => matches!(
+                                            yard_hc::error_kind(&err).as_deref(),
+                                            Some("not_found" | "finished")
+                                        ),
+                                        Err(_) => false,
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            None => true,
+                        };
+                        if !gone {
                             continue;
                         }
                         if let Some(gid) = st
@@ -1691,127 +1891,17 @@ impl AppState {
 
         let ses_gen = Rc::new(std::cell::Cell::new(0u64));
         effect(move || {
-            let projs = st.projects.get();
-            let active_pid = st.active_project_id.get();
-            let expanded: Vec<String> = st.expanded_dirs.get().into_iter().collect();
-            let cur_tabs = st.tabs.get();
-            let cur_active = st.active_tab.get();
-            let split_dir = st.split_dir.get();
-            let split_ratio = st.resize.split_ratio.get();
-            let terminal_tabs: Vec<SessionTerminalTab> = cur_tabs
-                .iter()
-                .filter(|t| t.kind == TabKind::Terminal)
-                .filter_map(|t| {
-                    t.hc_address
-                        .as_ref()
-                        .filter(|a| !a.trim().is_empty())
-                        .map(|addr| SessionTerminalTab {
-                            project_id: t.project_id.clone(),
-                            hc_address: addr.clone(),
-                            title: t.title.clone(),
-                            pinned: t.pinned,
-                            named: t.named,
-                        })
-                })
-                .collect();
-            let active_terminal = cur_active
-                .as_ref()
-                .filter(|t| t.kind == TabKind::Terminal)
-                .and_then(|t| t.hc_address.clone());
-            let cur_groups = st.groups.get();
-            let cur_active_gid = st.active_group_id.get();
-            let session_tabs: Vec<persist::SessionTab> = cur_tabs
-                .iter()
-                .filter_map(|t| match t.kind {
-                    TabKind::Terminal => t
-                        .hc_address
-                        .as_ref()
-                        .filter(|a| !a.trim().is_empty())
-                        .map(|addr| persist::SessionTab {
-                            id: t.id.clone(),
-                            project_id: t.project_id.clone(),
-                            kind: "terminal".into(),
-                            hc_address: Some(addr.clone()),
-                            path: None,
-                            title: t.title.clone(),
-                            pinned: t.pinned,
-                            named: t.named,
-                        }),
-                    TabKind::Editor => t.path.as_ref().map(|p| persist::SessionTab {
-                        id: t.id.clone(),
-                        project_id: t.project_id.clone(),
-                        kind: "editor".into(),
-                        hc_address: None,
-                        path: Some(p.clone()),
-                        title: t.title.clone(),
-                        pinned: t.pinned,
-                        named: t.named,
-                    }),
-                    _ => None,
-                })
-                .collect();
-            let saved_ids: HashSet<&str> = session_tabs.iter().map(|t| t.id.as_str()).collect();
-            let session_groups: Vec<persist::SessionGroup> = cur_groups
-                .iter()
-                .filter_map(|g| {
-                    let tab_ids: Vec<String> = g
-                        .tab_ids
-                        .iter()
-                        .filter(|id| saved_ids.contains(id.as_str()))
-                        .cloned()
-                        .collect();
-                    if tab_ids.is_empty() {
-                        return None;
-                    }
-                    let active_tab_id = if tab_ids.contains(&g.active_tab_id) {
-                        g.active_tab_id.clone()
-                    } else {
-                        tab_ids[0].clone()
-                    };
-                    Some(persist::SessionGroup {
-                        id: g.id.clone(),
-                        tab_ids,
-                        active_tab_id,
-                    })
-                })
-                .collect();
-            let snap = PersistedSession {
-                version: 1,
-                projects: projs
-                    .into_iter()
-                    .map(|p| SessionProject {
-                        id: p.id,
-                        name: p.name,
-                        code: p.code,
-                        accent: p.accent,
-                        host_id: p.host_id,
-                        cwd: p.cwd,
-                    })
-                    .collect(),
-                active_project_id: Some(active_pid),
-                expanded_dirs: expanded,
-                open_files: cur_tabs
-                    .into_iter()
-                    .filter(|t| t.kind == TabKind::Editor && t.path.is_some())
-                    .map(|t| SessionOpenFile {
-                        path: t.path.unwrap(),
-                        project_id: t.project_id,
-                        pinned: t.pinned,
-                        named: t.named,
-                        custom_title: if t.named { Some(t.title) } else { None },
-                    })
-                    .collect(),
-                active_file_path: cur_active
-                    .filter(|t| t.kind == TabKind::Editor)
-                    .and_then(|t| t.path),
-                split_dir,
-                split_ratio,
-                terminal_tabs,
-                active_terminal,
-                tabs: session_tabs,
-                groups: session_groups,
-                active_group_id: Some(cur_active_gid),
-            };
+            let snap = build_session_snapshot(
+                st.projects.get(),
+                st.active_project_id.get(),
+                st.expanded_dirs.get().into_iter().collect(),
+                st.tabs.get(),
+                st.active_tab.get(),
+                st.split_dir.get(),
+                st.resize.split_ratio.get(),
+                st.groups.get(),
+                st.active_group_id.get(),
+            );
             let g = ses_gen.get().wrapping_add(1);
             ses_gen.set(g);
             let sg = ses_gen.clone();
@@ -1822,6 +1912,23 @@ impl AppState {
                 }
             });
         });
+    }
+
+    /// Writes the current session synchronously (used as soon as a terminal
+    /// binds its `hc_address`, so a quick close cannot lose the restored tab).
+    pub fn save_session_now(&self) {
+        let snap = build_session_snapshot(
+            self.projects.get_untracked(),
+            self.active_project_id.get_untracked(),
+            self.expanded_dirs.get_untracked().into_iter().collect(),
+            self.tabs.get_untracked(),
+            self.active_tab.get_untracked(),
+            self.split_dir.get_untracked(),
+            self.resize.split_ratio.get_untracked(),
+            self.groups.get_untracked(),
+            self.active_group_id.get_untracked(),
+        );
+        let _ = persist::save_session(&snap);
     }
 
     pub fn start_file_sync_watcher(&self) {
@@ -2394,6 +2501,7 @@ impl AppState {
             }
             last_bound_seq.set(seq);
             spawn(async move {
+                let mut changed = false;
                 st.tabs.update(|list| {
                     if let Some(t) = list
                         .iter_mut()
@@ -2401,8 +2509,12 @@ impl AppState {
                         && t.hc_address.is_none()
                     {
                         t.hc_address = Some(address.clone());
+                        changed = true;
                     }
                 });
+                if changed {
+                    st.save_session_now();
+                }
             });
         });
 

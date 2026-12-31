@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use yard_core::{
-    ChatItem, ChatItemKind, ToolStatus, TranscriptCandidate, TranscriptCursor, TranscriptSource,
-    TranscriptTailResult,
+    ChatItem, ChatItemKind, ContextUsage, ToolStatus, TranscriptCandidate, TranscriptCursor,
+    TranscriptSource, TranscriptTailResult,
 };
 
 const MAX_READ_BYTES: usize = 1024 * 1024;
@@ -756,6 +756,144 @@ struct ToolMeta {
 struct ParseState {
     tools: HashMap<String, ToolMeta>,
     recent_codex_text: Vec<u64>,
+    latest_usage: Option<ContextUsage>,
+    last_model: Option<String>,
+}
+
+fn infer_context_window(model: Option<&str>) -> Option<u64> {
+    let lower = model?.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("claude") {
+        if lower.contains("[1m]") || lower.ends_with("-1m") || lower.contains(":1m") {
+            Some(1_000_000)
+        } else {
+            Some(200_000)
+        }
+    } else {
+        None
+    }
+}
+
+fn record_usage(state: &mut ParseState, usage: ContextUsage) {
+    if usage.used_tokens > 0 {
+        state.latest_usage = Some(usage);
+    }
+}
+
+fn json_u64(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn extract_claude_usage(value: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
+    let message = value.get("message")?;
+    let usage = message.get("usage")?;
+    let used_tokens = json_u64(usage, "input_tokens")
+        .saturating_add(json_u64(usage, "cache_creation_input_tokens"))
+        .saturating_add(json_u64(usage, "cache_read_input_tokens"))
+        .saturating_add(json_u64(usage, "output_tokens"));
+    if used_tokens == 0 {
+        return None;
+    }
+    let model = message
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let window_tokens = infer_context_window(model.as_deref());
+    Some(ContextUsage {
+        used_tokens,
+        window_tokens,
+        model,
+        ts_ms,
+    })
+}
+
+fn extract_codex_token_count(
+    payload: &Value,
+    fallback_model: Option<&str>,
+    ts_ms: Option<u64>,
+) -> Option<ContextUsage> {
+    let info = payload.get("info")?;
+    let last = info.get("last_token_usage")?;
+    let total = json_u64(last, "total_tokens");
+    // In Codex/OpenAI usage payloads `cached_input_tokens` is a subset of `input_tokens`.
+    let used_tokens = if total > 0 {
+        total
+    } else {
+        json_u64(last, "input_tokens").saturating_add(json_u64(last, "output_tokens"))
+    };
+    if used_tokens == 0 {
+        return None;
+    }
+    let window_tokens = info
+        .get("model_context_window")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    let model = fallback_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ContextUsage {
+        used_tokens,
+        window_tokens,
+        model,
+        ts_ms,
+    })
+}
+
+fn extract_pi_usage(msg: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
+    let usage = msg.get("usage")?;
+    let total = json_u64(usage, "totalTokens");
+    let used_tokens = if total > 0 {
+        total
+    } else {
+        json_u64(usage, "input")
+            .saturating_add(json_u64(usage, "cacheRead"))
+            .saturating_add(json_u64(usage, "cacheWrite"))
+            .saturating_add(json_u64(usage, "output"))
+    };
+    if used_tokens == 0 {
+        return None;
+    }
+    let model = msg
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let window_tokens = infer_context_window(model.as_deref());
+    Some(ContextUsage {
+        used_tokens,
+        window_tokens,
+        model,
+        ts_ms,
+    })
+}
+
+fn extract_opencode_usage(data: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
+    let tokens = data.get("tokens")?;
+    let cache = tokens.get("cache");
+    let used_tokens = json_u64(tokens, "input")
+        .saturating_add(json_u64(tokens, "output"))
+        .saturating_add(json_u64(tokens, "reasoning"))
+        .saturating_add(cache.map(|c| json_u64(c, "read")).unwrap_or(0))
+        .saturating_add(cache.map(|c| json_u64(c, "write")).unwrap_or(0));
+    if used_tokens == 0 {
+        return None;
+    }
+    let model = data
+        .get("modelID")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let window_tokens = infer_context_window(model.as_deref());
+    Some(ContextUsage {
+        used_tokens,
+        window_tokens,
+        model,
+        ts_ms,
+    })
 }
 
 impl ParseState {
@@ -1546,6 +1684,9 @@ fn parse_claude_assistant(
     seed: &str,
     ts_ms: Option<u64>,
 ) -> Vec<ItemDraft> {
+    if let Some(usage) = extract_claude_usage(value, ts_ms) {
+        record_usage(state, usage);
+    }
     let message = value.get("message");
     let base = message
         .and_then(|m| m.get("id"))
@@ -2512,6 +2653,14 @@ fn parse_codex_event(
                 },
             }]
         }
+        "token_count" => {
+            if let Some(usage) =
+                extract_codex_token_count(payload, state.last_model.as_deref(), ts_ms)
+            {
+                record_usage(state, usage);
+            }
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }
@@ -2567,7 +2716,17 @@ fn parse_codex_record(
 ) -> Vec<ItemDraft> {
     let record_type = value.get("type").and_then(Value::as_str).unwrap_or("");
     match record_type {
-        "session_meta" | "turn_context" => Vec::new(),
+        "session_meta" => Vec::new(),
+        "turn_context" => {
+            if let Some(model) = value
+                .pointer("/payload/model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                state.last_model = Some(model.to_owned());
+            }
+            Vec::new()
+        }
         "response_item" => {
             let payload = value.get("payload").unwrap_or(value);
             parse_codex_item(payload, state, seed, ts_ms)
@@ -2835,6 +2994,9 @@ fn parse_pi_record(
             }]
         }
         "assistant" => {
+            if let Some(usage) = extract_pi_usage(msg, msg_ts) {
+                record_usage(state, usage);
+            }
             let mut drafts = Vec::new();
             if let Some(parts) = msg.get("content").and_then(Value::as_array) {
                 for (idx, part) in parts.iter().enumerate() {
@@ -3310,9 +3472,10 @@ fn parse_opencode_messages_json(
     session_id: &str,
     rows: &[Value],
     after_seq: u64,
-) -> (Vec<ItemDraft>, u64) {
+) -> (Vec<ItemDraft>, u64, Option<ContextUsage>) {
     let mut drafts = Vec::new();
     let mut max_seq = after_seq;
+    let mut latest_usage = None;
 
     for row in rows {
         let seq = row.get("seq").and_then(Value::as_u64).unwrap_or(0);
@@ -3362,6 +3525,9 @@ fn parse_opencode_messages_json(
                 }
             }
             "assistant" => {
+                if let Some(usage) = extract_opencode_usage(data, ts_ms) {
+                    latest_usage = Some(usage);
+                }
                 if let Some(parts) = row.get("parts").and_then(Value::as_array) {
                     for part in parts {
                         let ordinal = part.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
@@ -3503,7 +3669,7 @@ fn parse_opencode_messages_json(
         }
     }
 
-    (drafts, max_seq)
+    (drafts, max_seq, latest_usage)
 }
 
 fn tail_opencode_db(
@@ -3553,7 +3719,8 @@ con.close()"#;
     )?;
     let rows: Vec<Value> = serde_json::from_str(&stdout)
         .map_err(|e| format!("opencode sqlite output parse failed: {e}"))?;
-    let (drafts, new_offset) = parse_opencode_messages_json(session_id, &rows, after_seq);
+    let (drafts, new_offset, context_usage) =
+        parse_opencode_messages_json(session_id, &rows, after_seq);
 
     let mut items = Vec::with_capacity(drafts.len());
     for draft in drafts {
@@ -3576,6 +3743,7 @@ con.close()"#;
         cursor: cur,
         truncated_reset: false,
         source: TranscriptSource::OpenCode,
+        context_usage,
     })
 }
 
@@ -3700,6 +3868,7 @@ pub fn tail_events(
         cursor: cur,
         truncated_reset,
         source,
+        context_usage: state.latest_usage,
     })
 }
 
@@ -4459,12 +4628,138 @@ mod tests {
             ]}),
             json!({"id":"m3","type":"idle","seq":6,"ts":1798645202000u64,"data":{"outcome":"completed"}}),
         ];
-        let (drafts, max_seq) = parse_opencode_messages_json("ses_123", &rows, 0);
+        let (drafts, max_seq, usage) = parse_opencode_messages_json("ses_123", &rows, 0);
         assert_eq!(max_seq, 6);
         assert_eq!(drafts.len(), 4);
+        assert!(usage.is_none());
         assert!(matches!(&drafts[0].kind, ChatItemKind::UserMessage { text, attachments } if text == "check status" && attachments == &vec!["a.rs".to_owned()]));
         assert!(matches!(&drafts[1].kind, ChatItemKind::Thought { text, duration_ms: Some(250) } if text == "checking"));
         assert!(matches!(&drafts[2].kind, ChatItemKind::AssistantText { markdown, .. } if markdown == "All green."));
         assert!(matches!(&drafts[3].kind, ChatItemKind::ToolCall { name, summary, output_preview: Some(out), status: ToolStatus::Done, .. } if name == "Bash" && summary == "ls -la" && out == "ok"));
+    }
+
+    #[test]
+    fn context_usage_extracted_for_claude_codex_pi_and_opencode() {
+        let dir = TempDir::new("context-usage");
+
+        // Claude Code: input + cache_creation + cache_read + output, inferred 200k window.
+        let claude = dir.write(
+            "claude.jsonl",
+            &format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-12-31T10:00:00Z",
+                    "message": {
+                        "id": "m1",
+                        "model": "claude-sonnet-4-5-20250929",
+                        "usage": {
+                            "input_tokens": 2000,
+                            "cache_creation_input_tokens": 12000,
+                            "cache_read_input_tokens": 68000,
+                            "output_tokens": 2000
+                        },
+                        "content": [{ "type": "text", "text": "Hi" }]
+                    }
+                }),
+                // Trailing record without usage must not erase latest_usage.
+                json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": "next" }
+                })
+            ),
+        );
+        let res = tail(&claude, None, 50);
+        let usage = res.context_usage.expect("claude usage");
+        assert_eq!(usage.used_tokens, 84_000);
+        assert_eq!(usage.window_tokens, Some(200_000));
+        assert_eq!(usage.percent(), Some(42));
+        assert_eq!(usage.model.as_deref(), Some("claude-sonnet-4-5-20250929"));
+
+        // Codex CLI: turn_context supplies model, token_count supplies last_token_usage + window.
+        let codex = dir.write(
+            "rollout-ctx.jsonl",
+            &format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "turn_context",
+                    "payload": { "model": "gpt-5.4" }
+                }),
+                json!({
+                    "type": "event_msg",
+                    "timestamp": "2026-12-31T10:01:00Z",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "last_token_usage": {
+                                "input_tokens": 48000,
+                                "cached_input_tokens": 40000,
+                                "output_tokens": 2000,
+                                "total_tokens": 50000
+                            },
+                            "model_context_window": 200000
+                        }
+                    }
+                })
+            ),
+        );
+        let res = tail(&codex, None, 50);
+        let usage = res.context_usage.expect("codex usage");
+        assert_eq!(usage.used_tokens, 50_000);
+        assert_eq!(usage.window_tokens, Some(200_000));
+        assert_eq!(usage.percent(), Some(25));
+        assert_eq!(usage.model.as_deref(), Some("gpt-5.4"));
+
+        // Pi: totalTokens + unknown window => percent() is None.
+        let pi = dir.write(
+            "pi.jsonl",
+            &format!(
+                "{}\n",
+                json!({
+                    "type": "message",
+                    "id": "p1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "openai/gpt-4o",
+                        "usage": {
+                            "input": 1000,
+                            "cacheRead": 5000,
+                            "cacheWrite": 0,
+                            "output": 500,
+                            "totalTokens": 6500
+                        },
+                        "content": [{ "type": "text", "text": "ok" }]
+                    }
+                })
+            ),
+        );
+        let res = tail(&pi, None, 50);
+        let usage = res.context_usage.expect("pi usage");
+        assert_eq!(usage.used_tokens, 6_500);
+        assert_eq!(usage.window_tokens, None);
+        assert_eq!(usage.percent(), None);
+
+        // OpenCode: assistant row data.tokens + modelID.
+        let rows = vec![json!({
+            "id": "m_oc",
+            "type": "assistant",
+            "seq": 1,
+            "ts": 1798645201000u64,
+            "data": {
+                "modelID": "claude-sonnet-4-5",
+                "tokens": {
+                    "input": 10000,
+                    "output": 1000,
+                    "reasoning": 500,
+                    "cache": { "read": 48500, "write": 0 }
+                }
+            },
+            "parts": []
+        })];
+        let (_, _, usage) = parse_opencode_messages_json("ses_oc", &rows, 0);
+        let usage = usage.expect("opencode usage");
+        assert_eq!(usage.used_tokens, 60_000);
+        assert_eq!(usage.window_tokens, Some(200_000));
+        assert_eq!(usage.percent(), Some(30));
     }
 }

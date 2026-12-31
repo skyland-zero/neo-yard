@@ -113,7 +113,7 @@
   - 常驻 **本机 SSH 公钥快捷卡**：展示 `ssh-ed25519 AAAAC3... yard@android` + 一键 `复制`。
   - 主机卡片：`devbox`、`server-vm`、`workstation`——显示连接状态点、`user@host:port`、`hc v0.1.23`（落后本机/上游时琥珀描边 + **`更新 hc`** 按钮）、`yard-agent v3`、活跃 Agent 数与延迟、`终端 / 重连` 按钮。
 - **「添加 SSH 主机」Bottom Sheet**（按你的要求对齐 Herdr 官方 App）：
-  1. **本机 SSH 公钥卡片（置顶）**：显示设备唯一生成的 Ed25519 公钥（私钥加密存于 Android Keystore，永不离开设备），提供 `复制公钥` 与 `重新生成`（二次确认）。附提示：`复制到目标主机的 ~/.ssh/authorized_keys`。
+  1. **本机 SSH 公钥卡片（置顶）**：显示设备唯一生成的 Ed25519 公钥（私钥加密存于 Android Keystore，永不离开设备），提供 `复制公钥`。附提示：`复制到目标主机的 ~/.ssh/authorized_keys`。`重新生成` 已移至「设置 → SSH 身份密钥」，且必须经过二次确认弹框，避免误换密钥导致已添加主机无法连接。
   2. **必填输入**：
      - `SSH 地址`（支持 IP、域名、Tailscale 地址，自动识别 `user@host:port` 粘贴快捷填充）
      - `端口`（数字键盘，默认 `22`）

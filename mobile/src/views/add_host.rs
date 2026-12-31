@@ -8,6 +8,7 @@ use crate::state::{AppState, apply_ssh_target_input};
 use crate::theme::{
     FONT_MONO, allow_box_shadows, radius, rgba_u8, with_alpha,
 };
+use crate::ui::icons::{IconName, icon_dyn};
 use crate::ui::{
     GlassFill, GlassOpts, PillTone, Tint, action_pill, bottom_sheet, box_shadow, glass_surface,
     press_fx,
@@ -27,7 +28,6 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let st_fp = state.clone();
     let storage_label = state.core_status.storage_label.clone();
     let st_copy = state.clone();
-    let st_regen = state.clone();
     let st_key_box = state.clone();
 
     let key_card = glass_surface(
@@ -51,7 +51,7 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                             .text_color(move || st_title.palette.get().foreground),
                     )
                     .child(
-                        text("复制到目标主机的 ~/.ssh/authorized_keys")
+                        text("复制到目标主机的 ~/.ssh/authorized_keys · 更换密钥请前往 设置 → SSH 身份密钥")
                             .text_size(px(11.5))
                             .text_color(move || st_sub.palette.get().fg_muted),
                     ),
@@ -81,16 +81,6 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                         false,
                         true,
                         move || st_copy.copy_pub_key(),
-                    )),
-                )
-                .child(
-                    view().flex_1().child(action_pill(
-                        state,
-                        "重新生成",
-                        PillTone::Neutral,
-                        false,
-                        false,
-                        move || st_regen.regenerate_pub_key(),
                     )),
                 ),
             )
@@ -249,17 +239,17 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                             .text_size(px(12.5))
                             .text_color(move || st_adv_label.palette.get().fg_secondary),
                     )
-                    .child(
-                        text(move || {
+                    .child(icon_dyn(
+                        move || {
                             if advanced_open.get() {
-                                "▾"
+                                IconName::ChevronDown
                             } else {
-                                "›"
+                                IconName::ChevronRight
                             }
-                        })
-                        .text_size(px(13.0))
-                        .text_color(move || st_adv_arrow.palette.get().fg_dim),
-                    ),
+                        },
+                        14.0,
+                        move || st_adv_arrow.palette.get().fg_dim,
+                    )),
                 state,
                 0.98,
                 0.9,
