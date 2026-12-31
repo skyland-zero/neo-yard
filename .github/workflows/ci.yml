@@ -83,15 +83,46 @@ jobs:
       - name: Run library unit tests
         run: cargo test --lib
 
+  mobile:
+    name: Mobile tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-mobile-linux
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: |
+            mobile
+            mobile/rust
+
+      - name: Run mobile unit tests
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path mobile/Cargo.toml
+          cargo test --manifest-path mobile/rust/Cargo.toml
+
   warm-release-caches:
     name: Warm Windows release caches
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
+      NSH_VERSION: "v0.12.0"
       ZIG_VERSION: "0.17.1"
     steps:
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - id: meta
+        run: echo "deps=$(python dev/cache_key.py)" >> "$GITHUB_OUTPUT"
 
       - id: ghostty-cache
         uses: actions/cache@v4
@@ -99,10 +130,20 @@ jobs:
           path: .ci-cache/ghostty-vt
           key: ghostty-vt-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('crates/vendor/ghostty-vt-sys/GHOSTTY.lock', 'crates/vendor/ghostty-vt-sys/build.rs') }}
 
-      - if: steps.ghostty-cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@stable
+      - id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/zig-out
+          key: tools-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('tools/build.zig', 'tools/**/*.zig', 'tools/common/*') }}
 
-      - uses: mlugg/setup-zig@v2
+      - id: runner-cache
+        uses: actions/cache@v4
+        with:
+          path: target/runner
+          key: release-windows-runner-v1-${{ env.NSH_VERSION }}-${{ steps.meta.outputs.deps }}
+
+      - if: steps.ghostty-cache.outputs.cache-hit != 'true' || steps.tools-cache.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
 
@@ -148,12 +189,6 @@ jobs:
           rm -f ghostty-build.jsonl
           ls -lh .ci-cache/ghostty-vt/
 
-      - id: tools-cache
-        uses: actions/cache@v4
-        with:
-          path: tools/zig-out
-          key: tools-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('tools/build.zig', 'tools/**/*.zig', 'tools/common/*') }}
-
       - name: Build native Windows tools (x86_64 baseline)
         if: steps.tools-cache.outputs.cache-hit != 'true'
         run: |
@@ -161,3 +196,89 @@ jobs:
           cd tools
           zig build -Dtarget=x86_64-windows -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true --prefix zig-out
           ls -lh zig-out/bin/
+
+      - if: steps.runner-cache.outputs.cache-hit != 'true'
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - name: Warm Windows release runner target
+        if: steps.runner-cache.outputs.cache-hit != 'true'
+        env:
+          GHOSTTY_VT_FROM_SOURCE: "0"
+        run: |
+          set -euo pipefail
+          export GHOSTTY_VT_LIB_DIR="$(cygpath -w "$PWD/.ci-cache/ghostty-vt")"
+          mkdir -p agents helper herdr-core/windows-x86_64 herdr-core/linux-x86_64 .ci-warm-out
+          printf 'warm-cache-placeholder\n' > agents/yard-agent-linux-x86_64
+          printf 'warm-cache-placeholder\n' > agents/yard-agent-windows-x86_64.exe
+          printf 'warm-cache-placeholder\n' > helper/yard-uninstaller.exe
+          printf 'warm-cache-placeholder\n' > herdr-core/windows-x86_64/herdr-core.exe
+          printf 'warm-cache-placeholder\n' > herdr-core/linux-x86_64/herdr-core
+          nsh package --target windows --app-version 0.0.0 --build 1 -o .ci-warm-out
+
+  warm-android-release-cache:
+    name: Warm Android release cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      NSH_VERSION: "v0.12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - id: meta
+        run: echo "deps=$(python3 dev/cache_key.py --mobile)" >> "$GITHUB_OUTPUT"
+
+      - id: runner-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            mobile/target/runner
+            mobile/target/aarch64-linux-android/runner
+          key: release-android-arm64-v8a-runner-v1-${{ env.NSH_VERSION }}-${{ steps.meta.outputs.deps }}
+
+      - if: steps.runner-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - if: steps.runner-cache.outputs.cache-hit != 'true'
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+          components: android
+
+      - name: Ensure Android SDK platform 36, build-tools, and NDK
+        if: steps.runner-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ]; then
+            echo "::error::ANDROID_HOME is not set on runner"
+            exit 1
+          fi
+          sdkmanager="$(ls "$sdk"/cmdline-tools/latest/bin/sdkmanager* | head -n 1)"
+          if [ ! -f "$sdk/platforms/android-36/android.jar" ] && [ ! -f "$sdk/platforms/android-36.0/android.jar" ]; then
+            yes | "$sdkmanager" "platforms;android-36" > /dev/null || true
+          fi
+          if [ ! -d "$sdk/build-tools" ] || [ -z "$(ls -A "$sdk/build-tools")" ]; then
+            yes | "$sdkmanager" "build-tools;35.0.1" > /dev/null || true
+          fi
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && { [ ! -d "$sdk/ndk" ] || [ -z "$(ls -A "$sdk/ndk")" ]; }; then
+            yes | "$sdkmanager" "ndk;27.2.12479018" > /dev/null || true
+          fi
+          ls -la "$sdk/platforms" "$sdk/build-tools"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-auto}"
+          ls -la "$sdk/ndk" || true
+
+      - name: Warm Android release runner target
+        if: steps.runner-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          nsh package mobile --target android --abi arm64-v8a --app-version 0.0.0 --build 1 -o .ci-warm-android
