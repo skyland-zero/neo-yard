@@ -535,23 +535,44 @@ impl SmoothScroll {
     }
 }
 
+struct ActiveSbDrag {
+    id: u64,
+    on_move: Box<dyn Fn(f32)>,
+    on_end: Box<dyn FnOnce()>,
+}
+
 thread_local! {
-    static ACTIVE_SB_END: RefCell<Option<(u64, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
+    static ACTIVE_SB_DRAG: RefCell<Option<ActiveSbDrag>> = const { RefCell::new(None) };
 }
 
 static NEXT_TERM_DRAG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Forward root-window pointer movement to an active terminal scrollbar drag so it
+/// keeps tracking 1:1 even when the pointer drifts outside the terminal pane.
+pub fn handle_global_mouse_move(page_y: f32, pressed: bool) {
+    if !pressed {
+        handle_global_mouse_up();
+        return;
+    }
+    ACTIVE_SB_DRAG.with(|slot| {
+        if let Some(drag) = slot.borrow().as_ref() {
+            (drag.on_move)(page_y);
+        }
+    });
+}
+
 pub fn handle_global_mouse_up() {
-    let cb = ACTIVE_SB_END.with(|slot| slot.borrow_mut().take());
-    if let Some((_, on_end)) = cb {
-        on_end();
+    let cb = ACTIVE_SB_DRAG.with(|slot| slot.borrow_mut().take());
+    if let Some(drag) = cb {
+        (drag.on_end)();
     }
 }
 
 fn clear_active_sb_if(id: u64) {
-    ACTIVE_SB_END.with(|slot| {
-        if slot.borrow().as_ref().is_some_and(|(cur, _)| *cur == id) {
-            slot.borrow_mut().take();
+    ACTIVE_SB_DRAG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|d| d.id == id) {
+            slot.take();
         }
     });
 }
@@ -1829,7 +1850,6 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
     let mv_report = report_mouse.clone();
     let mv_in_sb = in_scrollbar_track.clone();
     let mv_sb_state = scrollbar_state.clone();
-    let mv_drag_sb = drag_scrollbar_to.clone();
     let mv_smooth = Rc::clone(&smooth);
     let mv_thumb_y = thumb_y_av.clone();
 
@@ -1870,27 +1890,37 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
                 && let Some((top, thumb_h)) = scrollbar_thumb(offset, history, rows, h)
             {
                 let y = e.position.y.0;
-                let grab_offset = if y >= top && y <= top + thumb_h {
-                    y - top
+                let (grab_offset, thumb_top0) = if y >= top && y <= top + thumb_h {
+                    (y - top, top)
                 } else {
                     let centered = thumb_h * 0.5;
-                    down_drag_sb(y - centered, thumb_h, true);
-                    centered
+                    let desired_top = y - centered;
+                    down_drag_sb(desired_top, thumb_h, true);
+                    let track_h = (h - SCROLLBAR_TRACK_INSET_Y * 2.0).max(1.0);
+                    let max_top = SCROLLBAR_TRACK_INSET_Y + (track_h - thumb_h).max(0.0);
+                    let clamped_top = desired_top.clamp(SCROLLBAR_TRACK_INSET_Y, max_top);
+                    (y - clamped_top, clamped_top)
                 };
+                let anchor_page_y = e.page_position.y.0;
                 down_drag.set(Some(DragKind::Scrollbar { grab_offset, thumb_h }));
                 sb_drag.set(Some((grab_offset, thumb_h)));
                 sb_hover.set(true);
                 pane_cursor.set(Cursor::Default);
-                // Register global mouse-up so releasing anywhere outside the terminal
-                // view never leaves `DragKind::Scrollbar` stuck following the cursor.
+                // Register window-wide move/up so dragging stays locked to the pointer even
+                // after it drifts outside the terminal pane, and never leaves the drag stuck.
+                let move_drag_sb = down_drag_sb.clone();
                 let end_drag = Rc::clone(&down_drag);
                 let end_smooth = Rc::clone(&down_smooth);
                 let end_sb_state = down_sb_state.clone();
                 let end_thumb_y = down_thumb_y.clone();
-                ACTIVE_SB_END.with(|slot| {
-                    *slot.borrow_mut() = Some((
-                        sb_drag_id,
-                        Box::new(move || {
+                ACTIVE_SB_DRAG.with(|slot| {
+                    *slot.borrow_mut() = Some(ActiveSbDrag {
+                        id: sb_drag_id,
+                        on_move: Box::new(move |page_y: f32| {
+                            let thumb_top = thumb_top0 + (page_y - anchor_page_y);
+                            move_drag_sb(thumb_top, thumb_h, false);
+                        }),
+                        on_end: Box::new(move || {
                             if matches!(end_drag.get(), Some(DragKind::Scrollbar { .. })) {
                                 end_drag.set(None);
                             }
@@ -1904,7 +1934,7 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
                             }
                             pane_cursor.set(Cursor::Text);
                         }),
-                    ));
+                    });
                 });
                 return;
             }
@@ -1984,7 +2014,7 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
             down_term.invalidate(true);
         })
         .on_mouse_move(move |e: &MouseEvent| {
-            if let Some(DragKind::Scrollbar { grab_offset, thumb_h }) = mv_drag.get() {
+            if matches!(mv_drag.get(), Some(DragKind::Scrollbar { .. })) {
                 if e.pressed_button.is_none() {
                     // Button was released outside capture (e.g. non-client edge): end drag cleanly.
                     mv_drag.set(None);
@@ -2001,7 +2031,8 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
                     pane_cursor.set(if over_sb { Cursor::Default } else { Cursor::Text });
                     return;
                 }
-                mv_drag_sb(e.position.y.0 - grab_offset, thumb_h, false);
+                // Position updates come from the root-window global move handler, so
+                // dragging keeps working after the pointer leaves the terminal pane.
                 if pane_cursor.get_untracked() != Cursor::Default {
                     pane_cursor.set(Cursor::Default);
                 }

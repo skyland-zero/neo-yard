@@ -120,7 +120,19 @@ fn bind_shortcuts(state: AppState) {
     let mut esc_opts = KeyOptions::default();
     esc_opts.when = nsh_core::keymap::When::Always;
     esc_opts.over_focused = nsh_core::keymap::OverFocused::Always;
+    // `OverFocused::Always` puts this binding above the focused terminal's
+    // Escape binding, so it is always matched first. It must stay *consumed*
+    // (no `pass_through`): handing the key back to the platform lets a focused
+    // hidden IME input treat Escape as "leave the field", blurring the terminal
+    // instead of delivering ESC to the program. When nothing app-level was
+    // dismissed we call `pass_on()` below, which runs the bindings underneath
+    // (the focused terminal's Escape) so agents (pi/Claude Code/etc.) receive
+    // their cancel/interrupt key while the input keeps focus.
+    let esc_slot: std::rc::Rc<std::cell::RefCell<Option<nsh_core::element::KeyBindingHandle>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let esc_slot_in_handler = std::rc::Rc::clone(&esc_slot);
     let esc_handle = nsh_core::element::on_key_with_handle("escape", esc_opts, move |_| {
+        let mut dismissed = true;
         if state.overlay.get_untracked() != OverlayKind::None {
             state.overlay.set(OverlayKind::None);
         } else if state.hc_host_confirm_remove.get_untracked().is_some() {
@@ -141,25 +153,16 @@ fn bind_shortcuts(state: AppState) {
             state.git_confirm_discard.set(None);
         } else if state.find_open.get_untracked() {
             state.find_open.set(false);
+        } else {
+            dismissed = false;
+        }
+        if !dismissed {
+            if let Some(handle) = esc_slot_in_handler.borrow().as_ref() {
+                handle.pass_on();
+            }
         }
     });
-    // `OverFocused::Always` puts this binding above the focused terminal's
-    // Escape binding. While nothing app-level can be dismissed it must pass
-    // Escape through, otherwise agents (pi/Claude Code/etc.) never receive
-    // their cancel/interrupt key.
-    effect(move || {
-        let cancelable = state.overlay.get() != OverlayKind::None
-            || state.hc_host_confirm_remove.get().is_some()
-            || state.tab_editing_id.get().is_some()
-            || state.tab_drag.get().is_some()
-            || crate::state::file_drag::drag_overlay().is_some()
-            || state.tree_create.get().is_some()
-            || state.tree_rename.get().is_some()
-            || state.tree_confirm_delete.get().is_some()
-            || state.git_confirm_discard.get().is_some()
-            || state.find_open.get();
-        esc_handle.set_pass_through(!cancelable);
-    });
+    *esc_slot.borrow_mut() = Some(esc_handle);
 }
 
 /// Renders the Neo Yard workbench content; the outer window chrome and the
@@ -351,6 +354,10 @@ pub fn App() -> impl IntoElement {
                         .resize
                         .handle_move(e.page_position.x.0, e.page_position.y.0);
                     crate::views::minimap::handle_global_mouse_move(e.page_position.y.0);
+                    crate::native::terminal::handle_global_mouse_move(
+                        e.page_position.y.0,
+                        e.pressed_button.is_some(),
+                    );
                     crate::views::image_viewer::handle_global_image_mouse_move(
                         e.page_position.x.0,
                         e.page_position.y.0,

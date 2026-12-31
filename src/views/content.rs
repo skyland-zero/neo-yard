@@ -52,9 +52,10 @@ use crate::ui::glass_menu::{
     glass_menu_item, glass_menu_item_checked, glass_menu_section_label, glass_menu_separator,
 };
 use crate::ui::tokens::{
-    GAP, HOVER_MS, POP_MS, TOP_BAR_H, animate_panel_scoped, black_a, color_alpha, motion_enabled,
-    rgba_u8, scaled_ms, slate_a, spring_for, tok, tok_hex, white_a,
+    GAP, HOVER_MS, POP_MS, TOP_BAR_H, agent_color_name, animate_panel_scoped, black_a,
+    color_alpha, motion_enabled, rgba_u8, scaled_ms, slate_a, spring_for, tok, tok_hex, white_a,
 };
+use crate::ui::tooltip::glass_tooltip;
 use crate::ui::window_controls::window_controls;
 use crate::views::editor_caret::EditorCaretController;
 use crate::views::minimap::{EditorScrollState, MIN_EDITOR_WIDTH, editor_minimap};
@@ -2270,11 +2271,41 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Middle-truncate a long path so both the root prefix and the file name stay visible.
+fn truncate_middle_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 5 {
+        return s.to_owned();
+    }
+    let keep_head = (max_chars - 1) / 3;
+    let keep_tail = max_chars - 1 - keep_head;
+    let head: String = s.chars().take(keep_head).collect();
+    let tail: String = s.chars().skip(count - keep_tail).collect();
+    format!("{head}…{tail}")
+}
+
+/// Concise tooltip detail for file-like tabs: project-relative path when possible.
+fn tab_path_detail(state: AppState, project_id: &str, path: &str, title: &str) -> String {
+    let rel = state
+        .project_by_id(project_id)
+        .map(|p| p.cwd)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(|cwd| yard_backend::paths::relative_path_in_root(&cwd, path))
+        .unwrap_or_else(|| yard_backend::paths::normalize_slashes(path));
+    let rel = rel.trim();
+    if rel.is_empty() || rel.eq_ignore_ascii_case(title) {
+        String::new()
+    } else {
+        truncate_middle_chars(rel, 48)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct LiveTabMeta {
     status: Option<AgentStatus>,
     display_title: String,
-    tooltip: String,
+    tooltip_title: String,
+    tooltip_detail: String,
     dirty: bool,
     pinned: bool,
     has_copy_target: bool,
@@ -2294,14 +2325,17 @@ fn resolve_tab_live_meta(state: AppState, tab: &TabItem) -> LiveTabMeta {
     let has_copy_target = fresh.path.is_some() || fresh.hc_address.is_some();
 
     if fresh.kind != TabKind::Terminal {
-        let mut tip = fresh.path.clone().unwrap_or_else(|| fresh.title.clone());
-        if pinned {
-            tip = format!("{} · {}", state.t("tab.pinnedHint"), tip);
-        }
+        let title = fresh.title.clone();
+        let detail = fresh
+            .path
+            .as_deref()
+            .map(|p| tab_path_detail(state, &fresh.project_id, p, &title))
+            .unwrap_or_default();
         return LiveTabMeta {
             status: None,
-            display_title: fresh.title,
-            tooltip: tip,
+            display_title: title.clone(),
+            tooltip_title: title,
+            tooltip_detail: detail,
             dirty,
             pinned,
             has_copy_target,
@@ -2363,39 +2397,46 @@ fn resolve_tab_live_meta(state: AppState, tab: &TabItem) -> LiveTabMeta {
     } else {
         None
     };
-    let mut parts = vec![display_title.clone()];
-    if !prog.name.eq_ignore_ascii_case(&display_title) && !prog.name.eq_ignore_ascii_case("Program") {
-        parts.push(prog.name.clone());
-    }
+    // Concise secondary line: only metadata that adds to the full title, with
+    // the task capped so the bubble stays compact (the full task remains in the
+    // Agents sidebar).
+    let mut detail_parts: Vec<String> = Vec::new();
     if let Some(a) = ag {
-        let st_word = match a.status {
-            AgentStatus::Working => "working",
-            AgentStatus::Blocked => "blocked",
-            AgentStatus::Done => "done",
-            AgentStatus::Idle => "idle",
-        };
-        let label = crate::state::i18n::status_label(state.locale.get(), st_word);
-        if let Some(ref bk) = a.blocked_kind
-            && a.status == AgentStatus::Blocked
-        {
-            parts.push(format!("{label} ({bk})"));
-        } else {
-            parts.push(label.to_owned());
+        if let Some(st) = status {
+            let st_word = match st {
+                AgentStatus::Working => "working",
+                AgentStatus::Blocked => "blocked",
+                AgentStatus::Done => "done",
+                AgentStatus::Idle => "idle",
+            };
+            let label = crate::state::i18n::status_label(state.locale.get(), st_word);
+            if st == AgentStatus::Blocked
+                && let Some(bk) = a.blocked_kind.as_deref()
+            {
+                detail_parts.push(format!("{label} ({bk})"));
+            } else {
+                detail_parts.push(label.to_owned());
+            }
         }
-        if !a.task.is_empty() {
-            parts.push(a.task.clone());
+        let task = a.task.trim();
+        if !task.is_empty() && !task.eq_ignore_ascii_case(&display_title) {
+            detail_parts.push(truncate_chars(task, 32));
         }
+    }
+    if !prog.name.trim().is_empty()
+        && !prog.name.eq_ignore_ascii_case(&display_title)
+        && !prog.name.eq_ignore_ascii_case("Program")
+    {
+        detail_parts.push(prog.name.clone());
     }
     if let Some(addr) = &fresh.hc_address {
-        parts.push(addr.clone());
-    }
-    if pinned {
-        parts.insert(0, state.t("tab.pinnedHint").to_owned());
+        detail_parts.push(addr.clone());
     }
     LiveTabMeta {
         status,
-        display_title,
-        tooltip: parts.join(" · "),
+        display_title: display_title.clone(),
+        tooltip_title: display_title,
+        tooltip_detail: detail_parts.join(" · "),
         dirty,
         pinned,
         has_copy_target,
@@ -2704,22 +2745,56 @@ fn pane_tab_pill(
         .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.955))
-        .tooltip(
-            view()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
-                .bg(move || overlay_bg(state.appearance.get(), state.glass_on.get(), false))
-                .child(shadow_overlay(7.0, move || {
-                    overlay_shadow(state.appearance.get(), state.glass_on.get(), false)
-                }))
-                .child(
-                    text(move || meta_memo.get().tooltip)
-                        .text_size(move || px(state.ui_small_px()))
-                        .text_color(move || tok(state.appearance.get(), "foreground"))
-                        .number_of_lines(2),
-                ),
-        )
+        .tooltip(glass_tooltip(state).child(dynamic(move || {
+            let meta = meta_memo.get();
+            let mut col = view().flex_col().gap(px(1.0)).min_w(px(0.0));
+            let mut head = view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .min_w(px(0.0));
+            if meta.pinned {
+                head = head.child(
+                    view()
+                        .flex_shrink_0()
+                        .pointer_events(PointerEvents::None)
+                        .child(icon(IconName::Pin, 10.0, state.appearance, "primary")),
+                );
+            }
+            if let Some(st) = meta.status {
+                head = head.child(
+                    view()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .pointer_events(PointerEvents::None)
+                        .bg(move || {
+                            tok(state.appearance.get(), agent_color_name(st))
+                        }),
+                );
+            }
+            head = head.child(
+                text(meta.tooltip_title)
+                    .min_w(px(0.0))
+                    .text_size(move || px(state.ui_small_px()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || tok(state.appearance.get(), "foreground"))
+                    .number_of_lines(1)
+                    .pointer_events(PointerEvents::None),
+            );
+            col = col.child(head);
+            if !meta.tooltip_detail.is_empty() {
+                col = col.child(
+                    text(meta.tooltip_detail)
+                        .text_size(move || px(state.ui_caption_px()))
+                        .text_color(move || tok(state.appearance.get(), "fg-muted"))
+                        .number_of_lines(2)
+                        .pointer_events(PointerEvents::None),
+                );
+            }
+            col.into_element()
+        })))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press_down(move |e: &PressEvent| {
@@ -4218,6 +4293,17 @@ pub fn content_area(state: AppState) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_middle_chars_keeps_root_and_file_name() {
+        let long = "D:/Coding/neo-yard/crates/yard-backend/src/very/long/file.rs";
+        let out = truncate_middle_chars(long, 32);
+        assert_eq!(out.chars().count(), 32);
+        assert!(out.starts_with("D:/"));
+        assert!(out.ends_with("file.rs"));
+        assert!(out.contains('…'));
+        assert_eq!(truncate_middle_chars("src/lib.rs", 32), "src/lib.rs");
+    }
 
     #[test]
     fn double_click_rename_requires_already_active_unpinned_same_spot() {

@@ -25,7 +25,8 @@ pub struct SlidingPillTrack {
     allow_anim: Signal<bool>,
     seq: Rc<Cell<u64>>,
     state: AppState,
-    pad_y: f32,
+    pad: f32,
+    vertical: bool,
 }
 
 impl SlidingPillTrack {
@@ -38,7 +39,17 @@ impl SlidingPillTrack {
             allow_anim: signal(true),
             seq: Rc::new(Cell::new(0)),
             state,
-            pad_y,
+            pad: pad_y,
+            vertical: false,
+        }
+    }
+
+    /// Vertical list variant: the parent is a `flex_col`, so the indicator follows
+    /// each item's height and keeps `pad_x` inset across the row.
+    pub fn new_vertical(state: AppState, pad_x: f32) -> Self {
+        Self {
+            vertical: true,
+            ..Self::new(state, pad_x)
         }
     }
 
@@ -109,18 +120,30 @@ impl SlidingPillTrack {
         let target_sig = self.active_target;
         let visible_sig = self.visible;
         let anim_sig = self.allow_anim;
-        let pad_y = self.pad_y;
+        let pad = self.pad;
+        let vertical = self.vertical;
         // Paint bg + shadow directly on the `follow` view itself: `View::follow` updates
         // only this node's frame after layout (children sized via `inset_0()` stay 0px wide).
         dynamic(move || {
             let app = state.appearance.get();
             let glass = state.glass_on.get();
-            let mut v = view()
-                .absolute()
-                .top(px(pad_y))
-                .bottom(px(pad_y))
-                .left(px(0.0))
-                .w(px(0.0))
+            let mut v = if vertical {
+                // Flex column parent: follow sets y/height; left/right inset spans the row.
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(pad))
+                    .right(px(pad))
+                    .h(px(0.0))
+            } else {
+                view()
+                    .absolute()
+                    .top(px(pad))
+                    .bottom(px(pad))
+                    .left(px(0.0))
+                    .w(px(0.0))
+            };
+            v = v
                 .rounded_full()
                 .pointer_events(PointerEvents::None)
                 .bg(selected_pill_bg(app, glass))

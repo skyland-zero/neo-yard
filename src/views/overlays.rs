@@ -31,6 +31,7 @@ use crate::ui::project_badge::project_badge;
 use crate::ui::sliding_pill::SlidingPillTrack;
 use crate::ui::status_dot::{status_dot, status_dot_active};
 use crate::ui::themes::{DARK_THEMES, LIGHT_THEMES, ThemeSpec, all_themes};
+use crate::ui::tooltip::glass_tooltip;
 use crate::views::dir_browser::{BrowseTarget, DirBrowser, dir_browser_view};
 use crate::ui::tokens::{
     HOVER_MS, POP_MS, agent_color_name, black_a, color_alpha, motion_enabled, parse_hex, rgba_u8,
@@ -1536,11 +1537,7 @@ fn promote_favorite_fonts(mut fonts: Vec<String>, favorites: &[&str]) -> Vec<Str
     head
 }
 
-fn settings_card(
-    state: AppState,
-    title_key: &'static str,
-    inner: impl IntoElement,
-) -> impl IntoElement {
+fn settings_panel(state: AppState, inner: impl IntoElement) -> impl IntoElement {
     view()
         .rounded(px(10.0))
         .px(px(12.0))
@@ -1556,13 +1553,44 @@ fn settings_card(
             }
         })
         .border_color(move || glass_hairline(state))
-        .child(
-            text(move || state.t(title_key))
-                .text_size(move || px(state.ui_text_px()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || tok(state.appearance.get(), "foreground")),
-        )
         .child(inner)
+}
+
+fn settings_card(
+    state: AppState,
+    title_key: &'static str,
+    inner: impl IntoElement,
+) -> impl IntoElement {
+    settings_panel(
+        state,
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                text(move || state.t(title_key))
+                    .text_size(move || px(state.ui_text_px()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || tok(state.appearance.get(), "foreground")),
+            )
+            .child(inner),
+    )
+}
+
+fn settings_inline_row(
+    state: AppState,
+    label_key: &'static str,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            text(move || state.t(label_key))
+                .text_size(move || px(state.ui_small_px()))
+                .text_color(move || tok(state.appearance.get(), "fg-secondary")),
+        )
+        .child(control)
 }
 
 fn format_update_mb(bytes: u64) -> String {
@@ -2759,6 +2787,1259 @@ fn line_height_row(
         .child(group)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsCategory {
+    General,
+    Appearance,
+    Motion,
+    Workspace,
+    Editor,
+    Terminal,
+    Updates,
+    Extensions,
+}
+
+impl SettingsCategory {
+    const ALL: [Self; 8] = [
+        Self::General,
+        Self::Appearance,
+        Self::Motion,
+        Self::Workspace,
+        Self::Editor,
+        Self::Terminal,
+        Self::Updates,
+        Self::Extensions,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Motion => "motion",
+            Self::Workspace => "workspace",
+            Self::Editor => "editor",
+            Self::Terminal => "terminal",
+            Self::Updates => "updates",
+            Self::Extensions => "extensions",
+        }
+    }
+
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::General => "settings.cat.general",
+            Self::Appearance => "settings.cat.appearance",
+            Self::Motion => "settings.cat.motion",
+            Self::Workspace => "settings.cat.workspace",
+            Self::Editor => "settings.cat.editor",
+            Self::Terminal => "settings.cat.terminal",
+            Self::Updates => "settings.cat.updates",
+            Self::Extensions => "settings.cat.extensions",
+        }
+    }
+
+    fn desc_key(self) -> &'static str {
+        match self {
+            Self::General => "settings.cat.generalDesc",
+            Self::Appearance => "settings.cat.appearanceDesc",
+            Self::Motion => "settings.cat.motionDesc",
+            Self::Workspace => "settings.cat.workspaceDesc",
+            Self::Editor => "settings.cat.editorDesc",
+            Self::Terminal => "settings.cat.terminalDesc",
+            Self::Updates => "settings.cat.updatesDesc",
+            Self::Extensions => "settings.cat.extensionsDesc",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings,
+            Self::Appearance => IconName::Eye,
+            Self::Motion => IconName::Sparkles,
+            Self::Workspace => IconName::DockRight,
+            Self::Editor => IconName::Code,
+            Self::Terminal => IconName::Terminal,
+            Self::Updates => IconName::Refresh,
+            Self::Extensions => IconName::Grid,
+        }
+    }
+}
+
+struct SettingsEntry {
+    cat: SettingsCategory,
+    card: Option<&'static str>,
+    full_card: bool,
+    search_text: String,
+    render: Box<dyn Fn() -> AnyElement>,
+}
+
+fn make_setting_entry(
+    cat: SettingsCategory,
+    card: Option<&'static str>,
+    title_key: &'static str,
+    desc_key: Option<&'static str>,
+    keywords: &[&str],
+    full_card: bool,
+    render: impl Fn() -> AnyElement + 'static,
+) -> SettingsEntry {
+    let mut parts = vec![
+        crate::state::i18n::tr(Locale::ZhCn, title_key).to_lowercase(),
+        crate::state::i18n::tr(Locale::En, title_key).to_lowercase(),
+        crate::state::i18n::tr(Locale::ZhCn, cat.title_key()).to_lowercase(),
+        crate::state::i18n::tr(Locale::En, cat.title_key()).to_lowercase(),
+    ];
+    if let Some(d) = desc_key {
+        parts.push(crate::state::i18n::tr(Locale::ZhCn, d).to_lowercase());
+        parts.push(crate::state::i18n::tr(Locale::En, d).to_lowercase());
+    }
+    for kw in keywords {
+        parts.push(kw.to_lowercase());
+    }
+    SettingsEntry {
+        cat,
+        card,
+        full_card,
+        search_text: parts.join("\n"),
+        render: Box::new(render),
+    }
+}
+
+fn render_settings_category(
+    state: AppState,
+    cat: SettingsCategory,
+    entries: &[SettingsEntry],
+) -> AnyElement {
+    let mut col = view().flex_col().gap(px(14.0));
+    let mut i = 0;
+    while i < entries.len() {
+        let entry = &entries[i];
+        if entry.cat != cat {
+            i += 1;
+            continue;
+        }
+        if entry.card.is_some() {
+            let group = entry.card;
+            let mut inner = view().flex_col().gap(px(10.0));
+            while i < entries.len() && entries[i].cat == cat && entries[i].card == group {
+                inner = inner.child((entries[i].render)());
+                i += 1;
+            }
+            col = col.child(settings_panel(state, inner));
+        } else {
+            col = col.child((entry.render)());
+            i += 1;
+        }
+    }
+    col.into_element()
+}
+
+fn settings_search_empty(state: AppState, query: Signal<String>) -> impl IntoElement {
+    view()
+        .py(px(48.0))
+        .w_full()
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .child(icon(IconName::Search, 24.0, state.appearance, "fg-dim"))
+        .child(
+            text(move || state.t("settings.searchEmpty"))
+                .text_size(move || px(state.ui_text_px()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || tok(state.appearance.get(), "foreground")),
+        )
+        .child(
+            text(move || state.t("settings.searchEmptyHint"))
+                .text_size(move || px(state.ui_small_px()))
+                .text_color(move || tok(state.appearance.get(), "fg-muted")),
+        )
+        .child(
+            view()
+                .role(AccessibilityRole::Button)
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .bg(move || color_alpha(tok(state.appearance.get(), "primary"), 0.12))
+                .border_color(move || color_alpha(tok(state.appearance.get(), "primary"), 0.35))
+                .transition_colors()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                .active(|s| s.scale(0.96))
+                .on_press(move || query.set(String::new()))
+                .child(
+                    text(move || state.t("settings.clearSearch"))
+                        .text_size(move || px(state.ui_small_px()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || tok(state.appearance.get(), "foreground")),
+                ),
+        )
+}
+
+fn render_settings_search(
+    state: AppState,
+    query: &str,
+    query_sig: Signal<String>,
+    entries: &[SettingsEntry],
+) -> AnyElement {
+    let q = query.trim();
+    let q_lower = q.to_lowercase();
+    let mut total = 0usize;
+    let mut sections: Vec<(SettingsCategory, Vec<&SettingsEntry>)> = Vec::new();
+    for cat in SettingsCategory::ALL {
+        let matched: Vec<&SettingsEntry> = entries
+            .iter()
+            .filter(|e| e.cat == cat && e.search_text.contains(&q_lower))
+            .collect();
+        if !matched.is_empty() {
+            total += matched.len();
+            sections.push((cat, matched));
+        }
+    }
+    let count_s = total.to_string();
+    let mut col = view().flex_col().gap(px(14.0)).child(
+        text(state.tf(
+            "settings.searchSummary",
+            &[("query", q), ("count", &count_s)],
+        ))
+        .text_size(move || px(state.ui_title_px()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || tok(state.appearance.get(), "foreground"))
+        .number_of_lines(1),
+    );
+    if total == 0 {
+        col = col.child(settings_search_empty(state, query_sig));
+        return col.into_element();
+    }
+    for (cat, matched) in sections {
+        let mut blocks = view().flex_col().gap(px(10.0));
+        let mut normal = view().flex_col().gap(px(10.0));
+        let mut has_normal = false;
+        for e in matched {
+            if e.full_card {
+                if has_normal {
+                    let flushed = std::mem::replace(&mut normal, view().flex_col().gap(px(10.0)));
+                    blocks = blocks.child(settings_panel(state, flushed));
+                    has_normal = false;
+                }
+                blocks = blocks.child((e.render)());
+            } else {
+                normal = normal.child((e.render)());
+                has_normal = true;
+            }
+        }
+        if has_normal {
+            blocks = blocks.child(settings_panel(state, normal));
+        }
+        col = col.child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(move || state.t(cat.title_key()))
+                        .text_size(move || px(state.ui_caption_px()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || tok(state.appearance.get(), "fg-muted")),
+                )
+                .child(blocks),
+        );
+    }
+    col.into_element()
+}
+
+fn settings_entries(
+    state: AppState,
+    open_picker: Signal<Option<&'static str>>,
+    mono_fonts: std::rc::Rc<Vec<String>>,
+    all_fonts: std::rc::Rc<Vec<String>>,
+) -> Vec<SettingsEntry> {
+    let mut entries = Vec::new();
+    let all_fonts_ui_primary = all_fonts.clone();
+    let all_fonts_ui_fallback = all_fonts.clone();
+    let mono_fonts_editor = mono_fonts.clone();
+    let all_fonts_editor_fallback = all_fonts.clone();
+    let mono_fonts_term = mono_fonts.clone();
+    let all_fonts_term_fallback = all_fonts.clone();
+
+    // ---- 通用 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::General,
+        None,
+        "settings.language",
+        Some("settings.languageDesc"),
+        &["语言", "language", "locale", "中文", "english", "界面语言"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.language",
+                "settings.languageDesc",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(state.locale.get() == Locale::En),
+                    vec![
+                        (
+                            SharedString::from("简体中文"),
+                            Box::new(move || {
+                                state.locale.set(Locale::ZhCn);
+                                state.flash_status(state.t("msg.languageChanged"));
+                            }),
+                        ),
+                        (
+                            SharedString::from("English"),
+                            Box::new(move || {
+                                state.locale.set(Locale::En);
+                                state.flash_status(state.t("msg.languageChanged"));
+                            }),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::General,
+        None,
+        "settings.configPath",
+        Some("settings.configPathDesc"),
+        &["配置", "config", "settings.json", "路径", "path"],
+        false,
+        move || {
+            view()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(move || state.t("settings.configPath"))
+                        .text_size(move || px(state.ui_text_px()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || tok(state.appearance.get(), "foreground")),
+                )
+                .child(
+                    text(move || state.t("settings.configPathDesc"))
+                        .text_size(move || px(state.ui_small_px()))
+                        .text_color(move || tok(state.appearance.get(), "fg-muted")),
+                )
+                .child(
+                    text(settings_path_string())
+                        .font_family("monospace")
+                        .text_size(move || px(state.ui_caption_px()))
+                        .text_color(move || tok(state.appearance.get(), "fg-dim"))
+                        .number_of_lines(1),
+                )
+                .into_element()
+        },
+    ));
+
+    // ---- 外观 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        None,
+        "settings.material",
+        Some("settings.materialDesc"),
+        &["材质", "material", "mica", "glass", "classic", "云母", "经典", "玻璃"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.material",
+                "settings.materialDesc",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.glass_on.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.mica")),
+                            Box::new(move || state.interface_style.set(InterfaceStyle::Glass)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.classic")),
+                            Box::new(move || state.interface_style.set(InterfaceStyle::Classic)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        None,
+        "settings.colorScheme",
+        Some("settings.colorSchemeDesc"),
+        &["配色", "颜色", "scheme", "dark", "light", "auto", "深色", "浅色", "自动"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.colorScheme",
+                "settings.colorSchemeDesc",
+                sliding_seg_group(
+                    state,
+                    move || match state.theme_pref.get() {
+                        ThemePref::Dark => 0,
+                        ThemePref::Light => 1,
+                        ThemePref::Auto => 2,
+                    },
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.dark")),
+                            Box::new(move || state.theme_pref.set(ThemePref::Dark)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.light")),
+                            Box::new(move || state.theme_pref.set(ThemePref::Light)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.auto")),
+                            Box::new(move || state.theme_pref.set(ThemePref::Auto)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        None,
+        "settings.fileIcons",
+        Some("settings.fileIconsDesc"),
+        &["文件图标", "icons", "file icon", "catppuccin", "彩色", "单色", "mono"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.fileIcons",
+                "settings.fileIconsDesc",
+                sliding_seg_group(
+                    state,
+                    move || {
+                        usize::from(
+                            state.file_icon_style.get()
+                                == crate::state::types::FileIconStyle::Mono,
+                        )
+                    },
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.fileIconsColor")),
+                            Box::new(move || {
+                                state
+                                    .file_icon_style
+                                    .set(crate::state::types::FileIconStyle::Color)
+                            }),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.fileIconsMono")),
+                            Box::new(move || {
+                                state
+                                    .file_icon_style
+                                    .set(crate::state::types::FileIconStyle::Mono)
+                            }),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        None,
+        "settings.themes",
+        Some("settings.themesDesc"),
+        &["主题", "theme", "配色", "color", "dark", "light", "夜间", "日间"],
+        true,
+        move || theme_picker_card(state).into_element(),
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        Some("settings.uiSection"),
+        "settings.primaryFont",
+        None,
+        &["界面", "ui", "字体", "font", "默认字体", "primary"],
+        false,
+        move || {
+            let fonts = all_fonts_ui_primary.clone();
+            font_picker_row(
+                state,
+                "ui.primary",
+                open_picker,
+                "settings.primaryFont",
+                "settings.fontAutoUi",
+                state.ui_font_family,
+                fonts,
+                false,
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        Some("settings.uiSection"),
+        "settings.fallbackFont",
+        None,
+        &["界面", "ui", "字体", "font", "fallback", "回退"],
+        false,
+        move || {
+            let fonts = all_fonts_ui_fallback.clone();
+            font_picker_row(
+                state,
+                "ui.fallback",
+                open_picker,
+                "settings.fallbackFont",
+                "settings.fallbackNone",
+                state.ui_fallback_font_family,
+                fonts,
+                false,
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Appearance,
+        Some("settings.uiSection"),
+        "settings.fontSize",
+        None,
+        &["字号", "大小", "size", "字体", "font", "界面", "ui"],
+        false,
+        move || {
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .child(size_stepper_row(
+                    state,
+                    "settings.fontSize",
+                    state.ui_font_size,
+                    1.0,
+                    crate::ui::tokens::MIN_UI_FONT_SIZE,
+                    crate::ui::tokens::MAX_UI_FONT_SIZE,
+                    move || {
+                        format!(
+                            "{} / {}",
+                            state.ui_small_px() as u32,
+                            state.ui_badge_px() as u32
+                        )
+                    },
+                ))
+                .child(
+                    view()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(move || {
+                            if state.appearance.get() == AppearanceMode::Dark {
+                                black_a(0.22)
+                            } else {
+                                slate_a(0.035)
+                            }
+                        })
+                        .child(
+                            text(move || state.t("settings.fontPreviewUi"))
+                                .font_family(move || state.ui_font_stack())
+                                .text_size(move || px(state.ui_text_px()))
+                                .text_color(move || tok(state.appearance.get(), "foreground"))
+                                .number_of_lines(1),
+                        ),
+                )
+                .into_element()
+        },
+    ));
+
+    // ---- 动效 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Motion,
+        None,
+        "settings.motion",
+        Some("settings.motionDesc"),
+        &["动效", "动画", "motion", "animation", "流畅", "轻快", "关闭"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.motion",
+                "settings.motionDesc",
+                sliding_seg_group(
+                    state,
+                    move || match state.motion_mode.get() {
+                        MotionMode::Fluid => 0,
+                        MotionMode::Snappy => 1,
+                        MotionMode::Off => 2,
+                    },
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.motionFluid")),
+                            Box::new(move || state.motion_mode.set(MotionMode::Fluid)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.motionSnappy")),
+                            Box::new(move || state.motion_mode.set(MotionMode::Snappy)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.motionOff")),
+                            Box::new(move || state.motion_mode.set(MotionMode::Off)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Motion,
+        None,
+        "settings.agentAnim",
+        Some("settings.agentAnimDesc"),
+        &["agent", "状态", "动画", "animation", "弧线", "三点", "呼吸", "arc", "dots", "pulse"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.agentAnim",
+                "settings.agentAnimDesc",
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .tooltip(glass_tooltip(state).child(
+                                text(move || state.t("settings.agentAnimPreview"))
+                                    .text_size(move || px(state.ui_small_px()))
+                                    .text_color(move || tok(state.appearance.get(), "foreground"))
+                                    .number_of_lines(1),
+                            ))
+                            .child(status_dot_active(
+                                AgentStatus::Working,
+                                7.0,
+                                state.agent_anim,
+                                state.appearance,
+                                state.motion_mode,
+                                state.window_minimized,
+                                || true,
+                            )),
+                    )
+                    .child(sliding_seg_group(
+                        state,
+                        move || match state.agent_anim.get() {
+                            AgentAnim::Arc => 0,
+                            AgentAnim::Dots => 1,
+                            AgentAnim::Pulse => 2,
+                        },
+                        vec![
+                            (
+                                SharedString::from(state.t("settings.agentAnimArc")),
+                                Box::new(move || state.agent_anim.set(AgentAnim::Arc)),
+                            ),
+                            (
+                                SharedString::from(state.t("settings.agentAnimDots")),
+                                Box::new(move || state.agent_anim.set(AgentAnim::Dots)),
+                            ),
+                            (
+                                SharedString::from(state.t("settings.agentAnimPulse")),
+                                Box::new(move || state.agent_anim.set(AgentAnim::Pulse)),
+                            ),
+                        ],
+                    )),
+            )
+            .into_element()
+        },
+    ));
+
+    // ---- 工作区 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Workspace,
+        None,
+        "settings.roadmap",
+        Some("settings.roadmapDesc"),
+        &["阶段", "phase", "预览", "roadmap", "编辑器", "终端"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.roadmap",
+                "settings.roadmapDesc",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(state.phase_mode.get() == PhaseMode::Phase2),
+                    vec![
+                        (
+                            SharedString::from("Phase 1"),
+                            Box::new(move || state.phase_mode.set(PhaseMode::Phase1)),
+                        ),
+                        (
+                            SharedString::from("Phase 2"),
+                            Box::new(move || state.phase_mode.set(PhaseMode::Phase2)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Workspace,
+        None,
+        "settings.rightDock",
+        Some("settings.rightDockDesc"),
+        &["右侧", "dock", "agents", "停靠栏", "布局", "layout"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.rightDock",
+                "settings.rightDockDesc",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.agents_dock_right.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("common.on")),
+                            Box::new(move || state.agents_dock_right.set(true)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.off")),
+                            Box::new(move || state.agents_dock_right.set(false)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+
+    // ---- 编辑器 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Editor,
+        Some("settings.editorSection"),
+        "settings.primaryFont",
+        None,
+        &["编辑器", "editor", "字体", "font", "等宽", "mono", "默认字体"],
+        false,
+        move || {
+            let fonts = mono_fonts_editor.clone();
+            font_picker_row(
+                state,
+                "editor.primary",
+                open_picker,
+                "settings.primaryFont",
+                "settings.fontAutoMono",
+                state.editor_font_family,
+                fonts,
+                true,
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Editor,
+        Some("settings.editorSection"),
+        "settings.fallbackFont",
+        None,
+        &["编辑器", "editor", "字体", "font", "fallback", "回退"],
+        false,
+        move || {
+            let fonts = all_fonts_editor_fallback.clone();
+            font_picker_row(
+                state,
+                "editor.fallback",
+                open_picker,
+                "settings.fallbackFont",
+                "settings.fallbackNone",
+                state.editor_fallback_font_family,
+                fonts,
+                false,
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Editor,
+        Some("settings.editorSection"),
+        "settings.fontSize",
+        None,
+        &["编辑器", "editor", "字号", "大小", "size", "字体", "font"],
+        false,
+        move || {
+            size_stepper_row(
+                state,
+                "settings.fontSize",
+                state.editor_font_size,
+                0.5,
+                crate::ui::tokens::MIN_EDITOR_FONT_SIZE,
+                crate::ui::tokens::MAX_EDITOR_FONT_SIZE,
+                move || format!("{}px", state.editor_line_height_px() as u32),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Editor,
+        Some("settings.editorSection"),
+        "settings.lineHeight",
+        None,
+        &["编辑器", "editor", "行高", "line height", "间距", "排版"],
+        false,
+        move || {
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .child(line_height_row(
+                    state,
+                    state.editor_line_height,
+                    &[("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.65", 1.65)],
+                ))
+                .child(
+                    view()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(move || {
+                            if state.appearance.get() == AppearanceMode::Dark {
+                                black_a(0.22)
+                            } else {
+                                slate_a(0.035)
+                            }
+                        })
+                        .child(
+                            text(move || state.t("settings.fontPreviewCode"))
+                                .font_family(move || state.editor_font_stack())
+                                .text_size(move || px(state.editor_font_size.get()))
+                                .text_color(move || tok(state.appearance.get(), "foreground"))
+                                .number_of_lines(1),
+                        ),
+                )
+                .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Editor,
+        Some("settings.editorSection"),
+        "settings.minimap",
+        Some("settings.minimapDesc"),
+        &["缩略图", "minimap", "编辑器", "editor", "滚动", "概览"],
+        false,
+        move || {
+            settings_row(
+                state,
+                "settings.minimap",
+                "settings.minimapDesc",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.editor_minimap.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("common.on")),
+                            Box::new(move || state.editor_minimap.set(true)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.off")),
+                            Box::new(move || state.editor_minimap.set(false)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+
+    // ---- 终端 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.defaultShell",
+        Some("settings.defaultShellDesc"),
+        &["终端", "terminal", "shell", "pwsh", "powershell", "bash", "zsh", "默认终端"],
+        false,
+        move || {
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text(move || state.t("settings.defaultShell"))
+                                .text_size(move || px(state.ui_small_px()))
+                                .text_color(move || tok(state.appearance.get(), "fg-secondary")),
+                        )
+                        .child(
+                            text(move || state.t("settings.defaultShellDesc"))
+                                .text_size(move || px(state.ui_caption_px()))
+                                .text_color(move || tok(state.appearance.get(), "fg-muted")),
+                        ),
+                )
+                .child(sliding_seg_group(
+                    state,
+                    move || {
+                        let cur = state.term_default_shell.get();
+                        DefaultShell::platform_options()
+                            .iter()
+                            .position(|o| *o == cur)
+                            .unwrap_or(0)
+                    },
+                    DefaultShell::platform_options()
+                        .iter()
+                        .map(|opt| {
+                            let opt = *opt;
+                            let label = if opt == DefaultShell::Auto {
+                                SharedString::from(state.t("common.auto"))
+                            } else {
+                                SharedString::from(opt.display_name())
+                            };
+                            (
+                                label,
+                                Box::new(move || {
+                                    state.term_default_shell.set(opt);
+                                    state.flash_status(state.tf(
+                                        "msg.shellChanged",
+                                        &[("shell", opt.display_name())],
+                                    ));
+                                }) as Box<dyn Fn()>,
+                            )
+                        })
+                        .collect(),
+                ))
+                .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.primaryFont",
+        None,
+        &["终端", "terminal", "字体", "font", "等宽", "mono", "默认字体"],
+        false,
+        move || {
+            let fonts = mono_fonts_term.clone();
+            font_picker_row(
+                state,
+                "term.primary",
+                open_picker,
+                "settings.primaryFont",
+                "settings.fontAutoMono",
+                state.term_font_family,
+                fonts,
+                true,
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.fallbackFont",
+        None,
+        &["终端", "terminal", "字体", "font", "fallback", "回退"],
+        false,
+        move || {
+            let fonts = all_fonts_term_fallback.clone();
+            font_picker_row(
+                state,
+                "term.fallback",
+                open_picker,
+                "settings.fallbackFont",
+                "settings.fallbackNone",
+                state.term_fallback_font_family,
+                fonts,
+                false,
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.fontSize",
+        None,
+        &["终端", "terminal", "字号", "大小", "size", "字体", "font"],
+        false,
+        move || {
+            size_stepper_row(
+                state,
+                "settings.fontSize",
+                state.term_font_size,
+                0.5,
+                crate::ui::tokens::MIN_TERM_FONT_SIZE,
+                crate::ui::tokens::MAX_TERM_FONT_SIZE,
+                move || {
+                    let lh = crate::ui::tokens::snapped_line_height(
+                        state.term_font_size.get(),
+                        state.term_line_height.get(),
+                    );
+                    format!("{}px", lh as u32)
+                },
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.lineHeight",
+        None,
+        &["终端", "terminal", "行高", "line height", "间距", "排版"],
+        false,
+        move || {
+            line_height_row(
+                state,
+                state.term_line_height,
+                &[("1.2", 1.2), ("1.36", 1.36), ("1.5", 1.5), ("1.65", 1.65)],
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.fontWeight",
+        None,
+        &["终端", "terminal", "字重", "weight", "字体", "font"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.fontWeight",
+                sliding_seg_group(
+                    state,
+                    move || {
+                        let w = state.term_font_weight.get();
+                        if w <= 450 {
+                            0
+                        } else if w < 550 {
+                            1
+                        } else {
+                            2
+                        }
+                    },
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.weightRegular")),
+                            Box::new(move || state.term_font_weight.set(400)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.weightMedium")),
+                            Box::new(move || state.term_font_weight.set(500)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.weightSemiBold")),
+                            Box::new(move || state.term_font_weight.set(600)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.scrolling",
+        None,
+        &["终端", "terminal", "滚轮", "滚动", "scrolling", "平滑", "即时"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.scrolling",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.term_smooth_scroll.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.scrollSmooth")),
+                            Box::new(move || state.term_smooth_scroll.set(true)),
+                        ),
+                        (
+                            SharedString::from(state.t("settings.scrollInstant")),
+                            Box::new(move || state.term_smooth_scroll.set(false)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.cursorGlide",
+        None,
+        &["终端", "terminal", "光标", "cursor", "滑行", "glide"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.cursorGlide",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.term_cursor_glide.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("common.on")),
+                            Box::new(move || state.term_cursor_glide.set(true)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.off")),
+                            Box::new(move || state.term_cursor_glide.set(false)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.cursorBlink",
+        None,
+        &["终端", "terminal", "光标", "cursor", "闪烁", "blink"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.cursorBlink",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.term_cursor_blink.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("common.on")),
+                            Box::new(move || state.term_cursor_blink.set(true)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.off")),
+                            Box::new(move || state.term_cursor_blink.set(false)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.cursorRounded",
+        None,
+        &["终端", "terminal", "光标", "cursor", "圆角", "rounded"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.cursorRounded",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(!state.term_cursor_rounded.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("common.on")),
+                            Box::new(move || state.term_cursor_rounded.set(true)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.off")),
+                            Box::new(move || state.term_cursor_rounded.set(false)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.win32Input",
+        None,
+        &["终端", "terminal", "win32", "input", "输入", "win32-input-mode"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.win32Input",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(state.term_win32_input.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("common.off")),
+                            Box::new(move || state.term_win32_input.set(false)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.on")),
+                            Box::new(move || state.term_win32_input.set(true)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Terminal,
+        Some("settings.terminal"),
+        "settings.diagnosticsBar",
+        None,
+        &["终端", "terminal", "诊断", "diagnostics", "状态栏", "debug"],
+        false,
+        move || {
+            settings_inline_row(
+                state,
+                "settings.diagnosticsBar",
+                sliding_seg_group(
+                    state,
+                    move || usize::from(state.term_show_debug_bar.get()),
+                    vec![
+                        (
+                            SharedString::from(state.t("settings.hidden")),
+                            Box::new(move || state.term_show_debug_bar.set(false)),
+                        ),
+                        (
+                            SharedString::from(state.t("common.show")),
+                            Box::new(move || state.term_show_debug_bar.set(true)),
+                        ),
+                    ],
+                ),
+            )
+            .into_element()
+        },
+    ));
+
+    // ---- 更新 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Updates,
+        None,
+        "settings.update",
+        Some("settings.updateDesc"),
+        &["更新", "update", "版本", "version", "升级"],
+        true,
+        move || update_settings_card(state).into_element(),
+    ));
+    entries.push(make_setting_entry(
+        SettingsCategory::Updates,
+        None,
+        "settings.hcTitle",
+        Some("settings.hcDesc"),
+        &["herdr", "hc", "herdr-core", "更新", "update", "远程", "remote", "主机"],
+        true,
+        move || herdr_core_settings_card(state).into_element(),
+    ));
+
+    // ---- 扩展 ----
+    entries.push(make_setting_entry(
+        SettingsCategory::Extensions,
+        None,
+        "settings.extensions",
+        Some("settings.extensionsDesc"),
+        &["插件", "扩展", "extension", "plugin", "nshpkg"],
+        true,
+        move || extensions_settings_card(state).into_element(),
+    ));
+
+    entries
+}
+
 fn settings_modal(state: AppState) -> impl IntoElement {
     let mono_favs = [
         "Cascadia Mono",
@@ -2795,13 +4076,342 @@ fn settings_modal(state: AppState) -> impl IntoElement {
         &cjk_ui_favs,
     ));
     let open_picker: Signal<Option<&'static str>> = signal(None);
+    let category: Signal<SettingsCategory> = signal(SettingsCategory::Appearance);
+    let query: Signal<String> = signal(String::new());
+    let entries = std::rc::Rc::new(settings_entries(state, open_picker, mono_fonts, all_fonts));
+
+    // Container pads 8px; the vertical pill spans the same content width as the items.
+    let nav_track = SlidingPillTrack::new_vertical(state, 8.0);
+    nav_track.bind_active(move || Some(category.get().id().to_owned()), || true);
+
+    // Subtle fade/slide when switching category or entering/leaving search results.
+    let content_progress = animated_value(1.0);
+    let content_ty = content_progress.interpolate(&[0.0, 1.0], &[4.0, 0.0]);
+    {
+        let cp = content_progress.clone();
+        let seq_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let prev_key =
+            std::rc::Rc::new(std::cell::Cell::new(SettingsCategory::Appearance.id()));
+        effect(move || {
+            let q = query.get();
+            let cat = category.get();
+            let key = if q.trim().is_empty() {
+                cat.id()
+            } else {
+                "search"
+            };
+            if prev_key.get() == key {
+                return;
+            }
+            prev_key.set(key);
+            let mode = state.motion_mode.get_untracked();
+            let anim = motion_enabled(mode);
+            let g = seq_gen.get().wrapping_add(1);
+            seq_gen.set(g);
+            let gen_ref = seq_gen.clone();
+            let hp = cp.clone();
+            spawn(async move {
+                if gen_ref.get() != g {
+                    return;
+                }
+                if anim {
+                    hp.set(0.0);
+                    hp.spring(1.0, spring_for(mode, "snappy"));
+                } else {
+                    hp.set(1.0);
+                }
+            });
+        });
+    }
+
+    let content_scroll_ref = element_ref();
+    {
+        let scroll_ref = content_scroll_ref.clone();
+        effect(move || {
+            let _ = query.get();
+            let _ = category.get();
+            let mode = state.motion_mode.get_untracked();
+            let anim = motion_enabled(mode);
+            let scroll_ref = scroll_ref.clone();
+            spawn(async move {
+                scroll_ref.scroll_to(point(px(0.0), px(0.0)), anim);
+            });
+        });
+    }
+
+    let entries_nav = entries.clone();
+    let mut nav = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .p(px(8.0))
+        .relative()
+        .flex_col()
+        .gap(px(2.0))
+        .element_ref(nav_track.container_ref())
+        .child(nav_track.indicator());
+    for cat in SettingsCategory::ALL {
+        let item_ref = nav_track.register(cat.id());
+        let is_active = computed(move || category.get() == cat);
+        let entries_q = entries_nav.clone();
+        let has_match = move || {
+            let q = query.get().trim().to_lowercase();
+            q.is_empty()
+                || entries_q
+                    .iter()
+                    .any(|e| e.cat == cat && e.search_text.contains(&q))
+        };
+        nav = nav.child(
+            view()
+                .element_ref(&item_ref)
+                .role(AccessibilityRole::Button)
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .opacity(move || if has_match() { 1.0_f32 } else { 0.42_f32 })
+                .transition()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if is_active.get() {
+                            black_a(0.0)
+                        } else {
+                            hover_surface_bg(state.appearance.get(), state.glass_on.get())
+                        }
+                    })
+                })
+                .active(|s| s.scale(0.98))
+                .on_press(move || {
+                    if category.get_untracked() != cat {
+                        category.set(cat);
+                    }
+                    if !query.get_untracked().is_empty() {
+                        query.set(String::new());
+                    }
+                    open_picker.set(None);
+                })
+                .child(dynamic(move || {
+                    icon(
+                        cat.icon(),
+                        13.5,
+                        state.appearance,
+                        if is_active.get() { "primary" } else { "fg-muted" },
+                    )
+                    .into_element()
+                }))
+                .child(
+                    text(move || state.t(cat.title_key()))
+                        .text_size(move || px(state.ui_small_px()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            tok(
+                                state.appearance.get(),
+                                if is_active.get() {
+                                    "foreground"
+                                } else {
+                                    "fg-secondary"
+                                },
+                            )
+                        })
+                        .transition_colors()
+                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                        .pointer_events(PointerEvents::None),
+                ),
+        );
+    }
+
+    let sidebar = view()
+        .w(px(176.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .border_r_1()
+        .border_color(move || glass_hairline(state))
+        .bg(move || {
+            if state.appearance.get() == AppearanceMode::Dark {
+                white_a(0.03)
+            } else {
+                slate_a(0.03)
+            }
+        })
+        .child(nav)
+        .child(
+            view().px(px(14.0)).py(px(10.0)).flex_shrink_0().child(
+                text(format!("v{}", crate::native::updater::display_version()))
+                    .text_size(move || px(state.ui_caption_px()))
+                    .text_color(move || tok(state.appearance.get(), "fg-dim")),
+            ),
+        );
+
+    let search_box = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(28.0))
+        .w(px(230.0))
+        .px(px(9.0))
+        .rounded_full()
+        .border_1()
+        .bg(move || input_bg(state.appearance.get()))
+        .border_color(move || {
+            if query.get().trim().is_empty() {
+                glass_hairline(state)
+            } else {
+                color_alpha(
+                    tok(state.appearance.get(), "primary"),
+                    if state.appearance.get() == AppearanceMode::Dark {
+                        0.55
+                    } else {
+                        0.45
+                    },
+                )
+            }
+        })
+        .transition_colors()
+        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+        .child(icon(IconName::Search, 12.0, state.appearance, "fg-muted"))
+        .child(
+            input()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(move || px(state.ui_small_px()))
+                .text_color(move || tok(state.appearance.get(), "foreground"))
+                .bg(black_a(0.0))
+                .placeholder(move || state.t("settings.searchPlaceholder"))
+                .value(move || query.get())
+                .on_change(move |v: &str| {
+                    query.set(v.to_owned());
+                    open_picker.set(None);
+                }),
+        )
+        .child(dynamic(move || {
+            if query.get().trim().is_empty() {
+                return view().into_element();
+            }
+            view()
+                .role(AccessibilityRole::Button)
+                .label(move || state.t("settings.clearSearch"))
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .transition_colors()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                .hover(move |s| {
+                    s.bg(hover_surface_bg(
+                        state.appearance.get_untracked(),
+                        state.glass_on.get_untracked(),
+                    ))
+                })
+                .active(|s| s.scale(0.90))
+                .on_press(move || {
+                    query.set(String::new());
+                    open_picker.set(None);
+                })
+                .child(icon(IconName::Close, 9.5, state.appearance, "fg-muted"))
+                .into_element()
+        }));
+
+    let close_button = view()
+        .role(AccessibilityRole::Button)
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .transition_colors()
+        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+        .hover(move |s| {
+            s.bg(hover_surface_bg(
+                state.appearance.get_untracked(),
+                state.glass_on.get_untracked(),
+            ))
+        })
+        .on_press(move || state.overlay.set(OverlayKind::None))
+        .child(icon(IconName::Close, 12.0, state.appearance, "fg-muted"));
+
+    let header = view()
+        .h(px(42.0))
+        .px(px(16.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(move || glass_hairline(state))
+        .child(
+            text(move || state.t("settings.title"))
+                .text_size(move || px(state.ui_title_px()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || tok(state.appearance.get(), "foreground")),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(search_box)
+                .child(close_button),
+        );
+
+    let entries_dyn = entries.clone();
+    let right = view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
+        scroll()
+            .element_ref(&content_scroll_ref)
+            .w_full()
+            .h_full()
+            .child(
+            view()
+                .p(px(18.0))
+                .w_full()
+                .flex_col()
+                .bind_opacity(&content_progress)
+                .bind_translate_y(&content_ty)
+                .child(dynamic(move || {
+                    let q = query.get();
+                    let cat = category.get();
+                    if q.trim().is_empty() {
+                        view()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(move || state.t(cat.title_key()))
+                                            .text_size(move || px(state.ui_title_px()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || {
+                                                tok(state.appearance.get(), "foreground")
+                                            }),
+                                    )
+                                    .child(
+                                        text(move || state.t(cat.desc_key()))
+                                            .text_size(move || px(state.ui_small_px()))
+                                            .text_color(move || {
+                                                tok(state.appearance.get(), "fg-muted")
+                                            }),
+                                    ),
+                            )
+                            .child(render_settings_category(state, cat, &entries_dyn))
+                            .into_element()
+                    } else {
+                        render_settings_search(state, &q, query, &entries_dyn)
+                    }
+                })),
+        ),
+    );
 
     backdrop(
         state,
         "center",
         view()
-            .w(px(540.0))
-            .h(px(680.0))
+            .w(px(780.0))
+            .h(px(640.0))
             .rounded(px(14.0))
             .relative()
             .flex_col()
@@ -2817,829 +4427,15 @@ fn settings_modal(state: AppState) -> impl IntoElement {
                     .rounded(px(14.0))
                     .overflow_hidden()
                     .flex_col()
-                    // Header
-                    .child(
-                view()
-                    .h(px(42.0))
-                    .px(px(16.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(move || glass_hairline(state))
+                    .child(header)
                     .child(
                         view()
+                            .flex_1()
+                            .min_h(px(0.0))
                             .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                text(move || state.t("settings.title"))
-                                    .text_size(move || px(state.ui_title_px()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || tok(state.appearance.get(), "foreground")),
-                            )
-                            .child(
-                                text(move || state.t("settings.liveBadge"))
-                                    .text_size(move || px(state.ui_small_px()))
-                                    .text_color(move || tok(state.appearance.get(), "fg-muted")),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .role(AccessibilityRole::Button)
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded_full()
-                            .items_center()
-                            .justify_center()
-                            .transition_colors()
-                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
-                            .hover(move |s| {
-                                s.bg(hover_surface_bg(
-                                    state.appearance.get_untracked(),
-                                    state.glass_on.get_untracked(),
-                                ))
-                            })
-                            .on_press(move || state.overlay.set(OverlayKind::None))
-                            .child(icon(IconName::Close, 12.0, state.appearance, "fg-muted")),
+                            .child(sidebar)
+                            .child(right),
                     ),
-            )
-            // Body
-            .child(
-                scroll().flex_1().min_h(px(0.0)).child(
-                    view()
-                        .p(px(16.0))
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(settings_row(
-                            state,
-                            "settings.language",
-                            "settings.languageDesc",
-                            sliding_seg_group(
-                                state,
-                                move || usize::from(state.locale.get() == Locale::En),
-                                vec![
-                                    (
-                                        SharedString::from("简体中文"),
-                                        Box::new(move || {
-                                            state.locale.set(Locale::ZhCn);
-                                            state.flash_status(state.t("msg.languageChanged"));
-                                        }),
-                                    ),
-                                    (
-                                        SharedString::from("English"),
-                                        Box::new(move || {
-                                            state.locale.set(Locale::En);
-                                            state.flash_status(state.t("msg.languageChanged"));
-                                        }),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.material",
-                            "settings.materialDesc",
-                            sliding_seg_group(
-                                state,
-                                move || usize::from(!state.glass_on.get()),
-                                vec![
-                                    (
-                                        SharedString::from(state.t("settings.mica")),
-                                        Box::new(move || {
-                                            state.interface_style.set(InterfaceStyle::Glass)
-                                        }),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("settings.classic")),
-                                        Box::new(move || {
-                                            state.interface_style.set(InterfaceStyle::Classic)
-                                        }),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.colorScheme",
-                            "settings.colorSchemeDesc",
-                            sliding_seg_group(
-                                state,
-                                move || match state.theme_pref.get() {
-                                    ThemePref::Dark => 0,
-                                    ThemePref::Light => 1,
-                                    ThemePref::Auto => 2,
-                                },
-                                vec![
-                                    (
-                                        SharedString::from(state.t("settings.dark")),
-                                        Box::new(move || state.theme_pref.set(ThemePref::Dark)),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("settings.light")),
-                                        Box::new(move || state.theme_pref.set(ThemePref::Light)),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("common.auto")),
-                                        Box::new(move || state.theme_pref.set(ThemePref::Auto)),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.fileIcons",
-                            "settings.fileIconsDesc",
-                            sliding_seg_group(
-                                state,
-                                move || {
-                                    usize::from(
-                                        state.file_icon_style.get()
-                                            == crate::state::types::FileIconStyle::Mono,
-                                    )
-                                },
-                                vec![
-                                    (
-                                        SharedString::from(state.t("settings.fileIconsColor")),
-                                        Box::new(move || {
-                                            state.file_icon_style.set(
-                                                crate::state::types::FileIconStyle::Color,
-                                            )
-                                        }),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("settings.fileIconsMono")),
-                                        Box::new(move || {
-                                            state.file_icon_style.set(
-                                                crate::state::types::FileIconStyle::Mono,
-                                            )
-                                        }),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(theme_picker_card(state))
-                        .child(settings_row(
-                            state,
-                            "settings.roadmap",
-                            "settings.roadmapDesc",
-                            sliding_seg_group(
-                                state,
-                                move || usize::from(state.phase_mode.get() == PhaseMode::Phase2),
-                                vec![
-                                    (
-                                        SharedString::from("Phase 1"),
-                                        Box::new(move || state.phase_mode.set(PhaseMode::Phase1)),
-                                    ),
-                                    (
-                                        SharedString::from("Phase 2"),
-                                        Box::new(move || state.phase_mode.set(PhaseMode::Phase2)),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.motion",
-                            "settings.motionDesc",
-                            sliding_seg_group(
-                                state,
-                                move || match state.motion_mode.get() {
-                                    MotionMode::Fluid => 0,
-                                    MotionMode::Snappy => 1,
-                                    MotionMode::Off => 2,
-                                },
-                                vec![
-                                    (
-                                        SharedString::from(state.t("settings.motionFluid")),
-                                        Box::new(move || state.motion_mode.set(MotionMode::Fluid)),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("settings.motionSnappy")),
-                                        Box::new(move || state.motion_mode.set(MotionMode::Snappy)),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("settings.motionOff")),
-                                        Box::new(move || state.motion_mode.set(MotionMode::Off)),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.agentAnim",
-                            "settings.agentAnimDesc",
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    view()
-                                        .tooltip(
-                                            view()
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .rounded(px(7.0))
-                                                .bg(move || overlay_bg(state.appearance.get(), state.glass_on.get(), false))
-                                                .child(
-                                                    text(move || state.t("settings.agentAnimPreview"))
-                                                        .text_size(move || px(state.ui_small_px()))
-                                                        .text_color(move || tok(state.appearance.get(), "foreground")),
-                                                ),
-                                        )
-                                        .child(status_dot_active(
-                                            AgentStatus::Working,
-                                            7.0,
-                                            state.agent_anim,
-                                            state.appearance,
-                                            state.motion_mode,
-                                            state.window_minimized,
-                                            || true,
-                                        )),
-                                )
-                                .child(sliding_seg_group(
-                                    state,
-                                    move || match state.agent_anim.get() {
-                                        AgentAnim::Arc => 0,
-                                        AgentAnim::Dots => 1,
-                                        AgentAnim::Pulse => 2,
-                                    },
-                                    vec![
-                                        (
-                                            SharedString::from(state.t("settings.agentAnimArc")),
-                                            Box::new(move || state.agent_anim.set(AgentAnim::Arc)),
-                                        ),
-                                        (
-                                            SharedString::from(state.t("settings.agentAnimDots")),
-                                            Box::new(move || state.agent_anim.set(AgentAnim::Dots)),
-                                        ),
-                                        (
-                                            SharedString::from(state.t("settings.agentAnimPulse")),
-                                            Box::new(move || state.agent_anim.set(AgentAnim::Pulse)),
-                                        ),
-                                    ],
-                                )),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.rightDock",
-                            "settings.rightDockDesc",
-                            sliding_seg_group(
-                                state,
-                                move || usize::from(!state.agents_dock_right.get()),
-                                vec![
-                                    (
-                                        SharedString::from(state.t("common.on")),
-                                        Box::new(move || state.agents_dock_right.set(true)),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("common.off")),
-                                        Box::new(move || state.agents_dock_right.set(false)),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        .child(settings_row(
-                            state,
-                            "settings.minimap",
-                            "settings.minimapDesc",
-                            sliding_seg_group(
-                                state,
-                                move || usize::from(!state.editor_minimap.get()),
-                                vec![
-                                    (
-                                        SharedString::from(state.t("common.on")),
-                                        Box::new(move || state.editor_minimap.set(true)),
-                                    ),
-                                    (
-                                        SharedString::from(state.t("common.off")),
-                                        Box::new(move || state.editor_minimap.set(false)),
-                                    ),
-                                ],
-                            ),
-                        ))
-                        // Categorized Typography section (UI / Editor / Terminal + Fallback fonts)
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .pt(px(4.0))
-                                .child(
-                                    text(move || state.t("settings.typography"))
-                                        .text_size(move || px(state.ui_text_px()))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || tok(state.appearance.get(), "foreground")),
-                                )
-                                .child(
-                                    text(move || state.t("settings.fontFallbackHint"))
-                                        .text_size(move || px(state.ui_caption_px()))
-                                        .text_color(move || tok(state.appearance.get(), "fg-muted")),
-                                ),
-                        )
-                        // 1. UI font card
-                        .child(settings_card(
-                            state,
-                            "settings.uiSection",
-                            view()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(font_picker_row(
-                                    state,
-                                    "ui.primary",
-                                    open_picker,
-                                    "settings.primaryFont",
-                                    "settings.fontAutoUi",
-                                    state.ui_font_family,
-                                    all_fonts.clone(),
-                                    false,
-                                ))
-                                .child(font_picker_row(
-                                    state,
-                                    "ui.fallback",
-                                    open_picker,
-                                    "settings.fallbackFont",
-                                    "settings.fallbackNone",
-                                    state.ui_fallback_font_family,
-                                    all_fonts.clone(),
-                                    false,
-                                ))
-                                .child(size_stepper_row(
-                                    state,
-                                    "settings.fontSize",
-                                    state.ui_font_size,
-                                    1.0,
-                                    crate::ui::tokens::MIN_UI_FONT_SIZE,
-                                    crate::ui::tokens::MAX_UI_FONT_SIZE,
-                                    move || {
-                                        format!(
-                                            "{} / {}",
-                                            state.ui_small_px() as u32,
-                                            state.ui_badge_px() as u32
-                                        )
-                                    },
-                                ))
-                                .child(
-                                    view()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(move || {
-                                            if state.appearance.get() == AppearanceMode::Dark {
-                                                black_a(0.22)
-                                            } else {
-                                                slate_a(0.035)
-                                            }
-                                        })
-                                        .child(
-                                            text(move || state.t("settings.fontPreviewUi"))
-                                                .font_family(move || state.ui_font_stack())
-                                                .text_size(move || px(state.ui_text_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "foreground")
-                                                })
-                                                .number_of_lines(1),
-                                        ),
-                                ),
-                        ))
-                        // 2. Editor font card (Editor / Diff / Markdown)
-                        .child(settings_card(
-                            state,
-                            "settings.editorSection",
-                            view()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(font_picker_row(
-                                    state,
-                                    "editor.primary",
-                                    open_picker,
-                                    "settings.primaryFont",
-                                    "settings.fontAutoMono",
-                                    state.editor_font_family,
-                                    mono_fonts.clone(),
-                                    true,
-                                ))
-                                .child(font_picker_row(
-                                    state,
-                                    "editor.fallback",
-                                    open_picker,
-                                    "settings.fallbackFont",
-                                    "settings.fallbackNone",
-                                    state.editor_fallback_font_family,
-                                    all_fonts.clone(),
-                                    false,
-                                ))
-                                .child(size_stepper_row(
-                                    state,
-                                    "settings.fontSize",
-                                    state.editor_font_size,
-                                    0.5,
-                                    crate::ui::tokens::MIN_EDITOR_FONT_SIZE,
-                                    crate::ui::tokens::MAX_EDITOR_FONT_SIZE,
-                                    move || format!("{}px", state.editor_line_height_px() as u32),
-                                ))
-                                .child(line_height_row(
-                                    state,
-                                    state.editor_line_height,
-                                    &[("1.3", 1.3), ("1.4", 1.4), ("1.5", 1.5), ("1.65", 1.65)],
-                                ))
-                                .child(
-                                    view()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(move || {
-                                            if state.appearance.get() == AppearanceMode::Dark {
-                                                black_a(0.22)
-                                            } else {
-                                                slate_a(0.035)
-                                            }
-                                        })
-                                        .child(
-                                            text(move || state.t("settings.fontPreviewCode"))
-                                                .font_family(move || state.editor_font_stack())
-                                                .text_size(move || px(state.editor_font_size.get()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "foreground")
-                                                })
-                                                .number_of_lines(1),
-                                        ),
-                                ),
-                        ))
-                        // 3. Terminal preferences card
-                        .child(
-                            view()
-                                .rounded(px(10.0))
-                                .px(px(12.0))
-                                .py(px(10.0))
-                                .flex_col()
-                                .gap(px(10.0))
-                                .border_1()
-                                .bg(move || {
-                                    if state.appearance.get() == AppearanceMode::Dark {
-                                        white_a(0.04)
-                                    } else {
-                                        slate_a(0.04)
-                                    }
-                                })
-                                .border_color(move || glass_hairline(state))
-                                .child(
-                                    text(move || state.t("settings.terminal"))
-                                        .text_size(move || px(state.ui_text_px()))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || tok(state.appearance.get(), "foreground")),
-                                )
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .gap(px(1.0))
-                                                .child(
-                                                    text(move || state.t("settings.defaultShell"))
-                                                        .text_size(move || px(state.ui_small_px()))
-                                                        .text_color(move || {
-                                                            tok(state.appearance.get(), "fg-secondary")
-                                                        }),
-                                                )
-                                                .child(
-                                                    text(move || state.t("settings.defaultShellDesc"))
-                                                        .text_size(move || px(state.ui_caption_px()))
-                                                        .text_color(move || {
-                                                            tok(state.appearance.get(), "fg-muted")
-                                                        }),
-                                                ),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || {
-                                                let cur = state.term_default_shell.get();
-                                                DefaultShell::platform_options()
-                                                    .iter()
-                                                    .position(|o| *o == cur)
-                                                    .unwrap_or(0)
-                                            },
-                                            DefaultShell::platform_options()
-                                                .iter()
-                                                .map(|opt| {
-                                                    let opt = *opt;
-                                                    let label = if opt == DefaultShell::Auto {
-                                                        SharedString::from(state.t("common.auto"))
-                                                    } else {
-                                                        SharedString::from(opt.display_name())
-                                                    };
-                                                    (
-                                                        label,
-                                                        Box::new(move || {
-                                                            state.term_default_shell.set(opt);
-                                                            state.flash_status(state.tf(
-                                                                "msg.shellChanged",
-                                                                &[("shell", opt.display_name())],
-                                                            ));
-                                                        }) as Box<dyn Fn()>,
-                                                    )
-                                                })
-                                                .collect(),
-                                        )),
-                                )
-                                .child(font_picker_row(
-                                    state,
-                                    "term.primary",
-                                    open_picker,
-                                    "settings.primaryFont",
-                                    "settings.fontAutoMono",
-                                    state.term_font_family,
-                                    mono_fonts,
-                                    true,
-                                ))
-                                .child(font_picker_row(
-                                    state,
-                                    "term.fallback",
-                                    open_picker,
-                                    "settings.fallbackFont",
-                                    "settings.fallbackNone",
-                                    state.term_fallback_font_family,
-                                    all_fonts,
-                                    false,
-                                ))
-                                .child(size_stepper_row(
-                                    state,
-                                    "settings.fontSize",
-                                    state.term_font_size,
-                                    0.5,
-                                    crate::ui::tokens::MIN_TERM_FONT_SIZE,
-                                    crate::ui::tokens::MAX_TERM_FONT_SIZE,
-                                    move || {
-                                        let lh = crate::ui::tokens::snapped_line_height(
-                                            state.term_font_size.get(),
-                                            state.term_line_height.get(),
-                                        );
-                                        format!("{}px", lh as u32)
-                                    },
-                                ))
-                                .child(line_height_row(
-                                    state,
-                                    state.term_line_height,
-                                    &[("1.2", 1.2), ("1.36", 1.36), ("1.5", 1.5), ("1.65", 1.65)],
-                                ))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.fontWeight"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || {
-                                                let w = state.term_font_weight.get();
-                                                if w <= 450 {
-                                                    0
-                                                } else if w < 550 {
-                                                    1
-                                                } else {
-                                                    2
-                                                }
-                                            },
-                                            vec![
-                                                (
-                                                    SharedString::from(
-                                                        state.t("settings.weightRegular"),
-                                                    ),
-                                                    Box::new(move || {
-                                                        state.term_font_weight.set(400)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(
-                                                        state.t("settings.weightMedium"),
-                                                    ),
-                                                    Box::new(move || {
-                                                        state.term_font_weight.set(500)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(
-                                                        state.t("settings.weightSemiBold"),
-                                                    ),
-                                                    Box::new(move || {
-                                                        state.term_font_weight.set(600)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.scrolling"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || usize::from(!state.term_smooth_scroll.get()),
-                                            vec![
-                                                (
-                                                    SharedString::from(
-                                                        state.t("settings.scrollSmooth"),
-                                                    ),
-                                                    Box::new(move || {
-                                                        state.term_smooth_scroll.set(true)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(
-                                                        state.t("settings.scrollInstant"),
-                                                    ),
-                                                    Box::new(move || {
-                                                        state.term_smooth_scroll.set(false)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.cursorGlide"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || usize::from(!state.term_cursor_glide.get()),
-                                            vec![
-                                                (
-                                                    SharedString::from(state.t("common.on")),
-                                                    Box::new(move || {
-                                                        state.term_cursor_glide.set(true)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(state.t("common.off")),
-                                                    Box::new(move || {
-                                                        state.term_cursor_glide.set(false)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.cursorBlink"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || usize::from(!state.term_cursor_blink.get()),
-                                            vec![
-                                                (
-                                                    SharedString::from(state.t("common.on")),
-                                                    Box::new(move || {
-                                                        state.term_cursor_blink.set(true)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(state.t("common.off")),
-                                                    Box::new(move || {
-                                                        state.term_cursor_blink.set(false)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.cursorRounded"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || usize::from(!state.term_cursor_rounded.get()),
-                                            vec![
-                                                (
-                                                    SharedString::from(state.t("common.on")),
-                                                    Box::new(move || {
-                                                        state.term_cursor_rounded.set(true)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(state.t("common.off")),
-                                                    Box::new(move || {
-                                                        state.term_cursor_rounded.set(false)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.win32Input"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || usize::from(state.term_win32_input.get()),
-                                            vec![
-                                                (
-                                                    SharedString::from(state.t("common.off")),
-                                                    Box::new(move || {
-                                                        state.term_win32_input.set(false)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(state.t("common.on")),
-                                                    Box::new(move || {
-                                                        state.term_win32_input.set(true)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text(move || state.t("settings.diagnosticsBar"))
-                                                .text_size(move || px(state.ui_small_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-secondary")
-                                                }),
-                                        )
-                                        .child(sliding_seg_group(
-                                            state,
-                                            move || usize::from(state.term_show_debug_bar.get()),
-                                            vec![
-                                                (
-                                                    SharedString::from(state.t("settings.hidden")),
-                                                    Box::new(move || {
-                                                        state.term_show_debug_bar.set(false)
-                                                    }),
-                                                ),
-                                                (
-                                                    SharedString::from(state.t("common.show")),
-                                                    Box::new(move || {
-                                                        state.term_show_debug_bar.set(true)
-                                                    }),
-                                                ),
-                                            ],
-                                        )),
-                                ),
-                        )
-                        .child(update_settings_card(state))
-                        .child(herdr_core_settings_card(state))
-                        .child(extensions_settings_card(state))
-                        .child(
-                            text(settings_path_string())
-                                .font_family("monospace")
-                                .text_size(move || px(state.ui_caption_px()))
-                                .text_color(move || tok(state.appearance.get(), "fg-dim"))
-                                .px(px(4.0))
-                                .number_of_lines(1),
-                        ),
-                ),
-            ),
             ),
     )
 }

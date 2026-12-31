@@ -2910,7 +2910,7 @@ impl AppState {
         ];
         let proj = Project {
             id: id.clone(),
-            name: host.to_owned(),
+            name: remote_dir_name(cwd).unwrap_or_else(|| host.to_owned()),
             code: make_code(host, idx),
             accent: accents[idx % accents.len()],
             host_id: host.to_owned(),
@@ -5570,6 +5570,21 @@ pub fn base_name(p: &str) -> String {
         .to_owned()
 }
 
+/// Directory name of a remote project's working directory, or `None` when the
+/// path is empty or a placeholder (`""`, `"."`, `"~"`, a bare root).
+pub fn remote_dir_name(cwd: &str) -> Option<String> {
+    let c = cwd.trim();
+    if c.is_empty() || c == "." || c == ".." || c == "~" {
+        return None;
+    }
+    let name = base_name(c);
+    if name.is_empty() || name == "." || name == ".." || name == "/" {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 fn make_code(name_or_path: &str, idx: usize) -> String {
     let base = base_name(name_or_path);
     let parts: Vec<&str> = base
@@ -6144,5 +6159,26 @@ mod tab_tests {
             .as_ref()
             .unwrap();
         assert_eq!(leaf[0].name, "lib.rs");
+    }
+}
+
+#[cfg(test)]
+mod remote_dir_name_tests {
+    use super::remote_dir_name;
+
+    #[test]
+    fn extracts_directory_name_and_skips_placeholders() {
+        assert_eq!(
+            remote_dir_name("/home/dev/neo-yard").as_deref(),
+            Some("neo-yard")
+        );
+        assert_eq!(
+            remote_dir_name("/home/dev/neo-yard/").as_deref(),
+            Some("neo-yard")
+        );
+        assert_eq!(remote_dir_name(r"C:\work\app").as_deref(), Some("app"));
+        assert_eq!(remote_dir_name("."), None);
+        assert_eq!(remote_dir_name("  "), None);
+        assert_eq!(remote_dir_name("/"), None);
     }
 }

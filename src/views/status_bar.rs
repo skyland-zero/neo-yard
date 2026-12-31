@@ -250,11 +250,28 @@ pub fn status_bar(state: AppState) -> impl IntoElement {
             };
             let is_ssh = proj.host_id != "local";
             let proj_label = if is_ssh {
-                // Remote projects are named after the host; avoid `host · host`.
-                if proj.name.trim().is_empty() || proj.name.eq_ignore_ascii_case(&proj.host_id) {
-                    proj.host_id.clone()
-                } else {
-                    format!("{} · {}", proj.host_id, proj.name)
+                // Lead with the working directory's name (like local projects);
+                // keep the host as context, avoiding `host · host`. Fall back to
+                // the active terminal's live cwd when the project root is `.`.
+                let dir = crate::state::store::remote_dir_name(&proj.cwd)
+                    .or_else(|| {
+                        let tab = state.active_tab.get()?;
+                        if tab.kind != TabKind::Terminal || tab.project_id != proj.id {
+                            return None;
+                        }
+                        let sid = tab.live_session_id?;
+                        crate::state::store::remote_dir_name(&hc_hub().session(&sid).live_pwd.get())
+                    })
+                    .or_else(|| {
+                        let n = proj.name.trim();
+                        (!n.is_empty() && !n.eq_ignore_ascii_case(&proj.host_id))
+                            .then(|| n.to_owned())
+                    });
+                match dir {
+                    Some(d) if !d.eq_ignore_ascii_case(&proj.host_id) => {
+                        format!("{d} · {}", proj.host_id)
+                    }
+                    _ => proj.host_id.clone(),
                 }
             } else {
                 proj.name.clone()

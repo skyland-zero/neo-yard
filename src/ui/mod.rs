@@ -9,4 +9,5 @@ pub mod splitter;
 pub mod status_dot;
 pub mod themes;
 pub mod tokens;
+pub mod tooltip;
 pub mod window_controls;
