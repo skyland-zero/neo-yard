@@ -29,8 +29,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
   NSH_VERSION: "v0.12.0"
   ZIG_VERSION: "0.17.1"
 
@@ -105,8 +103,6 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
-      - uses: Mozilla-Actions/sccache-action@v0.0.9
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: agent-linux-x86_64
@@ -165,7 +161,6 @@ jobs:
       - name: Build libghostty-vt static library once
         if: steps.ghostty-cache.outputs.cache-hit != 'true'
         env:
-          RUSTC_WRAPPER: ""
           GHOSTTY_VT_FROM_SOURCE: "1"
           GHOSTTY_VT_CPU: baseline
         run: |
@@ -221,8 +216,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Mozilla-Actions/sccache-action@v0.0.9
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-win-deps-nsh-${{ env.NSH_VERSION }}
@@ -242,7 +235,6 @@ jobs:
           export GHOSTTY_VT_FROM_SOURCE=0
           export GHOSTTY_VT_LIB_DIR="$(cygpath -w "$PWD/.ci-cache/ghostty-vt")"
           cargo test --lib
-          sccache --show-stats || true
 
   package:
     name: Package desktop (${{ matrix.platform }}-${{ matrix.arch }})
@@ -274,8 +266,6 @@ jobs:
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ env.NSH_VERSION }}
-
-      - uses: Mozilla-Actions/sccache-action@v0.0.9
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -328,7 +318,6 @@ jobs:
           pwsh -NoProfile -File dev/package_release.ps1 -Version "$APP_VERSION" -Build "$APP_BUILD" -OutDir dist -SkipToolsBuild
           cp agents/yard-agent-windows-x86_64.exe "dist/v${APP_VERSION}/yard-agent-windows-x86_64.exe"
           ls -lh "dist/v${APP_VERSION}/"
-          sccache --show-stats || true
 
       - uses: actions/upload-artifact@v4
         with:
@@ -361,8 +350,6 @@ jobs:
         with:
           version: ${{ env.NSH_VERSION }}
           components: android
-
-      - uses: Mozilla-Actions/sccache-action@v0.0.9
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -425,7 +412,6 @@ jobs:
           cp "$apk" "dist-android/Yard-${APP_VERSION}-android-aarch64.apk"
           cp "$apk" dist-android/neo-yard-android-arm64-v8a.apk
           ls -lh dist-android/
-          sccache --show-stats || true
 
       - uses: actions/upload-artifact@v4
         with:

@@ -438,6 +438,7 @@ mod tests {
                                 },
                                 truncated_reset: false,
                                 source: yard_core::TranscriptSource::Claude,
+                                context_usage: None,
                             },
                         )
                     }

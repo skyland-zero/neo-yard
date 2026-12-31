@@ -82,3 +82,82 @@ jobs:
 
       - name: Run library unit tests
         run: cargo test --lib
+
+  warm-release-caches:
+    name: Warm Windows release caches
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      ZIG_VERSION: "0.17.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ghostty-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/ghostty-vt
+          key: ghostty-vt-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('crates/vendor/ghostty-vt-sys/GHOSTTY.lock', 'crates/vendor/ghostty-vt-sys/build.rs') }}
+
+      - if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build libghostty-vt static library once
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        env:
+          GHOSTTY_VT_FROM_SOURCE: "1"
+          GHOSTTY_VT_CPU: baseline
+        run: |
+          set -euo pipefail
+          cargo build --release -p ghostty-vt-sys --message-format=json-render-diagnostics > ghostty-build.jsonl
+          python - <<'PY'
+          import json, pathlib, shutil, sys
+          out_dir = None
+          for line in pathlib.Path("ghostty-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
+              try:
+                  msg = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if msg.get("reason") == "build-script-executed" and "ghostty-vt-sys" in msg.get("package_id", ""):
+                  out_dir = msg.get("out_dir")
+          print("ghostty-vt-sys out_dir:", out_dir)
+          candidates = []
+          if out_dir:
+              candidates.extend(pathlib.Path(out_dir).rglob("ghostty-vt-static.lib"))
+          if not candidates:
+              for root in ("target", "crates/target"):
+                  p = pathlib.Path(root)
+                  if p.exists():
+                      candidates.extend(p.rglob("ghostty-vt-static.lib"))
+          lib = next((c for c in candidates if "zig-out" in c.parts), candidates[0] if candidates else None)
+          if not lib:
+              print("No ghostty-vt-static.lib found; searched out_dir:", out_dir, file=sys.stderr)
+              sys.exit(1)
+          print("Selected lib:", lib)
+          dst = pathlib.Path(".ci-cache/ghostty-vt")
+          dst.mkdir(parents=True, exist_ok=True)
+          for item in lib.parent.iterdir():
+              if item.is_file():
+                  shutil.copy2(item, dst / item.name)
+          print("Staged:", [p.name for p in dst.iterdir()])
+          PY
+          rm -f ghostty-build.jsonl
+          ls -lh .ci-cache/ghostty-vt/
+
+      - id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/zig-out
+          key: tools-win-baseline-${{ env.ZIG_VERSION }}-${{ hashFiles('tools/build.zig', 'tools/**/*.zig', 'tools/common/*') }}
+
+      - name: Build native Windows tools (x86_64 baseline)
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd tools
+          zig build -Dtarget=x86_64-windows -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true --prefix zig-out
+          ls -lh zig-out/bin/
