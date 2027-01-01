@@ -91,7 +91,11 @@ pub fn run_with_channel_timeout<T>(
 /// connection itself must be discarded.
 pub fn is_connection_lost_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("yard-agent") {
+    // Wrapped attach failures (`yard-agent unavailable ...`) are retried by
+    // `backend_for` with a cooldown and must not be mistaken for an SSH loss.
+    // Raw `yard-agent` pipe/channel failures are channel-level losses: the
+    // cached backend must be pruned and reattached while SSH stays alive.
+    if lower.contains("yard-agent unavailable") {
         return false;
     }
     [
@@ -103,6 +107,11 @@ pub fn is_connection_lost_error(message: &str) -> bool {
         "channel is closed",
         "channel closed",
         "channel writer closed",
+        "yard-agent connection closed",
+        "yard-agent closed stdout",
+        "yard-agent read failed",
+        "yard-agent write failed",
+        "yard-agent pipe closed",
         "broken pipe",
         "connection reset",
         "connection aborted",
@@ -1269,6 +1278,18 @@ mod tests {
         assert!(is_connection_lost_error("hc writer closed"));
         assert!(is_channel_lost_error("hc writer closed"));
         assert!(is_channel_lost_error("channel writer closed"));
+        assert!(is_connection_lost_error("yard-agent connection closed"));
+        assert!(is_channel_lost_error("yard-agent connection closed"));
+        assert!(is_connection_lost_error("yard-agent closed stdout"));
+        assert!(is_connection_lost_error("yard-agent read failed: eof"));
+        assert!(is_connection_lost_error("yard-agent write failed: broken pipe"));
+        assert!(!is_ssh_transport_lost_error("yard-agent connection closed"));
+        assert!(!is_connection_lost_error(
+            "yard-agent unavailable on host `vps`: yard-agent connection closed"
+        ));
+        assert!(!is_connection_lost_error(
+            "yard-agent unavailable on host `vps`: protocol mismatch"
+        ));
         assert!(!is_channel_lost_error("SSH connection is closed"));
         assert!(!is_channel_lost_error("no active SSH connection"));
         assert!(!is_channel_lost_error("opening SSH channel timed out after 10s"));

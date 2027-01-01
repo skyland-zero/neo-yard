@@ -655,7 +655,7 @@ impl MobileCore {
     /// Failed attaches are retried after a short cooldown rather than
     /// permanently disabling the backend until a manual reconnect.
     pub fn backend_for(&self, host_id: Option<&str>) -> Result<Arc<MobileAgentBackend>, String> {
-        const ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(8);
+        const ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
         let (resolved_id, _) = self.connection_for(host_id)?;
         let lock = host_lock(&self.backend_locks, &resolved_id);
         let _guard = lock
@@ -692,9 +692,11 @@ impl MobileCore {
         let attached = match MobileAgentBackend::attach_ssh(&connection, windows_command.as_deref()) {
             Ok(backend) => backend,
             Err(err) => {
-                if is_connection_lost_error(&err) {
+                // Channel-level attach failures mean the backend pipe died on
+                // a still-live SSH session; prune closed attachments and retry
+                // shortly instead of showing a transcript read error.
+                if is_connection_lost_error(&err) || is_timeout_error(&err) {
                     self.note_transport_error(&resolved_id, Some(conn_id), &err);
-                    return Err(err);
                 }
                 if let Ok(mut errors) = self.backend_attach_errors.lock() {
                     errors.insert(resolved_id.clone(), (Instant::now(), err.clone()));
@@ -836,22 +838,27 @@ impl MobileCore {
         }
     }
 
+    /// Query whether the attached `yard-agent` advertises `transcript_watch`.
+    /// Returns `Err` for transient attach/ping failures so callers do not
+    /// permanently cache "unsupported" after a network hiccup.
+    pub fn transcript_watch_capability(&self, host_id: Option<&str>) -> Result<bool, String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.ping() {
+            Ok(info) => Ok(info
+                .features
+                .iter()
+                .any(|f| f == yard_core::FEATURE_TRANSCRIPT_WATCH)),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
     /// Whether the attached `yard-agent` advertises `transcript_watch`.
     pub fn supports_transcript_watch(&self, host_id: Option<&str>) -> bool {
-        let Ok(id) = self.resolve_host_id(host_id) else {
-            return false;
-        };
-        let Ok(backend) = self.backend_for(Some(&id)) else {
-            return false;
-        };
-        backend
-            .ping()
-            .map(|info| {
-                info.features
-                    .iter()
-                    .any(|f| f == yard_core::FEATURE_TRANSCRIPT_WATCH)
-            })
-            .unwrap_or(false)
+        self.transcript_watch_capability(host_id).unwrap_or(false)
     }
 
     /// Open a dedicated `yard-agent --watch` SSH channel for `path`.

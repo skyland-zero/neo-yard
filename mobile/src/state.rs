@@ -758,6 +758,36 @@ fn is_stale_transcript_error(err: &str) -> bool {
         || lower.contains("does not exist")
 }
 
+/// Backend/transport failures while fetching a transcript (dead `yard-agent`
+/// pipe, attach cooldown, SSH channel timeout, ...) are transient and must not
+/// be counted as file read failures that surface the retry error strip.
+/// Genuine transcript file/DB errors are returned by `yard-agent` itself.
+fn is_transient_transcript_error(err: &str) -> bool {
+    let trimmed = err.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    // Errors produced by `yard-agent` itself while reading the transcript file
+    // or OpenCode DB are real read failures even if the path happens to
+    // contain words like "yard-agent" or "connection closed".
+    if lower.starts_with("transcript ") || lower.starts_with("opencode ") {
+        return false;
+    }
+    if lower.contains("protocol mismatch") {
+        return false;
+    }
+    if is_connection_lost_error(err) || is_timeout_error(err) {
+        return true;
+    }
+    lower.starts_with("yard-agent")
+        || lower.starts_with("bad yard-agent")
+        || lower.contains("failed to start yard-agent")
+        || lower.contains("ssh session channel")
+        || lower.contains("failed to exec remote command")
+        || lower.contains("opening ssh channel")
+        || lower.contains("agent io lock poisoned")
+        || lower.contains("backend attach lock")
+        || lower.contains("unexpected response to transcript")
+}
+
 fn transcript_candidate_is_definitive(candidate: &TranscriptCandidate) -> bool {
     let reason = candidate.reason.to_ascii_lowercase();
     // An open `.jsonl` file descriptor on the process (or an explicit
@@ -1334,7 +1364,7 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
             }
             Err(err) => {
                 if existing_path.is_none() {
-                    result.transcript_failure = Some(if is_connection_lost_error(&err) {
+                    result.transcript_failure = Some(if is_transient_transcript_error(&err) {
                         TranscriptFailure::Transport(err)
                     } else {
                         TranscriptFailure::Unavailable(err)
@@ -1361,7 +1391,7 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
                 // transcript. Re-match once instead of surfacing a permanent
                 // read error for the same dead path.
                 if existing_path.as_deref() == Some(path.as_str())
-                    && !is_connection_lost_error(&err)
+                    && !is_transient_transcript_error(&err)
                     && let Ok(candidates) = core.transcript_match(
                         Some(&request.host_id),
                         &request.cwd,
@@ -1390,7 +1420,7 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
                     }
                 }
                 if !recovered {
-                    result.transcript_failure = Some(if is_connection_lost_error(&err) {
+                    result.transcript_failure = Some(if is_transient_transcript_error(&err) {
                         TranscriptFailure::Transport(err)
                     } else if existing_path.is_none() && is_stale_transcript_error(&err) {
                         // The freshly matched candidate vanished before the
@@ -2773,10 +2803,23 @@ impl AppState {
                     if is_ssh_transport_lost_error(err) {
                         transport_error = Some(err.clone());
                         next_status = Some(TranscriptStatus::TransportLost(err.clone()));
+                    } else {
+                        // A dead hc/yard-agent channel on a live SSH session is
+                        // rebuilt on the next poll; keep the last good
+                        // transcript and clear any stale read-error strip.
+                        if agent.transcript_path.is_some()
+                            && matches!(
+                                agent.transcript_status,
+                                TranscriptStatus::ReadFailed(_)
+                                    | TranscriptStatus::Unavailable(_)
+                            )
+                        {
+                            agent.transcript_status = TranscriptStatus::Found;
+                            changed = true;
+                        }
+                        self.reset_transcript_read_failures(&result.agent_id);
                     }
-                    // A dead hc/yard-agent channel on a live SSH session is
-                    // rebuilt on the next poll; keep the last good transcript
-                    // instead of flashing TransportLost over live chat.
+                    // Keep the previously matched path/cursor/usage/chat.
                 }
                 TranscriptFailure::Unavailable(err) => {
                     if !(watch_active && agent.transcript_path.is_some()) {
@@ -3153,8 +3196,10 @@ impl AppState {
                 let Some(core) = core_io::core() else {
                     return Ok(None);
                 };
-                if !core.supports_transcript_watch(Some(&host_work)) {
-                    return Ok(None);
+                match core.transcript_watch_capability(Some(&host_work)) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(err) => return Err(err),
                 }
                 core.open_transcript_watch(Some(&host_work), &path, cursor.as_ref(), Some(200))
                     .map(Some)
@@ -9739,6 +9784,72 @@ mod tests {
             assert!(agent.transcript_checked);
             assert_eq!(agent.chat.len(), 1);
             assert!(!agent.stale);
+        });
+    }
+
+    #[test]
+    fn backend_transcript_errors_are_transient_not_read_failed() {
+        assert!(is_transient_transcript_error(
+            "yard-agent connection closed"
+        ));
+        assert!(is_transient_transcript_error(
+            "yard-agent RPC timed out after 10s"
+        ));
+        assert!(is_transient_transcript_error(
+            "yard-agent unavailable on host `vps`: yard-agent connection closed"
+        ));
+        assert!(is_transient_transcript_error(
+            "opening SSH channel timed out after 10s"
+        ));
+        assert!(!is_transient_transcript_error(
+            "transcript metadata `/tmp/s.jsonl` failed: sharing violation"
+        ));
+        assert!(!is_transient_transcript_error(
+            "transcript read `/home/u/yard-agent/connection closed.jsonl` failed: sharing violation"
+        ));
+        assert!(!is_transient_transcript_error(
+            "opencode db not found: `/tmp/opencode.db`"
+        ));
+        assert!(!is_transient_transcript_error(
+            "yard-agent unavailable on host `vps`: protocol mismatch"
+        ));
+    }
+
+    #[test]
+    fn transient_channel_error_clears_stale_read_error_without_offline() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    if a.id == agent_id {
+                        a.transcript_status = TranscriptStatus::ReadFailed(
+                            "yard-agent connection closed".into(),
+                        );
+                    }
+                }
+            });
+            s.bump_transcript_read_failures(agent_id);
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: 0,
+                transcript_path: None,
+                transcript_started_ms: None,
+                tail: None,
+                transcript_failure: Some(TranscriptFailure::Transport(
+                    "yard-agent connection closed".into(),
+                )),
+                terminal_text: None,
+                terminal_err: None,
+            });
+            let agent = s.agents.get_untracked().into_iter().next().unwrap();
+            assert_eq!(agent.transcript_status, TranscriptStatus::Found);
+            assert_eq!(agent.chat.len(), 1);
+            assert!(!s.transcript_read_failures.borrow().contains_key(agent_id));
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(machine.online);
         });
     }
 
