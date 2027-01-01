@@ -8,10 +8,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use yard_backend::transcript::tail_events;
-use yard_core::{
-    ContextUsage, TranscriptCursor, TranscriptWatchEvent, TranscriptWatchRequest,
-};
+use yard_backend::transcript::{TailState, tail_events_with_state};
+use yard_core::{ContextUsage, TranscriptCursor, TranscriptWatchEvent, TranscriptWatchRequest};
 
 const JSONL_POLL_MS: u64 = 35;
 const OPENCODE_POLL_MS: u64 = 250;
@@ -35,6 +33,7 @@ struct WatchState {
     last_error: Option<String>,
     initial_sent: bool,
     drain: bool,
+    tail_state: TailState,
 }
 
 impl WatchState {
@@ -49,6 +48,7 @@ impl WatchState {
             last_error: None,
             initial_sent: false,
             drain: true,
+            tail_state: TailState::default(),
         }
     }
 
@@ -146,7 +146,9 @@ pub fn run() {
         if !w.should_poll() {
             continue;
         }
-        match tail_events(&w.path, w.cursor.as_ref(), w.max_items) {
+        let path = w.path.clone();
+        let cursor = w.cursor.clone();
+        match tail_events_with_state(&path, cursor.as_ref(), w.max_items, &mut w.tail_state) {
             Ok(tail) => {
                 let usage_changed = tail.context_usage != w.last_usage;
                 let should_send = !tail.items.is_empty()
@@ -199,6 +201,7 @@ fn handle_control(
             if let Some(w) = watch.as_mut() {
                 w.cursor = Some(cursor);
                 w.drain = true;
+                w.tail_state.reset();
             }
         }
         TranscriptWatchRequest::Unwatch => {
@@ -206,10 +209,7 @@ fn handle_control(
         }
         TranscriptWatchRequest::Ping => {
             *last_heartbeat = Instant::now();
-            let _ = send(
-                out,
-                &TranscriptWatchEvent::Heartbeat { ts_ms: now_ms() },
-            );
+            let _ = send(out, &TranscriptWatchEvent::Heartbeat { ts_ms: now_ms() });
         }
     }
 }
