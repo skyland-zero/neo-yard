@@ -2315,7 +2315,6 @@ struct LiveTabMeta {
     dirty: bool,
     pinned: bool,
     has_copy_target: bool,
-    is_agent: bool,
 }
 
 fn resolve_tab_live_meta(state: AppState, tab: &TabItem) -> LiveTabMeta {
@@ -2345,7 +2344,6 @@ fn resolve_tab_live_meta(state: AppState, tab: &TabItem) -> LiveTabMeta {
             dirty,
             pinned,
             has_copy_target,
-            is_agent: false,
         };
     }
 
@@ -2446,7 +2444,6 @@ fn resolve_tab_live_meta(state: AppState, tab: &TabItem) -> LiveTabMeta {
         dirty,
         pinned,
         has_copy_target,
-        is_agent: prog.is_agent || status.is_some(),
     }
 }
 
@@ -2915,11 +2912,7 @@ fn pane_tab_pill(
                         .transition_opacity()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .child(icon(
-                            if meta.is_agent {
-                                IconName::Sparkles
-                            } else {
-                                IconName::Terminal
-                            },
+                            IconName::Terminal,
                             11.5,
                             state.appearance,
                             "foreground",
