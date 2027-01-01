@@ -31,12 +31,11 @@ use crate::theme::{Palette, get_palette, motion_enabled, spring_for};
 const MIRROR_CHANNEL_MANIFEST_URL: &str = "https://dl.skyland.bond/latest.json";
 /// A host must stay online this long before a reconnect backoff counter resets.
 const STABLE_ONLINE_WINDOW: Duration = Duration::from_secs(5);
-/// Soft event-stream recovery attempts before escalating to a host reconnect.
-const EVENT_SOFT_RETRY_LIMIT: u32 = 2;
-/// Soft terminal attach/stream recovery attempts before escalating.
-const TERMINAL_SOFT_RETRY_LIMIT: u32 = 2;
+/// Soft channel/stream retries keep escalating their delay only up to this
+/// exponent (base 500ms -> 8s) instead of tearing down a live SSH session.
+const SOFT_RETRY_ATTEMPT_CAP: u32 = 4;
 /// Extra liveness probe retries after a foreground/network timeout.
-const REVALIDATE_RETRY_LIMIT: u32 = 1;
+const REVALIDATE_RETRY_LIMIT: u32 = 2;
 /// Network route-change debounce windows.
 const NETWORK_ROUTE_DEBOUNCE_MS: u64 = 800;
 const NETWORK_RESTORE_DEBOUNCE_MS: u64 = 300;
@@ -703,6 +702,30 @@ struct LiveRefreshResult {
     terminal_err: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostFailureKind {
+    /// The SSH transport itself is closed or stopped answering pings.
+    Transport,
+    /// SSH is alive; only an hc/agent/event/terminal channel failed.
+    Channel,
+}
+
+/// Classify a host RPC/channel error from a background thread. When the error
+/// is channel-level or a timeout, a direct SSH keepalive ping distinguishes a
+/// dead/half-open socket from a healthy SSH session with a stuck hc channel.
+fn classify_host_failure(core: &MobileCore, host_id: &str, err: &str) -> HostFailureKind {
+    if is_ssh_transport_lost_error(err) || !core.is_host_connected(host_id) {
+        return HostFailureKind::Transport;
+    }
+    if core
+        .ping_host_transport(host_id, Duration::from_secs(3))
+        .is_err()
+    {
+        return HostFailureKind::Transport;
+    }
+    HostFailureKind::Channel
+}
+
 /// Normalize an `app`/program hint the same way `yard-backend` does so the
 /// mobile picker and the remote matcher agree on agent families.
 pub(crate) fn normalize_agent_hint(hint: Option<&str>) -> String {
@@ -1164,20 +1187,28 @@ fn connect_worker(
     if force_fresh {
         let _ = core.disconnect_host(Some(host_id));
     } else if core.is_host_connected(host_id) {
-        // Reuse only a connection that still has an open hc channel and
-        // answers a quick liveness probe; a half-open socket must be torn
-        // down instead of reused blindly.
+        // Reuse the live SSH session whenever it still answers; if only the
+        // hc channel is stuck/closed, rebuild that channel on the same SSH
+        // connection instead of dropping every stream and reconnecting SSH.
         let alive = core.has_open_hc_client(host_id)
             && core
                 .hc_call(
                     Some(host_id),
                     "server.status",
                     serde_json::json!({}),
-                    Some(Duration::from_secs(2)),
+                    Some(Duration::from_secs(4)),
                 )
                 .is_ok();
         if !alive {
-            let _ = core.disconnect_host(Some(host_id));
+            let ssh_alive = core.is_host_connected(host_id)
+                && core
+                    .ping_host_transport(host_id, Duration::from_secs(3))
+                    .is_ok();
+            if ssh_alive {
+                core.reset_hc_client(host_id);
+            } else {
+                let _ = core.disconnect_host(Some(host_id));
+            }
         }
     }
     let started = Instant::now();
@@ -2443,7 +2474,9 @@ impl AppState {
     }
 
     /// Probe an already-online host after foreground/network changes. A
-    /// timeout or channel-level error gets one retry before declaring loss.
+    /// timeout or channel-level error rebuilds the hc channel and retries;
+    /// only a dead SSH transport (verified by an SSH keepalive ping) marks the
+    /// whole host offline.
     fn start_revalidate_probe(&self, host_id: &str, epoch: u64, attempt: u32) {
         if !self.core_status.core_available {
             return;
@@ -2458,13 +2491,19 @@ impl AppState {
         let host_apply = host_id.to_owned();
         let host_cleanup = host_id.to_owned();
         let core_work = Arc::clone(&core);
-        let work = move || {
-            core_work.hc_call(
+        let work = move || -> Result<(), (HostFailureKind, String)> {
+            match core_work.hc_call(
                 Some(&host_work),
                 "server.status",
                 serde_json::json!({}),
-                Some(Duration::from_secs(3)),
-            )
+                Some(Duration::from_secs(4)),
+            ) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let kind = classify_host_failure(&core_work, &host_work, &err);
+                    Err((kind, err))
+                }
+            }
         };
         self.run_background_guarded(
             work,
@@ -2485,34 +2524,40 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok(_) => st.apply_host_probe_ok(&host_apply, epoch),
-                    Err(err) => {
-                        if is_ssh_transport_lost_error(&err) {
-                            st.handle_host_transport_loss(&host_apply, &err, false);
-                        } else if is_connection_lost_error(&err) || is_timeout_error(&err) {
-                            if attempt < REVALIDATE_RETRY_LIMIT {
-                                let retry_st = st.clone();
-                                let retry_host = host_apply.clone();
-                                if st.runtime_available {
-                                    st.spawn_app(async move {
-                                        timer(Duration::from_millis(800)).await;
-                                        if retry_st.epoch_is_current(&retry_host, epoch)
-                                            && retry_st.network_online.get()
-                                            && retry_st.app_lifecycle.get() == Lifecycle::Active
-                                        {
-                                            retry_st.start_revalidate_probe(
-                                                &retry_host,
-                                                epoch,
-                                                attempt + 1,
-                                            );
-                                        }
-                                    });
-                                } else {
-                                    st.start_revalidate_probe(&host_apply, epoch, attempt + 1);
+                    Ok(()) => st.apply_host_probe_ok(&host_apply, epoch),
+                    Err((HostFailureKind::Transport, err)) => {
+                        st.handle_host_transport_loss(&host_apply, &err, false);
+                    }
+                    Err((HostFailureKind::Channel, _err)) => {
+                        if let Some(core) = core_io::core() {
+                            core.reset_hc_client(&host_apply);
+                        }
+                        let (delay, next_attempt) = if attempt < REVALIDATE_RETRY_LIMIT {
+                            (
+                                backoff_delay_jittered(attempt, host_seed(&host_apply)),
+                                attempt + 1,
+                            )
+                        } else {
+                            (Duration::from_secs(5), 0)
+                        };
+                        let retry_st = st.clone();
+                        let retry_host = host_apply.clone();
+                        if st.runtime_available {
+                            st.spawn_app(async move {
+                                timer(delay).await;
+                                if retry_st.epoch_is_current(&retry_host, epoch)
+                                    && retry_st.network_online.get()
+                                    && retry_st.app_lifecycle.get() == Lifecycle::Active
+                                {
+                                    retry_st.start_revalidate_probe(
+                                        &retry_host,
+                                        epoch,
+                                        next_attempt,
+                                    );
                                 }
-                            } else {
-                                st.handle_host_transport_loss(&host_apply, &err, false);
-                            }
+                            });
+                        } else if attempt < REVALIDATE_RETRY_LIMIT {
+                            st.start_revalidate_probe(&host_apply, epoch, attempt + 1);
                         }
                     }
                 }
@@ -3889,9 +3934,6 @@ impl AppState {
             if pending {
                 return;
             }
-            if self.terminal_retry_attempts.get() >= 5 {
-                return;
-            }
             self.terminal_failed_key.borrow_mut().take();
             self.terminal_retry_at.borrow_mut().take();
         }
@@ -3930,13 +3972,31 @@ impl AppState {
         let address_for = address.clone();
         let st = self.clone();
         self.spawn_app(async move {
-            let res = blocking(move || {
-                core.terminal_attach(Some(&host_for), &address_for, cols, rows, 2000, display)
-            })
+            let res = blocking(
+                move || -> Result<Arc<MobileTerminalSession>, (HostFailureKind, String)> {
+                    match core.terminal_attach(
+                        Some(&host_for),
+                        &address_for,
+                        cols,
+                        rows,
+                        2000,
+                        display,
+                    ) {
+                        Ok(session) => Ok(session),
+                        Err(err) => {
+                            let kind = classify_host_failure(&core, &host_for, &err);
+                            Err((kind, err))
+                        }
+                    }
+                },
+            )
             .await;
             let result = match res {
                 Ok(inner) => inner,
-                Err(err) => Err(format!("终端连接任务失败：{err}")),
+                Err(err) => Err((
+                    HostFailureKind::Channel,
+                    format!("终端连接任务失败：{err}"),
+                )),
             };
             if st.terminal_attach_gen.get() != attach_gen
                 || !st.epoch_is_current(&host, host_epoch)
@@ -3975,17 +4035,17 @@ impl AppState {
                     st.terminal_clear_pending.set(true);
                     st.start_terminal_feed(attach_gen, host_epoch, Arc::clone(&session));
                 }
-                Err(err) => {
-                    if is_ssh_transport_lost_error(&err) {
-                        st.handle_host_transport_loss(&host, &err, false);
-                        return;
-                    }
+                Err((HostFailureKind::Transport, err)) => {
+                    st.handle_host_transport_loss(&host, &err, false);
+                }
+                Err((HostFailureKind::Channel, err)) => {
                     let soft = is_connection_lost_error(&err) || is_timeout_error(&err);
                     let attempts = st.terminal_retry_attempts.get().saturating_add(1);
                     st.terminal_retry_attempts.set(attempts);
-                    if soft && attempts > TERMINAL_SOFT_RETRY_LIMIT {
-                        st.handle_host_transport_loss(&host, &err, false);
-                        return;
+                    if soft && attempts >= 2 {
+                        if let Some(core) = core_io::core() {
+                            core.reset_hc_client(&host);
+                        }
                     }
                     st.terminal_failed_key.borrow_mut().replace(key.clone());
                     if soft {
@@ -3993,9 +4053,9 @@ impl AppState {
                     } else {
                         st.terminal_status.set(TerminalStatus::Error(err));
                     }
-                    if attempts <= 5 {
+                    if soft || attempts <= 5 {
                         let delay = backoff_delay_jittered(
-                            attempts.saturating_sub(1),
+                            attempts.saturating_sub(1).min(SOFT_RETRY_ATTEMPT_CAP),
                             host_seed(&host),
                         );
                         st.terminal_retry_at
@@ -4109,7 +4169,10 @@ impl AppState {
         self.terminal_failed_key.borrow_mut().replace(key.clone());
         let attempts = self.terminal_retry_attempts.get().saturating_add(1);
         self.terminal_retry_attempts.set(attempts);
-        let delay = backoff_delay_jittered(attempts.saturating_sub(1), host_seed(host));
+        let delay = backoff_delay_jittered(
+            attempts.saturating_sub(1).min(SOFT_RETRY_ATTEMPT_CAP),
+            host_seed(host),
+        );
         self.terminal_retry_at
             .borrow_mut()
             .replace(Instant::now() + delay);
@@ -6582,6 +6645,10 @@ impl AppState {
     }
 
     fn probe_host_after_network_change(&self, host_id: &str) {
+        self.probe_host_after_network_change_attempt(host_id, 0);
+    }
+
+    fn probe_host_after_network_change_attempt(&self, host_id: &str, attempt: u32) {
         if !self.core_status.core_available {
             self.reconnect_host_for_network_change(host_id);
             return;
@@ -6590,7 +6657,7 @@ impl AppState {
             self.reconnect_host_for_network_change(host_id);
             return;
         };
-        if !core.is_host_connected(host_id) || !core.has_open_hc_client(host_id) {
+        if !core.is_host_connected(host_id) {
             self.reconnect_host_for_network_change(host_id);
             return;
         }
@@ -6602,13 +6669,19 @@ impl AppState {
         let host_apply = host_id.to_owned();
         let host_cleanup = host_id.to_owned();
         let core_work = Arc::clone(&core);
-        let work = move || {
-            core_work.hc_call(
+        let work = move || -> Result<(), (HostFailureKind, String)> {
+            match core_work.hc_call(
                 Some(&host_work),
                 "server.status",
                 serde_json::json!({}),
-                Some(Duration::from_secs(2)),
-            )
+                Some(Duration::from_secs(4)),
+            ) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let kind = classify_host_failure(&core_work, &host_work, &err);
+                    Err((kind, err))
+                }
+            }
         };
         self.run_background_guarded(
             work,
@@ -6629,8 +6702,44 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok(_) => st.apply_host_probe_ok(&host_apply, epoch),
-                    Err(_) => st.reconnect_host_for_network_change(&host_apply),
+                    Ok(()) => st.apply_host_probe_ok(&host_apply, epoch),
+                    Err((HostFailureKind::Transport, _err)) => {
+                        st.reconnect_host_for_network_change(&host_apply);
+                    }
+                    Err((HostFailureKind::Channel, _err)) => {
+                        if let Some(core) = core_io::core() {
+                            core.reset_hc_client(&host_apply);
+                        }
+                        let (delay, next_attempt) = if attempt < REVALIDATE_RETRY_LIMIT {
+                            (
+                                backoff_delay_jittered(attempt, host_seed(&host_apply)),
+                                attempt + 1,
+                            )
+                        } else {
+                            (Duration::from_secs(5), 0)
+                        };
+                        let retry_st = st.clone();
+                        let retry_host = host_apply.clone();
+                        if st.runtime_available {
+                            st.spawn_app(async move {
+                                timer(delay).await;
+                                if retry_st.epoch_is_current(&retry_host, epoch)
+                                    && retry_st.network_online.get()
+                                    && retry_st.app_lifecycle.get() == Lifecycle::Active
+                                {
+                                    retry_st.probe_host_after_network_change_attempt(
+                                        &retry_host,
+                                        next_attempt,
+                                    );
+                                }
+                            });
+                        } else if attempt < REVALIDATE_RETRY_LIMIT {
+                            st.probe_host_after_network_change_attempt(
+                                &host_apply,
+                                attempt + 1,
+                            );
+                        }
+                    }
                 }
             },
         );
@@ -6729,10 +6838,24 @@ impl AppState {
         let host_apply = host_id.to_owned();
         let st = self.clone();
         self.spawn_app(async move {
-            let res = blocking(move || core.events_attach(Some(&host_work))).await;
+            let res = blocking(
+                move || -> Result<Arc<MobileEventSession>, (HostFailureKind, String)> {
+                    match core.events_attach(Some(&host_work)) {
+                        Ok(session) => Ok(session),
+                        Err(err) => {
+                            let kind = classify_host_failure(&core, &host_work, &err);
+                            Err((kind, err))
+                        }
+                    }
+                },
+            )
+            .await;
             let res = match res {
                 Ok(inner) => inner,
-                Err(err) => Err(format!("事件流连接任务失败：{err}")),
+                Err(err) => Err((
+                    HostFailureKind::Channel,
+                    format!("事件流连接任务失败：{err}"),
+                )),
             };
             st.events_attach_inflight
                 .borrow_mut()
@@ -6751,41 +6874,32 @@ impl AppState {
                     st.event_attach_attempts.borrow_mut().remove(&host_apply);
                     st.apply_event_session(&host_apply, &session);
                 }
-                Err(err) => {
-                    if is_ssh_transport_lost_error(&err) {
-                        st.handle_host_transport_loss(&host_apply, &err, false);
-                    } else if is_connection_lost_error(&err) || is_timeout_error(&err) {
-                        let attempt = {
-                            let mut attempts = st.event_attach_attempts.borrow_mut();
-                            let entry = attempts.entry(host_apply.clone()).or_insert(0);
-                            let attempt = *entry;
-                            *entry = entry.saturating_add(1);
-                            attempt
-                        };
-                        if attempt < EVENT_SOFT_RETRY_LIMIT {
-                            let delay = backoff_delay_jittered(attempt, host_seed(&host_apply));
-                            st.event_retry_at
-                                .borrow_mut()
-                                .insert(host_apply, Instant::now() + delay);
-                        } else {
-                            st.handle_host_transport_loss(&host_apply, &err, false);
+                Err((HostFailureKind::Transport, err)) => {
+                    st.handle_host_transport_loss(&host_apply, &err, false);
+                }
+                Err((HostFailureKind::Channel, err)) => {
+                    // The SSH session is alive; only the hc/event channel
+                    // failed. Rebuild the hc channel and keep retrying with
+                    // capped backoff instead of tearing down the whole host.
+                    let attempt = {
+                        let mut attempts = st.event_attach_attempts.borrow_mut();
+                        let entry = attempts.entry(host_apply.clone()).or_insert(0);
+                        let attempt = *entry;
+                        *entry = entry.saturating_add(1);
+                        attempt
+                    };
+                    if attempt >= 1 || is_connection_lost_error(&err) {
+                        if let Some(core) = core_io::core() {
+                            core.reset_hc_client(&host_apply);
                         }
-                    } else {
-                        let attempt = {
-                            let mut attempts = st.event_attach_attempts.borrow_mut();
-                            let entry = attempts.entry(host_apply.clone()).or_insert(0);
-                            let attempt = *entry;
-                            *entry = entry.saturating_add(1);
-                            attempt
-                        };
-                        let delay = backoff_delay_jittered(
-                            attempt.saturating_add(1),
-                            host_seed(&host_apply),
-                        );
-                        st.event_retry_at
-                            .borrow_mut()
-                            .insert(host_apply, Instant::now() + delay);
                     }
+                    let delay = backoff_delay_jittered(
+                        attempt.min(SOFT_RETRY_ATTEMPT_CAP),
+                        host_seed(&host_apply),
+                    );
+                    st.event_retry_at
+                        .borrow_mut()
+                        .insert(host_apply, Instant::now() + delay);
                 }
             }
         });
@@ -7217,7 +7331,15 @@ impl AppState {
         let host_owned = host_id.to_owned();
         let name_for_work = machine_name.clone();
         let host_for_work = host_owned.clone();
-        let work = move || sync_sessions_blocking(&core, &host_for_work, &name_for_work);
+        let work = move || -> Result<Vec<AgentSession>, (HostFailureKind, String)> {
+            match sync_sessions_blocking(&core, &host_for_work, &name_for_work) {
+                Ok(sessions) => Ok(sessions),
+                Err(err) => {
+                    let kind = classify_host_failure(&core, &host_for_work, &err);
+                    Err((kind, err))
+                }
+            }
+        };
         let host_for_apply = host_owned;
         let host_for_cleanup = host_for_apply.clone();
         let name_for_apply = machine_name;
@@ -7277,26 +7399,27 @@ impl AppState {
                         ));
                     }
                 }
-                Err(err) => {
-                    if is_ssh_transport_lost_error(&err) {
-                        st.handle_host_transport_loss(&host_for_apply, &err, announce);
-                    } else {
-                        if is_connection_lost_error(&err) || is_timeout_error(&err) {
-                            // Channel-level/temporary sync failure: keep the
-                            // host online and let the supervisor retry soon.
-                            st.last_sync.borrow_mut().remove(&host_for_apply);
-                        }
-                        st.machines.update(|list| {
-                            for m in list.iter_mut() {
-                                if m.id == host_for_apply {
-                                    m.last_error = Some(err.clone());
-                                }
+                Err((HostFailureKind::Transport, err)) => {
+                    st.handle_host_transport_loss(&host_for_apply, &err, announce);
+                }
+                Err((HostFailureKind::Channel, err)) => {
+                    // Channel-level/temporary sync failure: keep the SSH host
+                    // online, rebuild a stuck hc channel, and let the
+                    // supervisor retry soon.
+                    if let Some(core) = core_io::core() {
+                        core.reset_hc_client(&host_for_apply);
+                    }
+                    st.last_sync.borrow_mut().remove(&host_for_apply);
+                    st.machines.update(|list| {
+                        for m in list.iter_mut() {
+                            if m.id == host_for_apply {
+                                m.last_error = Some(err.clone());
                             }
-                        });
-                        st.mark_cache_dirty();
-                        if announce {
-                            st.show_toast(format!("同步 {name_for_apply} 失败：{err}"));
                         }
+                    });
+                    st.mark_cache_dirty();
+                    if announce {
+                        st.show_toast(format!("同步 {name_for_apply} 失败：{err}"));
                     }
                 }
             }

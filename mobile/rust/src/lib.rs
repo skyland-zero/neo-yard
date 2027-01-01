@@ -929,6 +929,30 @@ impl MobileCore {
             .is_some_and(|client| !client.is_closed())
     }
 
+    /// Direct SSH transport liveness check (independent of `hc` channels).
+    pub fn ping_host_transport(&self, host_id: &str, timeout: Duration) -> Result<(), String> {
+        let (_, connection) = self.connection_for(Some(host_id))?;
+        connection.ping_transport(timeout)
+    }
+
+    /// Drop and close the cached `hc connect` channel for a host while keeping
+    /// the SSH session itself alive. The next hc/event/terminal attach opens a
+    /// fresh framed channel on the same SSH connection.
+    pub fn reset_hc_client(&self, host_id: &str) -> bool {
+        let removed = self
+            .hc_clients
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(host_id));
+        match removed {
+            Some(client) => {
+                client.close();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Invalidate a host only if it still points at `instance_id`, so a late
     /// cleanup task cannot tear down a newer connection established meanwhile.
     pub fn invalidate_host_instance(&self, host_id: &str, instance_id: Option<u64>) -> bool {

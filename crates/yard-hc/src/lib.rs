@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -339,10 +339,6 @@ impl EventLines {
     }
 }
 
-/// Bounded per-stream queue. A consumer that falls this far behind loses its
-/// stream (drains what is queued, then sees the sender disconnect) so one slow
-/// stream cannot grow memory or block other streams on the same connection.
-const STREAM_QUEUE_CAP: usize = 128;
 /// Bounded buffer for frames that arrive between a channel's RPC reply and
 /// the registration of its stream.
 const EARLY_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -352,7 +348,7 @@ const EARLY_MAX_EVENTS: usize = 512;
 struct Routes {
     closed: bool,
     replies: HashMap<u64, Sender<Result<Value, String>>>,
-    streams: HashMap<u32, SyncSender<StreamEvent>>,
+    streams: HashMap<u32, Sender<StreamEvent>>,
     /// Frames that arrived for a channel before its attach/subscribe reply registered it.
     early: HashMap<u32, Vec<StreamEvent>>,
     early_bytes: usize,
@@ -392,7 +388,7 @@ impl Routes {
             let _ = waiter.send(Err(reason.to_owned()));
         }
         for (_, stream) in self.streams.drain() {
-            let _ = stream.try_send(StreamEvent::Lost);
+            let _ = stream.send(StreamEvent::Lost);
         }
         self.early.clear();
         self.early_bytes = 0;
@@ -451,7 +447,7 @@ pub struct TerminalRunSpec {
 /// Active connection to `herdr-core` via `hc connect`.
 pub struct HcClient {
     hello: Value,
-    tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    tx: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
     routes: Arc<Mutex<Routes>>,
     next_id: AtomicU64,
     child: Mutex<Option<Child>>,
@@ -555,9 +551,10 @@ impl HcClient {
         }
         let hello = hello_msg.get("result").cloned().unwrap_or(Value::Null);
 
-        // Bounded outbound queue: a stalled transport fails fast instead of
-        // growing memory without limit.
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(512);
+        // Unbounded frame queue like herdr-app's client: the transport's own
+        // bounded write queue applies backpressure, while bursts of credits /
+        // input frames must never fail the shared hc connection.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let tx_slot = Arc::new(Mutex::new(Some(tx)));
         let routes = Arc::new(Mutex::new(Routes::default()));
 
@@ -621,13 +618,9 @@ impl HcClient {
                     if guard.closed || guard.closed_streams.contains(&channel) {
                         continue;
                     }
-                    if let Some(st) = guard.streams.get(&channel) {
-                        let outcome = st.try_send(ev);
-                        let lost = match outcome {
-                            Ok(()) => closing,
-                            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => true,
-                        };
-                        if lost {
+                    if let Some(st) = guard.streams.get(&channel).cloned() {
+                        let delivered = st.send(ev).is_ok();
+                        if closing || !delivered {
                             guard.mark_stream_closed(channel);
                         }
                     } else {
@@ -662,7 +655,7 @@ impl HcClient {
 
     fn send_frame(&self, frame: Vec<u8>) -> bool {
         let outcome = match self.tx.lock() {
-            Ok(guard) => guard.as_ref().map(|tx| tx.try_send(frame)),
+            Ok(guard) => guard.as_ref().map(|tx| tx.send(frame)),
             Err(_) => None,
         };
         match outcome {
@@ -739,15 +732,15 @@ impl HcClient {
     }
 
     fn register_stream(&self, channel: u32, automatic_input: bool) -> Receiver<StreamEvent> {
-        let (stx, srx) = mpsc::sync_channel(STREAM_QUEUE_CAP);
+        let (stx, srx) = mpsc::channel();
         let mut guard = self.routes.lock().unwrap();
         if guard.closed || guard.closed_streams.contains(&channel) {
-            let _ = stx.try_send(StreamEvent::Lost);
+            let _ = stx.send(StreamEvent::Lost);
             return srx;
         }
         if guard.early_overflow.remove(&channel) {
             guard.mark_stream_closed(channel);
-            let _ = stx.try_send(StreamEvent::Lost);
+            let _ = stx.send(StreamEvent::Lost);
             return srx;
         }
         if let Some(early) = guard.early.remove(&channel) {
@@ -761,11 +754,9 @@ impl HcClient {
             guard.early_bytes = guard.early_bytes.saturating_sub(bytes);
             guard.early_events = guard.early_events.saturating_sub(early.len());
             for item in early {
-                if let Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) =
-                    stx.try_send(item)
-                {
+                if stx.send(item).is_err() {
                     guard.mark_stream_closed(channel);
-                    let _ = stx.try_send(StreamEvent::Lost);
+                    let _ = stx.send(StreamEvent::Lost);
                     return srx;
                 }
             }
@@ -1395,4 +1386,124 @@ mod tests {
         assert_eq!(line_params["no_parent"], true);
         assert!(line_params.get("argv").is_none());
     }
+    #[test]
+    fn stream_burst_over_old_queue_cap_is_not_dropped() {
+        let (c2s_reader, c2s_writer) = std::io::pipe().expect("c2s pipe");
+        let (s2c_reader, mut s2c_writer) = std::io::pipe().expect("s2c pipe");
+
+        let server = thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_reader);
+            let mut hello = String::new();
+            reader.read_line(&mut hello).expect("read hello");
+            s2c_writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"server\":\"hc-test\"}}\n")
+                .expect("hello reply");
+            s2c_writer.flush().expect("flush hello");
+            let (channel, kind, payload) = read_frame(&mut reader).expect("attach request");
+            assert_eq!(channel, 0);
+            assert_eq!(kind, FRAME_DATA);
+            let req: Value = serde_json::from_slice(&payload).expect("request json");
+            assert_eq!(req["method"], "terminal.attach");
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "channel": 5, "terminal": { "address": "t1" } }
+            });
+            s2c_writer
+                .write_all(&encode_frame(0, FRAME_DATA, reply.to_string().as_bytes()))
+                .expect("attach reply");
+            // 300 frames exceed the old 128-slot stream queue while the
+            // client is still processing the attach reply.
+            for index in 0..300u32 {
+                let payload = index.to_le_bytes();
+                s2c_writer
+                    .write_all(&encode_frame(5, FRAME_DATA, &payload))
+                    .expect("stream frame");
+            }
+            s2c_writer.flush().expect("flush frames");
+            let mut sink = [0u8; 1];
+            let _ = reader.read(&mut sink);
+        });
+
+        let client = HcClient::from_io(s2c_reader, c2s_writer).expect("from_io");
+        let attached = client
+            .terminal_attach("t1", 80, 24, 0, json!({}))
+            .expect("terminal_attach");
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while received.len() < 300 && std::time::Instant::now() < deadline {
+            match attached.stream.recv_timeout(Duration::from_millis(50)) {
+                Ok(StreamEvent::Data(bytes)) => received.push(bytes),
+                Ok(other) => panic!("unexpected stream event: {other:?}"),
+                Err(_) => {}
+            }
+        }
+        assert_eq!(received.len(), 300);
+        assert_eq!(received[0], 0u32.to_le_bytes());
+        assert_eq!(received[299], 299u32.to_le_bytes());
+        assert!(!client.is_closed());
+        client.close();
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn outbound_frame_burst_does_not_fail_shared_connection() {
+        struct SlowWriter {
+            hello_done: bool,
+            blocked: Sender<()>,
+            release: Receiver<()>,
+            open: bool,
+        }
+        impl Write for SlowWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.hello_done {
+                    self.hello_done = true;
+                    return Ok(buf.len());
+                }
+                if !self.open {
+                    let _ = self.blocked.send(());
+                    let _ = self.release.recv();
+                    self.open = true;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (reader, mut hello_writer) = std::io::pipe().expect("s2c pipe");
+        hello_writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"server\":\"hc-test\"}}\n")
+            .expect("hello reply");
+        hello_writer.flush().expect("flush hello");
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let client = HcClient::from_io(
+            reader,
+            SlowWriter {
+                hello_done: false,
+                blocked: blocked_tx,
+                release: release_rx,
+                open: false,
+            },
+        )
+        .expect("from_io");
+        // First frame stalls the writer thread, then a burst far beyond the
+        // old 512-frame queue must still be accepted without closing hc.
+        assert!(client.send_credit(1, 1));
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer blocked");
+        for _ in 0..600 {
+            assert!(client.send_credit(1, 1));
+        }
+        assert!(!client.is_closed());
+        let _ = release_tx.send(());
+        thread::sleep(Duration::from_millis(20));
+        assert!(!client.is_closed());
+        client.close();
+        drop(hello_writer);
+    }
+
 }

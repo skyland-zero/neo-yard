@@ -731,10 +731,12 @@ impl SshConnection {
         };
         let config = Arc::new(russh::client::Config {
             inactivity_timeout: None,
-            // Detect dead mobile links sooner; foreground/network transitions
-            // also trigger an immediate liveness check.
+            // Match herdr-core's OpenSSH remote link (ServerAliveInterval=15,
+            // ServerAliveCountMax=4): tolerate brief Wi-Fi power-save/roaming
+            // gaps without tearing down the whole SSH session. Foreground and
+            // network transitions still trigger an immediate liveness check.
             keepalive_interval: Some(Duration::from_secs(15)),
-            keepalive_max: 2,
+            keepalive_max: 4,
             nodelay: true,
             ..Default::default()
         });
@@ -848,6 +850,34 @@ impl SshConnection {
             self.connected.store(false, Ordering::SeqCst);
         }
         alive
+    }
+
+    /// Send an SSH-level keepalive ping and wait for the server's global
+    /// request reply. Used to distinguish a dead/half-open SSH socket from a
+    /// healthy SSH session whose `hc`/agent channel merely broke.
+    pub fn ping_transport(&self, timeout: Duration) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("SSH connection is closed".to_owned());
+        }
+        let outcome = self.runtime.block_on(async {
+            match tokio::time::timeout(timeout, async {
+                let handle = self.handle.lock().await;
+                handle.send_ping().await
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(format!("SSH keepalive ping failed: {err}")),
+                Err(_) => Err(format!(
+                    "SSH keepalive ping timed out after {}s",
+                    timeout.as_secs()
+                )),
+            }
+        });
+        if outcome.is_err() && !self.is_connected() {
+            self.connected.store(false, Ordering::SeqCst);
+        }
+        outcome
     }
 
     /// Open an SSH exec channel and bridge it into blocking IO handles.

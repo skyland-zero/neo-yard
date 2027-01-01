@@ -19,7 +19,7 @@ use crate::hc_client::MobileHcClient;
 /// Keep at most this many unread bytes between the socket reader and the UI.
 /// The reader stops draining the stream while the buffer is full; once the UI
 /// consumes bytes it sends credit, so the core cannot outrun slow rendering.
-pub const MAX_PENDING_BYTES: usize = 512 * 1024;
+pub const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 
 /// Lifecycle of one attached terminal stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
