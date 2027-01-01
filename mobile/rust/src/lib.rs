@@ -712,6 +712,40 @@ impl MobileCore {
         result
     }
 
+    /// List one remote directory via the attached `yard-agent` backend.
+    /// Used by the mobile New Session folder picker.
+    pub fn list_dir(
+        &self,
+        host_id: Option<&str>,
+        path: &str,
+    ) -> Result<Vec<yard_core::DirEntry>, String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.list_dir(path) {
+            Ok(entries) => Ok(entries),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// List drives / filesystem roots on a connected host via `yard-agent`.
+    pub fn list_drives(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Vec<yard_core::DriveEntry>, String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.list_drives() {
+            Ok(drives) => Ok(drives),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
     /// Run a fixed read-only Agent CLI command (for example
     /// `pi --list-models` or `opencode models`) on a connected host over the
     /// existing SSH connection and return its stdout. Never opens a terminal

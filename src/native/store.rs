@@ -262,6 +262,9 @@ pub struct HcHub {
     notify_seq: Cell<u64>,
     bound_seq: Cell<u64>,
     seen_high: RefCell<HashMap<String, u64>>,
+    locally_closed: RefCell<HashSet<String>>,
+    last_synced_titles: RefCell<HashMap<String, Option<String>>>,
+    backfilled_addrs: RefCell<HashSet<String>>,
     client: RefCell<Option<Arc<HcClient>>>,
     events: RefCell<EventLines>,
     sessions: RefCell<HashMap<String, Rc<LiveTerm>>>,
@@ -282,6 +285,9 @@ impl HcHub {
                 notify_seq: Cell::new(0),
                 bound_seq: Cell::new(0),
                 seen_high: RefCell::new(HashMap::new()),
+                locally_closed: RefCell::new(HashSet::new()),
+                last_synced_titles: RefCell::new(HashMap::new()),
+                backfilled_addrs: RefCell::new(HashSet::new()),
                 client: RefCell::new(None),
                 events: RefCell::new(EventLines::default()),
                 sessions: RefCell::new(HashMap::new()),
@@ -308,6 +314,49 @@ impl HcHub {
 
     pub fn seen_high_water(&self, addr: &str) -> Option<u64> {
         self.seen_high.borrow().get(addr).copied()
+    }
+
+    pub fn mark_tab_locally_closed(&self, addr: &str) {
+        self.locally_closed.borrow_mut().insert(addr.to_owned());
+        self.backfilled_addrs.borrow_mut().remove(addr);
+    }
+
+    pub fn clear_tab_locally_closed(&self, addr: &str) {
+        self.locally_closed.borrow_mut().remove(addr);
+    }
+
+    pub fn is_tab_locally_closed(&self, addr: &str) -> bool {
+        self.locally_closed.borrow().contains(addr)
+    }
+
+    pub fn locally_closed_snapshot(&self) -> Vec<String> {
+        self.locally_closed.borrow().iter().cloned().collect()
+    }
+
+    pub fn synced_title(&self, addr: &str) -> Option<Option<String>> {
+        self.last_synced_titles.borrow().get(addr).cloned()
+    }
+
+    pub fn synced_title_keys(&self) -> Vec<String> {
+        self.last_synced_titles.borrow().keys().cloned().collect()
+    }
+
+    pub fn set_synced_title(&self, addr: &str, title: Option<String>) {
+        self.last_synced_titles
+            .borrow_mut()
+            .insert(addr.to_owned(), title);
+    }
+
+    pub fn remove_synced_title(&self, addr: &str) {
+        self.last_synced_titles.borrow_mut().remove(addr);
+    }
+
+    pub fn mark_backfilled(&self, addr: &str) -> bool {
+        self.backfilled_addrs.borrow_mut().insert(addr.to_owned())
+    }
+
+    pub fn reset_sync_tracking(&self) {
+        self.backfilled_addrs.borrow_mut().clear();
     }
 
     pub fn ensure_started(self: &Rc<Self>) {
@@ -451,6 +500,7 @@ impl HcHub {
                 snapshot,
             } => {
                 *self.client.borrow_mut() = Some(Arc::clone(&client));
+                self.reset_sync_tracking();
                 let lines = EventLines::from_snapshot(&snapshot);
                 let terminals = lines.live_terminals();
                 let seq = lines.seq();
@@ -558,6 +608,7 @@ impl HcHub {
                 };
                 if resynced {
                     self.seen_high.borrow_mut().clear();
+                    self.reset_sync_tracking();
                 }
                 if !seen_delta.is_empty() {
                     let mut map = self.seen_high.borrow_mut();
@@ -701,6 +752,8 @@ pub struct LiveTerm {
     launch_argv: RefCell<Option<Vec<String>>>,
     /// Default local shell command chosen in Settings (e.g. `pwsh.exe`, `nu.exe`, `bash`).
     shell: RefCell<Option<String>>,
+    /// Owning project metadata stamped onto `neo-yard.*` labels at `terminal.run`.
+    project_meta: RefCell<Option<yard_core::tab_sync::TabProjectMeta>>,
     cell_px: Cell<(u16, u16)>,
     line_h: Cell<f32>,
     prev_cursor_visible: Cell<bool>,
@@ -766,6 +819,7 @@ impl LiveTerm {
                 pending_start: RefCell::new(None),
                 launch_argv: RefCell::new(None),
                 shell: RefCell::new(None),
+                project_meta: RefCell::new(None),
                 cell_px: Cell::new((8, 16)),
                 line_h: Cell::new(19.5),
                 prev_cursor_visible: Cell::new(false),
@@ -1099,6 +1153,11 @@ impl LiveTerm {
         *self.shell.borrow_mut() = shell;
     }
 
+    /// Store owning project metadata stamped onto `herdr-core` labels on launch.
+    pub fn set_project_meta(&self, meta: Option<yard_core::tab_sync::TabProjectMeta>) {
+        *self.project_meta.borrow_mut() = meta;
+    }
+
     /// Start or attach this session over the shared `HcHub` connection.
     /// - When `address` is `Some(addr)`, attaches without ownership (never kills on close).
     /// - When `address` is `None`, spawns a `keep: true` shell in `cwd` on optional `on_host`.
@@ -1178,6 +1237,7 @@ impl LiveTerm {
         let display = self.display_facts();
         let session_label = self.session_id.clone();
         let stored_shell = self.shell.borrow().clone();
+        let project_meta = self.project_meta.borrow().clone();
         let me = Rc::clone(self);
         self.owner.run(|| {
             spawn(async move {
@@ -1203,11 +1263,18 @@ impl LiveTerm {
                     } else {
                         "sh".to_owned()
                     };
-                    let labels = json!({
-                        "neo-yard.session": session_label,
-                        "title": session_label,
-                        "herdr.seen": "0",
-                    });
+                    let labels = match project_meta {
+                        Some(meta) => {
+                            meta.build_labels("desktop", Some(&session_label), None, true)
+                        }
+                        None => json!({
+                            yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_OPEN,
+                            yard_core::tab_sync::SOURCE_LABEL: "desktop",
+                            yard_core::tab_sync::SESSION_LABEL: session_label,
+                            "title": session_label,
+                            yard_core::tab_sync::HERDR_SEEN_LABEL: "0",
+                        }),
+                    };
                     let local_windows = on_host.is_none() && cfg!(windows);
                     let (launch_argv, no_parent) = match argv.filter(|cmd| !cmd.is_empty()) {
                         Some(cmd) if local_windows => (cmd, true),

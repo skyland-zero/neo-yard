@@ -931,6 +931,18 @@ pub struct AgentSession {
     pub title: String,
     pub machine_name: String,
     pub cwd: String,
+    /// Owning project root synced via `neo-yard.project_cwd` (stable across `cd`).
+    #[serde(default)]
+    pub project_cwd: Option<String>,
+    /// Owning project display name synced via `neo-yard.project_name`.
+    #[serde(default)]
+    pub project_name: Option<String>,
+    /// Owning project accent name synced via `neo-yard.project_accent`.
+    #[serde(default)]
+    pub project_accent: Option<String>,
+    /// Explicit user-renamed tab title synced via `neo-yard.tab_title`.
+    #[serde(default)]
+    pub custom_tab_title: Option<String>,
     pub status: AgentStatus,
     pub summary: String,
     pub updated_at: String,
@@ -989,6 +1001,10 @@ impl AgentSession {
             title: self.title.clone(),
             machine_name: self.machine_name.clone(),
             cwd: self.cwd.clone(),
+            project_cwd: self.project_cwd.clone(),
+            project_name: self.project_name.clone(),
+            project_accent: self.project_accent.clone(),
+            custom_tab_title: self.custom_tab_title.clone(),
             status: self.status,
             summary: self.summary.clone(),
             updated_at: self.updated_at.clone(),
@@ -1029,6 +1045,135 @@ impl AgentSession {
 
 fn default_transcript_status() -> TranscriptStatus {
     TranscriptStatus::Pending
+}
+
+/// Canonical project key for grouping synced terminal/agent tabs.
+/// Prefers `neo-yard.project_cwd` (stable across `cd`), falling back to `cwd`.
+pub fn project_group_key(session: &AgentSession) -> Option<String> {
+    let raw = session
+        .project_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let c = session.cwd.trim();
+            (!c.is_empty()).then_some(c)
+        })?;
+    let key = yard_core::tab_sync::project_key_for_compare(raw);
+    (!key.is_empty()).then_some(key)
+}
+
+/// All sessions belonging to the same `(host, project)` as `active`, sorted
+/// stably by creation order so tab chips never jump when activity changes.
+pub fn project_tabs_for_session(
+    all: &[AgentSession],
+    active: &AgentSession,
+) -> Vec<AgentSession> {
+    let Some(active_key) = project_group_key(active) else {
+        return vec![active.runtime_clone()];
+    };
+    let mut tabs: Vec<AgentSession> = all
+        .iter()
+        .filter(|a| {
+            let same_host = if active.is_live {
+                a.is_live && a.machine_id == active.machine_id
+            } else {
+                !a.is_live && a.machine_name == active.machine_name
+            };
+            same_host && project_group_key(a).as_deref() == Some(active_key.as_str())
+        })
+        .map(AgentSession::runtime_clone)
+        .collect();
+    if tabs.is_empty() {
+        return vec![active.runtime_clone()];
+    }
+    tabs.sort_by(|a, b| {
+        let a_ts = if a.created_at_ms == 0 {
+            u64::MAX
+        } else {
+            a.created_at_ms
+        };
+        let b_ts = if b.created_at_ms == 0 {
+            u64::MAX
+        } else {
+            b.created_at_ms
+        };
+        a_ts.cmp(&b_ts)
+            .then_with(|| a.terminal_address.cmp(&b.terminal_address))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tabs
+}
+
+/// Concise single-line label rendered inside a quick tab chip.
+pub fn short_tab_label(session: &AgentSession) -> String {
+    if let Some(custom) = session
+        .custom_tab_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return custom.to_owned();
+    }
+    let title = session.title.trim();
+    if let Some((_, tail)) = title.split_once(" · ") {
+        let tail = tail.trim();
+        if !tail.is_empty() {
+            return tail.to_owned();
+        }
+    }
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    session
+        .app_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(session.terminal_address.as_deref())
+        .unwrap_or("shell")
+        .to_owned()
+}
+
+/// Single-line status text shown inside the docked pill above ComposeBar.
+pub fn single_line_status_text(
+    display: &SessionDisplayState,
+    active_summary: Option<&str>,
+) -> String {
+    match display {
+        SessionDisplayState::Working => {
+            let detail = active_summary
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "运行中"
+                        && *s != "正在工作"
+                        && *s != "Agent 正在执行任务"
+                });
+            match detail {
+                Some(msg) => format!("正在工作 · {msg}"),
+                None => "正在工作 · 执行中".to_owned(),
+            }
+        }
+        SessionDisplayState::Reconnecting { host, .. } => {
+            if host.trim().is_empty() {
+                "正在重连…".to_owned()
+            } else {
+                format!("正在重连 {host}…")
+            }
+        }
+        SessionDisplayState::OfflineCached { host, .. } => {
+            if host.trim().is_empty() {
+                "主机离线 · 只读缓存".to_owned()
+            } else {
+                format!("{host} 离线 · 只读缓存")
+            }
+        }
+        SessionDisplayState::LoadingCache => "正在载入缓存…".to_owned(),
+        SessionDisplayState::WaitingTranscript => "等待对话日志 · 自动重试中".to_owned(),
+        SessionDisplayState::TranscriptError { title, .. } => title.clone(),
+        _ => String::new(),
+    }
 }
 
 /// Sort sessions newest-activity first; live and pinned only break ties.
@@ -1193,6 +1338,10 @@ pub fn initial_agents() -> Vec<AgentSession> {
             title: "claude · yard-hc".into(),
             machine_name: "devbox".into(),
             cwd: "~/neo-yard".into(),
+            project_cwd: Some("~/neo-yard".into()),
+            project_name: Some("neo-yard".into()),
+            project_accent: Some("blue".into()),
+            custom_tab_title: None,
             status: AgentStatus::Blocked,
             summary: "需要确认执行 git push origin main".into(),
             updated_at: "2m".into(),
@@ -1277,6 +1426,10 @@ pub fn initial_agents() -> Vec<AgentSession> {
             title: "codex · api-gateway".into(),
             machine_name: "server-vm".into(),
             cwd: "~/api-gateway".into(),
+            project_cwd: Some("~/api-gateway".into()),
+            project_name: Some("api-gateway".into()),
+            project_accent: Some("green".into()),
+            custom_tab_title: None,
             status: AgentStatus::Done,
             summary: "PR #142 已完成 · 4 个文件变更".into(),
             updated_at: "8m".into(),
@@ -1333,6 +1486,10 @@ pub fn initial_agents() -> Vec<AgentSession> {
             title: "claude · mobile-ui".into(),
             machine_name: "devbox".into(),
             cwd: "~/neo-yard/mobile".into(),
+            project_cwd: Some("~/neo-yard".into()),
+            project_name: Some("neo-yard".into()),
+            project_accent: Some("blue".into()),
+            custom_tab_title: None,
             status: AgentStatus::Working,
             summary: "正在编写 Liquid Glass 组件…".into(),
             updated_at: "now".into(),
@@ -1391,6 +1548,10 @@ pub fn initial_agents() -> Vec<AgentSession> {
             title: "opencode · web-admin".into(),
             machine_name: "server-vm".into(),
             cwd: "~/web-admin".into(),
+            project_cwd: Some("~/web-admin".into()),
+            project_name: Some("web-admin".into()),
+            project_accent: Some("violet".into()),
+            custom_tab_title: None,
             status: AgentStatus::Working,
             summary: "运行 pnpm build 中…".into(),
             updated_at: "1m".into(),
@@ -1443,6 +1604,10 @@ pub fn initial_agents() -> Vec<AgentSession> {
             title: "pwsh · local-dev".into(),
             machine_name: "devbox".into(),
             cwd: "~/neo-yard".into(),
+            project_cwd: Some("~/neo-yard".into()),
+            project_name: Some("neo-yard".into()),
+            project_accent: Some("blue".into()),
+            custom_tab_title: None,
             status: AgentStatus::Idle,
             summary: "idle".into(),
             updated_at: "18m".into(),
@@ -1700,9 +1865,55 @@ mod tests {
         assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "hello").is_empty());
         assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "/compact focus").is_empty());
         assert!(slash_command_suggestions(None, "/com").is_empty());
-        let all = slash_command_suggestions(Some(AgentCliKind::Claude), "/");
-        assert!(all.iter().any(|s| s.command == "/compact"));
-        assert!(all.iter().any(|s| s.command == "/model"));
+        assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "/").iter().any(|s| s.command == "/compact"));
+        assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "/").iter().any(|s| s.command == "/model"));
         assert!(AgentCliKind::Antigravity.compact_command().is_none());
+    }
+
+    #[test]
+    fn project_tabs_group_by_project_cwd_and_keep_stable_order() {
+        let mut list = initial_agents();
+        // Make a1/a3/a5 share neo-yard with different cwds (simulating `cd` into mobile/).
+        list[0].created_at_ms = 200;
+        list[2].created_at_ms = 100;
+        list[4].created_at_ms = 300;
+        let tabs = project_tabs_for_session(&list, &list[0]);
+        let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a3", "a1", "a5"]);
+
+        let mut renamed = list[0].clone();
+        renamed.custom_tab_title = Some("修复同步".into());
+        assert_eq!(short_tab_label(&renamed), "修复同步");
+        assert_eq!(short_tab_label(&list[0]), "yard-hc");
+
+        assert_eq!(
+            single_line_status_text(&SessionDisplayState::Working, Some("运行中")),
+            "正在工作 · 执行中"
+        );
+        assert_eq!(
+            single_line_status_text(&SessionDisplayState::Working, Some("运行 cargo test")),
+            "正在工作 · 运行 cargo test"
+        );
+        assert_eq!(
+            single_line_status_text(
+                &SessionDisplayState::Reconnecting {
+                    machine_id: "vps".into(),
+                    host: "vps".into()
+                },
+                None
+            ),
+            "正在重连 vps…"
+        );
+        assert_eq!(
+            single_line_status_text(
+                &SessionDisplayState::OfflineCached {
+                    machine_id: "vps".into(),
+                    host: "vps".into(),
+                    error: None
+                },
+                None
+            ),
+            "vps 离线 · 只读缓存"
+        );
     }
 }

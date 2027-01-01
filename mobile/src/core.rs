@@ -255,38 +255,11 @@ pub fn live_session_id(host_id: &str, address: &str) -> String {
 
 /// Whether a live core terminal belongs in the mobile session list.
 ///
-/// Mirrors herdr-app: parked/closed terminals are not shown. A terminal placed
-/// in a herdr-app tab carries a non-empty `herdr.space` label; an explicitly
-/// empty `herdr.space` is a parked terminal. Terminals created by Neo Yard
-/// desktop keep `neo-yard.session` + `keep=true`; old keep=false leftovers are
-/// treated as closed. Mobile-created sessions (`neo-yard.source=mobile`) stay
-/// visible regardless of their keep option. Unknown terminals without any
-/// owner label are only shown when they are kept.
+/// Delegates to [`yard_core::tab_sync::terminal_is_tab_visible`] so desktop
+/// and mobile share the exact same port-tunnel filter, `neo-yard.tab` open/close
+/// state, `herdr.space` parked rule, and legacy fallbacks.
 pub fn terminal_is_visible(record: &serde_json::Value) -> bool {
-    let keep = record["keep"].as_bool().unwrap_or(true);
-    let labels = &record["labels"];
-    if let Some(space) = labels.get("herdr.space") {
-        if space.as_str().is_some_and(|s| !s.trim().is_empty()) {
-            return true;
-        }
-        // Parked: herdr-app cleared herdr.space when the pane was taken away.
-        return false;
-    }
-    if labels
-        .get("neo-yard.source")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("mobile"))
-    {
-        return true;
-    }
-    if labels
-        .get("neo-yard.session")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return keep;
-    }
-    keep
+    yard_core::tab_sync::terminal_is_tab_visible(record)
 }
 
 /// Convert one `hc terminal.list` terminal record into a live `AgentSession`.
@@ -334,6 +307,20 @@ pub fn map_hc_terminal_record(
         .map(str::to_owned);
     let status = map_status_word(word.as_deref());
 
+    let project_cwd = yard_core::tab_sync::record_project_cwd(record);
+    let project_name =
+        yard_core::tab_sync::label_str(record, yard_core::tab_sync::PROJECT_NAME_LABEL)
+            .map(str::to_owned);
+    let project_code =
+        yard_core::tab_sync::label_str(record, yard_core::tab_sync::PROJECT_CODE_LABEL)
+            .map(str::to_owned);
+    let project_accent =
+        yard_core::tab_sync::label_str(record, yard_core::tab_sync::PROJECT_ACCENT_LABEL)
+            .map(str::to_owned);
+    let custom_tab_title =
+        yard_core::tab_sync::label_str(record, yard_core::tab_sync::TAB_TITLE_LABEL)
+            .map(str::to_owned);
+
     let title_raw = status_str(record, "title")
         .or_else(|| record["title"].as_str().map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| record["name"].as_str().map(str::trim).filter(|s| !s.is_empty()))
@@ -344,12 +331,16 @@ pub fn map_hc_terminal_record(
         .unwrap_or(address.as_str())
         .trim()
         .to_owned();
-    let title = match app_hint.as_deref() {
-        Some(app) if !title_raw.is_empty() && !app.eq_ignore_ascii_case(&title_raw) => {
-            format!("{app} · {title_raw}")
+    let title = if let Some(custom) = custom_tab_title.as_deref() {
+        custom.to_owned()
+    } else {
+        match app_hint.as_deref() {
+            Some(app) if !title_raw.is_empty() && !app.eq_ignore_ascii_case(&title_raw) => {
+                format!("{app} · {title_raw}")
+            }
+            Some(app) => app.to_owned(),
+            None => title_raw.clone(),
         }
-        Some(app) => app.to_owned(),
-        None => title_raw.clone(),
     };
 
     let msg = status_str(record, "msg").map(str::to_owned);
@@ -385,12 +376,20 @@ pub fn map_hc_terminal_record(
         .as_u64()
         .or_else(|| record.pointer("/foreground/pid").and_then(|v| v.as_u64()))
         .map(|pid| pid.min(u64::from(u32::MAX)) as u32);
-    let badge = if cwd.is_empty() {
+    let badge = if let Some(code) = project_code {
+        code
+    } else if let Some(pcwd) = project_cwd.as_deref() {
+        project_badge_from_cwd(pcwd)
+    } else if cwd.is_empty() {
         project_badge_from_cwd(&title_raw)
     } else {
         project_badge_from_cwd(&cwd)
     };
-    let badge_color = badge_color_for_badge(&badge).to_owned();
+    let badge_color = project_accent
+        .as_deref()
+        .and_then(yard_core::tab_sync::accent_to_hex)
+        .unwrap_or_else(|| badge_color_for_badge(&badge))
+        .to_owned();
     let last_activity_ms = [
         record["status_ms"].as_u64(),
         record["created_ms"].as_u64(),
@@ -411,6 +410,10 @@ pub fn map_hc_terminal_record(
         title,
         machine_name: machine_name.to_owned(),
         cwd,
+        project_cwd,
+        project_name,
+        project_accent,
+        custom_tab_title,
         status,
         summary,
         updated_at,
@@ -1185,5 +1188,48 @@ mod tests {
         assert!(!sessions[0].title.ends_with(" · "));
         assert_eq!(sessions[1].title, "antigravity · t16");
         assert!(!sessions[1].title.ends_with(" · "));
+    }
+
+    #[test]
+    fn synced_labels_override_cwd_badge_accent_title_and_filter_ports_or_closed() {
+        let list = serde_json::json!({
+            "terminals": [
+                {
+                    "address": "t1",
+                    "state": "live",
+                    "keep": true,
+                    "cwd": "/home/u/neo-yard/mobile",
+                    "labels": {
+                        "neo-yard.tab": "1",
+                        "neo-yard.project_cwd": r"D:\Coding\neo-yard\",
+                        "neo-yard.project_name": "neo-yard",
+                        "neo-yard.project_code": "NY",
+                        "neo-yard.project_accent": "violet",
+                        "neo-yard.tab_title": "主控终端"
+                    }
+                },
+                {
+                    "address": "t2",
+                    "state": "live",
+                    "keep": true,
+                    "labels": { "neo-yard.tab": "0", "neo-yard.source": "mobile" }
+                },
+                {
+                    "address": "t3",
+                    "state": "live",
+                    "keep": true,
+                    "labels": { "neo-yard.port": "rule-1" }
+                }
+            ]
+        });
+        let sessions = map_hc_terminal_list("pc", "PC", &list);
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.project_cwd.as_deref(), Some("D:/Coding/neo-yard"));
+        assert_eq!(s.project_name.as_deref(), Some("neo-yard"));
+        assert_eq!(s.project_badge, "NY");
+        assert_eq!(s.badge_color, "#a78bfa");
+        assert_eq!(s.custom_tab_title.as_deref(), Some("主控终端"));
+        assert_eq!(s.title, "主控终端");
     }
 }

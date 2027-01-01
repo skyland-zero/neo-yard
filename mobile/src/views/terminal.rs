@@ -171,7 +171,7 @@ fn legacy_transcript(state: &AppState, agent: &AgentSession) -> View {
         .inset_0()
         .gap(px(2.0))
         .px(px(0.0))
-        .pt(px(46.0))
+        .pt(px(86.0))
         .pb(px(4.0))
         .style_with(move |s| s.bg(st_bg.palette.get().island))
         .child(
@@ -435,7 +435,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(52.0))
+                    .top(px(94.0))
                     .items_center()
                     .pointer_events(PointerEvents::BoxNone)
                     .child(reconnecting_pill(&st_overlay)),
@@ -507,7 +507,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         ));
 
     let st_bg = state.clone();
-    let top_inset = if embedded { 48.0 } else { 46.0 };
+    let top_inset = if embedded { 88.0 } else { 86.0 };
     let container = view()
         .flex_1()
         .min_h(px(0.0))

@@ -43,6 +43,43 @@ fn host_label_from_map(map: &HashMap<String, String>, machine: &str) -> String {
         .unwrap_or_else(|| machine.to_owned())
 }
 
+fn project_accent_name(accent: ProjectAccent) -> &'static str {
+    match accent {
+        ProjectAccent::Blue => "blue",
+        ProjectAccent::Amber => "amber",
+        ProjectAccent::Green => "green",
+        ProjectAccent::Violet => "violet",
+    }
+}
+
+fn project_sync_meta(proj: &Project) -> yard_core::tab_sync::TabProjectMeta {
+    yard_core::tab_sync::TabProjectMeta::normalized(
+        &proj.cwd,
+        &proj.name,
+        &proj.code,
+        project_accent_name(proj.accent),
+    )
+}
+
+fn find_matching_project_for_terminal(
+    projects: &[Project],
+    address: &str,
+    term: &serde_json::Value,
+) -> Option<Project> {
+    let (host_id, _) = yard_core::tab_sync::split_hc_address(address);
+    let cwd = yard_core::tab_sync::record_project_cwd(term)?;
+    let key = yard_core::tab_sync::project_key_for_compare(&cwd);
+    if key.is_empty() {
+        return None;
+    }
+    projects
+        .iter()
+        .find(|p| {
+            p.host_id == host_id && yard_core::tab_sync::project_key_for_compare(&p.cwd) == key
+        })
+        .cloned()
+}
+
 fn build_session_snapshot(
     projs: Vec<Project>,
     active_pid: String,
@@ -1542,6 +1579,9 @@ impl AppState {
             } else {
                 Some(default_shell.command().to_owned())
             });
+            hc_hub()
+                .session("sess-1")
+                .set_project_meta(Some(project_sync_meta(&active_proj)));
             let initial_tab = TabItem::new_terminal(
                 "t-1".to_owned(),
                 active_proj.id.clone(),
@@ -1849,7 +1889,7 @@ impl AppState {
                             .find(|g| g.tab_ids.iter().any(|id| id == tid))
                             .map(|g| g.id)
                         {
-                            st.close_tab(&gid, tid, false);
+                            st.close_tab_inner(&gid, tid, false, false);
                         }
                     }
                     // Keep every pane's active tab valid after pruning.
@@ -2250,11 +2290,15 @@ impl AppState {
     pub fn rename_tab(&self, tab_id: &str, raw_name: &str) {
         let name = raw_name.trim();
         self.tab_editing_id.set(None);
+        let mut synced_label_title: Option<String> = None;
+        let mut synced_addr: Option<String> = None;
         if name.is_empty() {
             self.tabs.update(|list| {
                 if let Some(t) = list.iter_mut().find(|t| t.id == tab_id) {
                     t.named = false;
                     if t.kind == TabKind::Terminal {
+                        synced_addr = t.hc_address.clone();
+                        synced_label_title = Some(String::new());
                         t.title = t
                             .hc_on_host
                             .clone()
@@ -2271,6 +2315,22 @@ impl AppState {
                     }
                 }
             });
+            if let (Some(addr), Some(label_title)) = (synced_addr, synced_label_title) {
+                hc_hub().set_synced_title(&addr, Some(label_title.clone()));
+                if let Some(client) = hc_hub().client() {
+                    hc_hub().spawn_bg(async move {
+                        let _ = blocking(move || {
+                            client.terminal_label(
+                                &addr,
+                                serde_json::json!({
+                                    yard_core::tab_sync::TAB_TITLE_LABEL: label_title
+                                }),
+                            )
+                        })
+                        .await;
+                    });
+                }
+            }
             self.flash_status(self.t("tab.msgResetTitle"));
             return;
         }
@@ -2279,8 +2339,28 @@ impl AppState {
             if let Some(t) = list.iter_mut().find(|t| t.id == tab_id) {
                 t.named = true;
                 t.title = owned.clone();
+                if t.kind == TabKind::Terminal {
+                    synced_addr = t.hc_address.clone();
+                    synced_label_title = Some(owned.clone());
+                }
             }
         });
+        if let (Some(addr), Some(label_title)) = (synced_addr, synced_label_title) {
+            hc_hub().set_synced_title(&addr, Some(label_title.clone()));
+            if let Some(client) = hc_hub().client() {
+                hc_hub().spawn_bg(async move {
+                    let _ = blocking(move || {
+                        client.terminal_label(
+                            &addr,
+                            serde_json::json!({
+                                yard_core::tab_sync::TAB_TITLE_LABEL: label_title
+                            }),
+                        )
+                    })
+                    .await;
+                });
+            }
+        }
         self.flash_status(self.t("tab.msgRenamed"));
     }
 
@@ -2667,6 +2747,267 @@ impl AppState {
                 }
             });
         });
+
+        // Two-way terminal/agent tab sync with mobile over `herdr-core` labels:
+        // - Backfill `neo-yard.tab=1` + `neo-yard.project_*` onto open desktop terminal tabs.
+        // - Adopt new `neo-yard.tab=1` terminals matching an open desktop project (never stealing focus).
+        // - Leave unmatched projects solely in the Agents list (user choice).
+        // - Apply remote closes (`neo-yard.tab=0`) and renames (`neo-yard.tab_title`).
+        let hc_state = hc_hub().state;
+        effect(move || {
+            let snap = hc_state.get();
+            if !snap.connected {
+                return;
+            }
+            let cur_tabs = st.tabs.get_untracked();
+            let cur_groups = st.groups.get_untracked();
+            let cur_projects = st.projects.get_untracked();
+            let live_addrs: HashSet<String> = snap
+                .terminals
+                .iter()
+                .filter_map(|t| t["address"].as_str().map(str::to_owned))
+                .collect();
+
+            let mut to_close: Vec<(String, String, String)> = Vec::new();
+            let mut to_backfill: Vec<(String, serde_json::Value)> = Vec::new();
+            let mut to_adopt: Vec<(Project, String, serde_json::Value)> = Vec::new();
+            let mut to_rename: Vec<(String, Option<String>)> = Vec::new();
+            let mut clear_closed: Vec<String> = Vec::new();
+            let mut clear_titles: Vec<String> = Vec::new();
+
+            for addr in hc_hub().locally_closed_snapshot() {
+                if !live_addrs.contains(&addr) {
+                    clear_closed.push(addr);
+                }
+            }
+            for addr in hc_hub().synced_title_keys() {
+                if !live_addrs.contains(&addr) {
+                    clear_titles.push(addr);
+                }
+            }
+
+            for term in &snap.terminals {
+                if yard_core::tab_sync::is_port_tunnel_record(term) {
+                    continue;
+                }
+                let Some(addr) = term["address"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let tab_label =
+                    yard_core::tab_sync::label_raw(term, yard_core::tab_sync::TAB_LABEL)
+                        .map(str::trim);
+                if tab_label == Some(yard_core::tab_sync::TAB_CLOSED) {
+                    clear_closed.push(addr.to_owned());
+                    if let Some(tab) = cur_tabs
+                        .iter()
+                        .find(|t| t.kind == TabKind::Terminal && t.hc_address.as_deref() == Some(addr))
+                        && let Some(gid) = cur_groups
+                            .iter()
+                            .find(|g| g.tab_ids.iter().any(|id| id == &tab.id))
+                            .map(|g| g.id.clone())
+                    {
+                        to_close.push((gid, tab.id.clone(), addr.to_owned()));
+                    }
+                    continue;
+                }
+
+                let label_session =
+                    yard_core::tab_sync::label_str(term, yard_core::tab_sync::SESSION_LABEL);
+                let attached = cur_tabs.iter().find(|t| {
+                    t.kind == TabKind::Terminal
+                        && (t.hc_address.as_deref() == Some(addr)
+                            || (t.hc_address.is_none()
+                                && label_session.is_some()
+                                && t.live_session_id.as_deref() == label_session))
+                });
+
+                if let Some(tab) = attached {
+                    let missing_tab = tab_label.is_none();
+                    let missing_project =
+                        yard_core::tab_sync::label_str(term, yard_core::tab_sync::PROJECT_CWD_LABEL)
+                            .is_none();
+                    if (missing_tab || missing_project)
+                        && !hc_hub().is_tab_locally_closed(addr)
+                        && let Some(proj) =
+                            cur_projects.iter().find(|p| p.id == tab.project_id)
+                        && hc_hub().mark_backfilled(addr)
+                    {
+                        let patch = project_sync_meta(proj)
+                            .backfill_patch(tab.named.then_some(tab.title.as_str()));
+                        to_backfill.push((addr.to_owned(), patch));
+                    }
+
+                    let remote_title =
+                        yard_core::tab_sync::label_raw(term, yard_core::tab_sync::TAB_TITLE_LABEL)
+                            .map(|s| s.trim().to_owned());
+                    let prev_title = hc_hub().synced_title(addr);
+                    match (prev_title, remote_title) {
+                        (None, Some(ref rt)) if !rt.is_empty() => {
+                            hc_hub().set_synced_title(addr, Some(rt.clone()));
+                            to_rename.push((tab.id.clone(), Some(rt.clone())));
+                        }
+                        (None, rt) => {
+                            hc_hub().set_synced_title(addr, rt);
+                        }
+                        (Some(ref prev), ref rt) if prev != rt => {
+                            hc_hub().set_synced_title(addr, rt.clone());
+                            if let Some(val) = rt {
+                                to_rename.push((
+                                    tab.id.clone(),
+                                    if val.is_empty() {
+                                        None
+                                    } else {
+                                        Some(val.clone())
+                                    },
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Auto-adopt new tabs explicitly marked `neo-yard.tab = "1"` that
+                // belong to a currently open desktop project.
+                if yard_core::tab_sync::is_explicitly_open_tab(term)
+                    && !hc_hub().is_tab_locally_closed(addr)
+                    && let Some(proj) =
+                        find_matching_project_for_terminal(&cur_projects, addr, term)
+                {
+                    to_adopt.push((proj, addr.to_owned(), term.clone()));
+                }
+            }
+
+            if to_close.is_empty()
+                && to_backfill.is_empty()
+                && to_adopt.is_empty()
+                && to_rename.is_empty()
+                && clear_closed.is_empty()
+                && clear_titles.is_empty()
+            {
+                return;
+            }
+
+            spawn(async move {
+                for addr in clear_closed {
+                    hc_hub().clear_tab_locally_closed(&addr);
+                }
+                for addr in clear_titles {
+                    hc_hub().remove_synced_title(&addr);
+                }
+                for (gid, tid, addr) in to_close {
+                    hc_hub().remove_synced_title(&addr);
+                    st.close_tab_inner(&gid, &tid, false, false);
+                }
+                for (tid, next_title) in to_rename {
+                    st.tabs.update(|list| {
+                        if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
+                            match &next_title {
+                                Some(title) => {
+                                    t.named = true;
+                                    t.title = title.clone();
+                                }
+                                None => {
+                                    t.named = false;
+                                    t.title = t
+                                        .hc_on_host
+                                        .clone()
+                                        .or_else(|| t.hc_address.clone())
+                                        .or_else(|| t.shell.clone())
+                                        .unwrap_or_else(|| "shell".to_owned());
+                                }
+                            }
+                        }
+                    });
+                }
+                if !to_adopt.is_empty() {
+                    let target_gid = st.active_group_id.get_untracked();
+                    let mut adopted_count = 0usize;
+                    let mut last_name = String::new();
+                    for (proj, addr, term) in to_adopt {
+                        let already_present = st.tabs.get_untracked().iter().any(|t| {
+                            t.kind == TabKind::Terminal
+                                && (t.hc_address.as_deref() == Some(addr.as_str())
+                                    || (t.hc_address.is_none()
+                                        && yard_core::tab_sync::label_str(
+                                            &term,
+                                            yard_core::tab_sync::SESSION_LABEL,
+                                        )
+                                        .is_some()
+                                        && t.live_session_id.as_deref()
+                                            == yard_core::tab_sync::label_str(
+                                                &term,
+                                                yard_core::tab_sync::SESSION_LABEL,
+                                            )))
+                        });
+                        if already_present || hc_hub().is_tab_locally_closed(&addr) {
+                            continue;
+                        }
+                        let (host_id, local_addr) = yard_core::tab_sync::split_hc_address(&addr);
+                        let custom_title = yard_core::tab_sync::label_str(
+                            &term,
+                            yard_core::tab_sync::TAB_TITLE_LABEL,
+                        )
+                        .map(str::to_owned);
+                        let fallback_title = yard_hc::status_str(&term, "title")
+                            .or_else(|| yard_hc::status_str(&term, "app"))
+                            .or_else(|| {
+                                term.get("title")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or(local_addr)
+                            .to_owned();
+                        let seq = st.next_seq();
+                        let mut tab = TabItem::new_terminal(
+                            format!("t-{seq}"),
+                            proj.id.clone(),
+                            custom_title.clone().unwrap_or(fallback_title),
+                            "hc",
+                            format!("attach:{addr}"),
+                            (host_id != "local").then(|| host_id.to_owned()),
+                        );
+                        tab.hc_address = Some(addr.clone());
+                        tab.named = custom_title.is_some();
+                        hc_hub().set_synced_title(
+                            &addr,
+                            yard_core::tab_sync::label_raw(
+                                &term,
+                                yard_core::tab_sync::TAB_TITLE_LABEL,
+                            )
+                            .map(|s| s.trim().to_owned()),
+                        );
+                        st.tabs.update(|list| list.push(tab.clone()));
+                        st.groups.update(|gs| {
+                            if let Some(g) = gs.iter_mut().find(|g| g.id == target_gid) {
+                                g.tab_ids.push(tab.id.clone());
+                            } else if let Some(g) = gs.first_mut() {
+                                g.tab_ids.push(tab.id.clone());
+                            }
+                        });
+                        last_name = proj.name;
+                        adopted_count += 1;
+                    }
+                    if adopted_count > 0 {
+                        st.save_session_now();
+                        st.flash_status(format!("已同步 {adopted_count} 个终端 Tab · {last_name}"));
+                    }
+                }
+                if let Some(client) = hc_hub().client() {
+                    for (addr, patch) in to_backfill {
+                        let c = std::sync::Arc::clone(&client);
+                        hc_hub().spawn_bg(async move {
+                            let _ = blocking(move || c.terminal_label(&addr, patch)).await;
+                        });
+                    }
+                }
+            });
+        });
     }
 
     pub fn probe_agents_for_host(&self, on_host: Option<String>) {
@@ -2741,6 +3082,9 @@ impl AppState {
         hc_hub()
             .session(&session_id)
             .set_launch_argv(Some(argv.clone()));
+        hc_hub()
+            .session(&session_id)
+            .set_project_meta(Some(project_sync_meta(&proj)));
         let tab = TabItem::new_terminal(
             format!("t-{seq}"),
             proj.id.clone(),
@@ -2908,6 +3252,9 @@ impl AppState {
         } else {
             Some(default_shell.command().to_owned())
         });
+        hc_hub()
+            .session(&session_id)
+            .set_project_meta(Some(project_sync_meta(&proj)));
         let tab = TabItem::new_terminal(
             format!("t-{seq}"),
             proj.id.clone(),
@@ -2937,6 +3284,16 @@ impl AppState {
     }
 
     pub fn close_tab(&self, group_id: &str, tab_id: &str, record_closed: bool) {
+        self.close_tab_inner(group_id, tab_id, record_closed, true);
+    }
+
+    fn close_tab_inner(
+        &self,
+        group_id: &str,
+        tab_id: &str,
+        record_closed: bool,
+        sync_label: bool,
+    ) {
         let closing = self.tab_by_id(tab_id);
         let mut next_active_gid = self.active_group_id.get_untracked();
         let mut next_groups = self.groups.get_untracked();
@@ -2966,6 +3323,25 @@ impl AppState {
                     }
                 });
             }
+            if tab.kind == TabKind::Terminal
+                && let Some(addr) = tab.hc_address.clone()
+                && sync_label
+            {
+                hc_hub().mark_tab_locally_closed(&addr);
+                if let Some(client) = hc_hub().client() {
+                    hc_hub().spawn_bg(async move {
+                        let _ = blocking(move || {
+                            client.terminal_label(
+                                &addr,
+                                serde_json::json!({
+                                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_CLOSED
+                                }),
+                            )
+                        })
+                        .await;
+                    });
+                }
+            }
             if let Some(sid) = tab.live_session_id {
                 // Strictly detaches attached external hc sessions; kills only owned shells.
                 hc_hub().close_session(&sid);
@@ -2994,8 +3370,25 @@ impl AppState {
         let seq = self.next_seq();
         let mut tab = entry.tab;
         tab.id = format!("t-{seq}");
-        if tab.kind == TabKind::Terminal && tab.hc_address.is_none() {
-            tab.live_session_id = Some(format!("sess-{seq}"));
+        if tab.kind == TabKind::Terminal {
+            if let Some(addr) = tab.hc_address.clone() {
+                hc_hub().clear_tab_locally_closed(&addr);
+                if let Some(client) = hc_hub().client() {
+                    hc_hub().spawn_bg(async move {
+                        let _ = blocking(move || {
+                            client.terminal_label(
+                                &addr,
+                                serde_json::json!({
+                                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_OPEN
+                                }),
+                            )
+                        })
+                        .await;
+                    });
+                }
+            } else {
+                tab.live_session_id = Some(format!("sess-{seq}"));
+            }
         }
         let target_gid = if self
             .groups
@@ -3191,6 +3584,11 @@ impl AppState {
         } else {
             Some(default_shell.command().to_owned())
         });
+        if let Some(proj) = self.project_by_id(&pid) {
+            hc_hub()
+                .session(&session_id)
+                .set_project_meta(Some(project_sync_meta(&proj)));
+        }
         let tab = TabItem::new_terminal(
             format!("t-{seq}"),
             pid.clone(),
@@ -3226,10 +3624,22 @@ impl AppState {
             self.focus_or_attach_tab(&existing.id);
             return;
         }
+        let matched_proj = hc_hub()
+            .state
+            .get_untracked()
+            .terminals
+            .iter()
+            .find(|t| t["address"].as_str() == Some(address))
+            .and_then(|t| find_matching_project_for_terminal(&self.projects.get_untracked(), address, t));
+        let proj_for_label = matched_proj
+            .clone()
+            .or_else(|| self.project_by_id(&self.active_project_id.get_untracked()));
         let seq = self.next_seq();
         let tab = TabItem {
             id: format!("t-{seq}"),
-            project_id: self.active_project_id.get_untracked(),
+            project_id: matched_proj
+                .map(|p| p.id)
+                .unwrap_or_else(|| self.active_project_id.get_untracked()),
             kind: TabKind::Terminal,
             title: address.to_owned(),
             path: None,
@@ -3285,6 +3695,14 @@ impl AppState {
                 g.active_tab_id = tab.id.clone();
             }
         });
+        hc_hub().clear_tab_locally_closed(address);
+        if let (Some(proj), Some(client)) = (proj_for_label, hc_hub().client()) {
+            let addr_owned = address.to_owned();
+            let patch = project_sync_meta(&proj).backfill_patch(None);
+            hc_hub().spawn_bg(async move {
+                let _ = blocking(move || client.terminal_label(&addr_owned, patch)).await;
+            });
+        }
         self.flash_status(self.tf("msg.attached", &[("addr", address)]));
     }
 

@@ -13,6 +13,7 @@ use crate::ui::icons::{IconName, icon, icon_dyn, icon_static};
 use crate::ui::{
     CardRim, PillTone, action_pill, action_pill_icon, bottom_sheet_sized, content_card, press_fx,
 };
+use crate::views::dir_picker::{RemoteDirPicker, remote_dir_picker_view};
 
 fn cwd_label(path: &str) -> String {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
@@ -135,7 +136,7 @@ fn agent_row(
 }
 
 pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
-    let selected_cwd = signal(String::new());
+    let selected_cwd = state.new_session_cwd;
     let show_uninstalled = signal(false);
     let advanced_open = signal(false);
     let custom_line = signal(String::new());
@@ -169,6 +170,7 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 .border_1()
                 .on_press(move || {
                     selected_cwd.set(String::new());
+                    st_sel.new_session_project.set(None);
                     st_sel.select_new_session_host(&id_press);
                 })
                 .style_with(move |s| {
@@ -218,16 +220,98 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             .child(view().flex_row().items_center().gap(px(8.0)).children(pills))
     });
 
-    // --- Recent cwd picker ---
+    // --- Working directory: recent pills + remote folder browser ---
+    let picker = RemoteDirPicker::new(state.new_session_dir_picker_open);
+    {
+        let st_sheet = state.clone();
+        let picker_close = picker.clone();
+        effect(move || {
+            if !st_sheet.new_session_open.get() {
+                let picker = picker_close.clone();
+                spawn(async move {
+                    picker.close();
+                });
+            }
+        });
+    }
     let st_cwd_label = state.clone();
+    let st_pick_host = state.clone();
+    let st_pick_toast = state.clone();
+    let picker_open = picker.clone();
+    let st_cwd_path = state.clone();
     let st_cwds = state.clone();
     let cwd_section = view()
         .gap(px(6.0))
         .child(
-            text("工作目录")
-                .text_size(px(12.0))
-                .text_color(move || st_cwd_label.palette.get().fg_muted),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text("工作目录")
+                        .text_size(px(12.0))
+                        .text_color(move || st_cwd_label.palette.get().fg_muted),
+                )
+                .child(action_pill_icon(
+                    state,
+                    "选择目录",
+                    IconName::Folder,
+                    false,
+                    PillTone::Neutral,
+                    true,
+                    false,
+                    move || {
+                        let host_id = st_pick_host.new_session_host_id.get_untracked();
+                        if host_id.trim().is_empty() {
+                            st_pick_toast.show_toast("请先选择一台在线主机");
+                            return;
+                        }
+                        let mut start = selected_cwd.get_untracked();
+                        if start.trim().is_empty()
+                            && let Some(first) = st_pick_host
+                                .recent_cwds_for_host(&host_id)
+                                .into_iter()
+                                .next()
+                        {
+                            start = first;
+                        }
+                        picker_open.open_for(&host_id, &start);
+                    },
+                )),
         )
+        .child(dynamic(move || {
+            let cur = selected_cwd.get();
+            let text_value = if cur.trim().is_empty() {
+                "默认 $HOME".to_owned()
+            } else {
+                cur
+            };
+            view()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(radius::FIELD))
+                .border_1()
+                .bg(move || st_cwd_path.palette.get().field_bg)
+                .border_color(move || st_cwd_path.palette.get().glass_border)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(IconName::Folder, 14.0, move || {
+                    st_cwd_path.palette.get().fg_muted
+                }))
+                .child(
+                    text(text_value)
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .number_of_lines(2)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_color(move || st_cwd_path.palette.get().fg_secondary),
+                )
+                .into_element()
+        }))
         .child(dynamic(move || {
             let host_id = st_cwds.new_session_host_id.get();
             let cwds = st_cwds.recent_cwds_for_host(&host_id);
@@ -269,6 +353,38 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 0.94,
                 1.0,
             ));
+            if !cur.is_empty() && !cwds.iter().any(|p| p == &cur) {
+                let st_c = st_cwds.clone();
+                let st_ct = st_cwds.clone();
+                let cur_press = cur.clone();
+                let cur_label = cwd_label(&cur);
+                pills.push(press_fx(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .label(cur.clone())
+                        .px(px(11.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .on_press(move || selected_cwd.set(cur_press.clone()))
+                        .style_with(move |s| {
+                            let p = st_c.palette.get();
+                            s.bg(p.primary).border_color(with_alpha(p.primary, 0.85))
+                        })
+                        .child(
+                            text(cur_label)
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.5))
+                                .text_color(move || st_ct.palette.get().primary_fg),
+                        ),
+                    &st_cwds,
+                    0.94,
+                    1.0,
+                ));
+            }
             for path in cwds {
                 let on = cur == path;
                 let path_set = path.clone();
@@ -935,19 +1051,39 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             )
         }));
 
+    let st_main_hide = state.clone();
+    let st_picker_show = state.clone();
+    let main_content = view()
+        .gap(px(14.0))
+        .child(host_row)
+        .child(cwd_section)
+        .child(terminal_card)
+        .child(templates_section)
+        .child(agents_section)
+        .child(advanced_section)
+        .style_with(move |s| {
+            if st_main_hide.new_session_dir_picker_open.get() {
+                s.hidden()
+            } else {
+                s
+            }
+        });
+    let picker_content = view()
+        .style_with(move |s| {
+            if st_picker_show.new_session_dir_picker_open.get() {
+                s
+            } else {
+                s.hidden()
+            }
+        })
+        .child(remote_dir_picker_view(state, picker, selected_cwd));
+
     bottom_sheet_sized(
         state,
         state.new_session_open,
         progress,
         "新建会话",
         0.80,
-        view()
-            .gap(px(14.0))
-            .child(host_row)
-            .child(cwd_section)
-            .child(terminal_card)
-            .child(templates_section)
-            .child(agents_section)
-            .child(advanced_section),
+        view().child(main_content).child(picker_content),
     )
 }

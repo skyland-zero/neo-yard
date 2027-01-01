@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod programs;
+pub mod tab_sync;
 
 /// Companion protocol version negotiated between `yard-backend` and `yard-agent`.
 pub const AGENT_PROTOCOL_VERSION: u32 = 6;

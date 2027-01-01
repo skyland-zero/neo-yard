@@ -155,8 +155,16 @@ pub struct AppState {
     pub rename_host_open: Signal<bool>,
     pub rename_host_id: Signal<String>,
     pub rename_host_name: Signal<String>,
+    pub tab_action_open: Signal<bool>,
+    pub tab_action_agent_id: Signal<String>,
+    pub tab_action_title: Signal<String>,
     pub new_session_open: Signal<bool>,
     pub new_session_host_id: Signal<String>,
+    pub new_session_cwd: Signal<String>,
+    pub new_session_project: Signal<Option<yard_core::tab_sync::TabProjectMeta>>,
+    pub agent_dock_h: Signal<f32>,
+    /// Whether the New Session sheet is showing its remote directory picker.
+    pub new_session_dir_picker_open: Signal<bool>,
     pub detected_agents_by_host:
         Signal<HashMap<String, Vec<yard_core::programs::DetectedAgent>>>,
     pub agents_probing_host: Signal<Option<String>>,
@@ -1457,8 +1465,15 @@ impl AppState {
             rename_host_open: signal(false),
             rename_host_id: signal(String::new()),
             rename_host_name: signal(String::new()),
+            tab_action_open: signal(false),
+            tab_action_agent_id: signal(String::new()),
+            tab_action_title: signal(String::new()),
             new_session_open: signal(false),
             new_session_host_id: signal(String::new()),
+            new_session_cwd: signal(String::new()),
+            new_session_project: signal(None),
+            agent_dock_h: signal(88.0),
+            new_session_dir_picker_open: signal(false),
             detected_agents_by_host: signal(HashMap::new()),
             agents_probing_host: signal(None),
             agents_probe_error_by_host: signal(HashMap::new()),
@@ -6313,23 +6328,290 @@ impl AppState {
             .collect()
     }
 
+    /// Switch to a sibling tab inside the active project while preserving the
+    /// current `panel_mode` (Chat stays Chat, Terminal stays Terminal).
+    pub fn switch_project_tab(&self, id: &str) {
+        if self.active_agent_id.get_untracked() == id
+            && self.active_tab.get_untracked() == MobileTab::Agent
+        {
+            return;
+        }
+        let mode = self.panel_mode.get_untracked();
+        self.open_agent(id, mode);
+    }
+
+    /// Open the Tab Actions sheet (rename / detach / close+kill) for `id`.
+    pub fn open_tab_actions(&self, id: &str) {
+        let existing = self
+            .agents
+            .with_untracked(|list| list.iter().find(|a| a.id == id).map(AgentSession::runtime_clone));
+        let Some(agent) = existing else {
+            return;
+        };
+        let initial = agent.custom_tab_title.unwrap_or_default();
+        self.tab_action_agent_id.set(id.to_owned());
+        self.tab_action_title.set(initial);
+        self.tab_action_open.set(true);
+    }
+
+    pub fn save_tab_rename(&self) {
+        let id = self.tab_action_agent_id.get_untracked();
+        let next = self.tab_action_title.get_untracked().trim().to_owned();
+        self.apply_tab_rename(&id, &next);
+    }
+
+    pub fn reset_tab_rename(&self) {
+        let id = self.tab_action_agent_id.get_untracked();
+        self.tab_action_title.set(String::new());
+        self.apply_tab_rename(&id, "");
+    }
+
+    fn apply_tab_rename(&self, id: &str, raw_name: &str) {
+        let name = raw_name.trim().to_owned();
+        let Some(agent) = self
+            .agents
+            .with_untracked(|list| list.iter().find(|a| a.id == id).map(AgentSession::runtime_clone))
+        else {
+            self.tab_action_open.set(false);
+            return;
+        };
+        if !self.session_is_writable(&agent) {
+            return;
+        }
+        let prev_custom = agent.custom_tab_title.clone();
+        let prev_title = agent.title.clone();
+        let fallback_title = if name.is_empty() {
+            agent
+                .app_hint
+                .as_deref()
+                .or(agent.terminal_address.as_deref())
+                .unwrap_or("shell")
+                .to_owned()
+        } else {
+            name.clone()
+        };
+        self.agents.update(|list| {
+            for a in list.iter_mut() {
+                if a.id == id {
+                    a.custom_tab_title = (!name.is_empty()).then(|| name.clone());
+                    a.title = fallback_title.clone();
+                }
+            }
+        });
+        self.tab_action_open.set(false);
+        self.mark_cache_dirty();
+        let Some((host_id, address)) = live_target(&agent) else {
+            self.show_toast(if name.is_empty() {
+                "已恢复自动标题"
+            } else {
+                "已重命名 Tab"
+            });
+            return;
+        };
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let id_owned = id.to_owned();
+        let label_value = name.clone();
+        let work = move || -> Result<(), String> {
+            let client = core.hc_client_for(Some(&host_id))?;
+            client.set_label(
+                &address,
+                yard_core::tab_sync::TAB_TITLE_LABEL,
+                &label_value,
+            )?;
+            Ok(())
+        };
+        let toast_ok = if name.is_empty() {
+            "已恢复自动标题并同步"
+        } else {
+            "已重命名并同步"
+        };
+        self.run_background(work, move |st, res| match res {
+            Ok(()) => st.show_toast(toast_ok),
+            Err(err) => {
+                st.agents.update(|list| {
+                    for a in list.iter_mut() {
+                        if a.id == id_owned {
+                            a.custom_tab_title = prev_custom.clone();
+                            a.title = prev_title.clone();
+                        }
+                    }
+                });
+                st.show_toast(format!("同步重命名失败：{err}"));
+            }
+        });
+    }
+
+    /// Close a tab synced with desktop: always sets `neo-yard.tab = "0"`, and
+    /// kills the remote process when `kill_process` is true.
+    pub fn close_tab_session(&self, id: &str, kill_process: bool) {
+        let Some(agent) = self
+            .agents
+            .with_untracked(|list| list.iter().find(|a| a.id == id).map(AgentSession::runtime_clone))
+        else {
+            return;
+        };
+        if !self.session_is_writable(&agent) {
+            return;
+        }
+        let siblings: Vec<AgentSession> = self.agents.with_untracked(|list| {
+            project_tabs_for_session(list, &agent)
+                .into_iter()
+                .filter(|t| t.id != id)
+                .collect()
+        });
+        let was_active = self.active_agent_id.get_untracked() == id;
+        let removed_backup = self
+            .agents
+            .with_untracked(|list| list.iter().find(|a| a.id == id).cloned());
+        if was_active {
+            self.close_terminal_session();
+            self.stop_transcript_watch();
+            self.stop_live_poll();
+        }
+        self.agents.update(|list| list.retain(|a| a.id != id));
+        if let Some(host_id) = agent.machine_id.as_deref() {
+            let hid = host_id.to_owned();
+            self.machines.update(|list| {
+                for m in list.iter_mut() {
+                    if m.id == hid {
+                        m.active_agents = m.active_agents.saturating_sub(1);
+                    }
+                }
+            });
+        }
+        self.mark_cache_dirty();
+        if was_active {
+            if let Some(next) = siblings.first() {
+                let mode = self.panel_mode.get_untracked();
+                self.open_agent(&next.id, mode);
+            } else {
+                self.exit_agent();
+            }
+        }
+
+        let Some((host_id, address)) = live_target(&agent) else {
+            self.show_toast(if kill_process {
+                "已关闭并结束会话"
+            } else {
+                "已移出 Tab"
+            });
+            return;
+        };
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let host_for_sync = host_id.clone();
+        let work = move || -> Result<(), String> {
+            let client = core.hc_client_for(Some(&host_id))?;
+            let label_res = client.set_label(
+                &address,
+                yard_core::tab_sync::TAB_LABEL,
+                yard_core::tab_sync::TAB_CLOSED,
+            );
+            if kill_process {
+                client.kill(&address)?;
+            } else {
+                label_res?;
+            }
+            Ok(())
+        };
+        let toast_ok = if kill_process {
+            "已关闭并结束进程（双端同步）"
+        } else {
+            "已移出 Tab（后台保留，双端同步）"
+        };
+        self.run_background(work, move |st, res| match res {
+            Ok(()) => st.show_toast(toast_ok),
+            Err(err) => {
+                if let Some(backup) = removed_backup.clone() {
+                    st.agents.update(|list| {
+                        if !list.iter().any(|a| a.id == backup.id) {
+                            list.insert(0, backup);
+                        }
+                    });
+                }
+                st.sync_host_sessions_impl(&host_for_sync, false);
+                st.show_toast(format!("关闭 Tab 失败：{err}"));
+            }
+        });
+    }
+
     /// Unique non-empty working directories observed on live sessions for `host_id`.
     pub fn recent_cwds_for_host(&self, host_id: &str) -> Vec<String> {
         let mut out = Vec::new();
         for a in self.agents.get_untracked() {
             if a.is_live && a.machine_id.as_deref() == Some(host_id) {
-                let cwd = a.cwd.trim();
-                if !cwd.is_empty() && !out.iter().any(|existing: &String| existing == cwd) {
-                    out.push(cwd.to_owned());
+                for candidate in [a.project_cwd.as_deref(), Some(a.cwd.as_str())]
+                    .into_iter()
+                    .flatten()
+                {
+                    let cwd = candidate.trim();
+                    if !cwd.is_empty() && !out.iter().any(|existing: &String| existing == cwd) {
+                        out.push(cwd.to_owned());
+                    }
                 }
             }
         }
         out
     }
 
+    /// Open the New Session sheet preselecting the active session's project
+    /// `(host_id, project_cwd, project_meta)` so the new tab syncs cleanly into
+    /// the same desktop project.
+    pub fn open_new_session_for_active_project(&self) {
+        let Some(agent) = self.active_agent.get_untracked() else {
+            self.open_new_session(None);
+            return;
+        };
+        let cwd = agent
+            .project_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| agent.cwd.trim())
+            .to_owned();
+        let meta = if !cwd.is_empty() {
+            let name = agent
+                .project_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    cwd.trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&cwd)
+                        .to_owned()
+                });
+            let accent = agent
+                .project_accent
+                .clone()
+                .unwrap_or_else(|| "blue".to_owned());
+            Some(yard_core::tab_sync::TabProjectMeta::normalized(
+                &cwd,
+                &name,
+                &agent.project_badge,
+                &accent,
+            ))
+        } else {
+            None
+        };
+        self.open_new_session_with_project(agent.machine_id.as_deref(), &cwd, meta);
+    }
+
     /// Open the New Session sheet preselecting `host_id`, or the active/first
     /// online real host. When no real host is online, guide the user to Add Host.
     pub fn open_new_session(&self, host_id: Option<&str>) {
+        self.open_new_session_with_project(host_id, "", None);
+    }
+
+    fn open_new_session_with_project(
+        &self,
+        host_id: Option<&str>,
+        preset_cwd: &str,
+        preset_meta: Option<yard_core::tab_sync::TabProjectMeta>,
+    ) {
         let online = self.online_real_machines();
         if online.is_empty() {
             self.add_host_open.set(true);
@@ -6351,6 +6633,9 @@ impl AppState {
             .unwrap_or(&online[0])
             .id
             .clone();
+        self.new_session_dir_picker_open.set(false);
+        self.new_session_cwd.set(preset_cwd.to_owned());
+        self.new_session_project.set(preset_meta);
         self.select_new_session_host(&chosen);
         self.new_session_open.set(true);
     }
@@ -6479,6 +6764,65 @@ impl AppState {
         let cwd_spec = cwd.clone().filter(|s| !s.trim().is_empty());
         let name_spec = name.filter(|s| !s.trim().is_empty());
         let argv_for_apply = raw_argv.clone();
+        // Resolve owning project metadata so desktop auto-adopts the new tab
+        // into the exact same project (and never drops it into the wrong one).
+        let project_meta: Option<yard_core::tab_sync::TabProjectMeta> = {
+            let preset = self.new_session_project.get_untracked();
+            let norm_cwd = cwd_spec
+                .as_deref()
+                .map(yard_core::tab_sync::project_key_for_compare)
+                .unwrap_or_default();
+            if let Some(p) = preset
+                && !norm_cwd.is_empty()
+                && yard_core::tab_sync::project_key_for_compare(&p.cwd) == norm_cwd
+            {
+                Some(p)
+            } else if let Some(ref cwd_val) = cwd_spec {
+                self.agents
+                    .with_untracked(|list| {
+                        list.iter()
+                            .find(|a| {
+                                a.is_live
+                                    && a.machine_id.as_deref() == Some(host_id)
+                                    && project_group_key(a).as_deref() == Some(norm_cwd.as_str())
+                            })
+                            .map(|a| {
+                                let name = a
+                                    .project_name
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        cwd_val
+                                            .trim_end_matches(['/', '\\'])
+                                            .rsplit(['/', '\\'])
+                                            .next()
+                                            .unwrap_or(cwd_val)
+                                            .to_owned()
+                                    });
+                                yard_core::tab_sync::TabProjectMeta::normalized(
+                                    cwd_val,
+                                    &name,
+                                    &a.project_badge,
+                                    a.project_accent.as_deref().unwrap_or("blue"),
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        let name = cwd_val
+                            .trim_end_matches(['/', '\\'])
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(cwd_val)
+                            .to_owned();
+                        let code = core_io::project_badge_from_cwd(cwd_val);
+                        Some(yard_core::tab_sync::TabProjectMeta::normalized(
+                            cwd_val, &name, &code, "blue",
+                        ))
+                    })
+            } else {
+                None
+            }
+        };
 
         self.show_toast(format!("正在在 {machine_name} 启动 {label_owned}…"));
         let work = move || {
@@ -6493,11 +6837,18 @@ impl AppState {
             } else {
                 raw_argv
             };
+            let labels = match project_meta {
+                Some(meta) => meta.build_labels("mobile", None, name_spec.as_deref(), false),
+                None => serde_json::json!({
+                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_OPEN,
+                    yard_core::tab_sync::SOURCE_LABEL: "mobile",
+                }),
+            };
             let spec = yard_hc::TerminalRunSpec {
                 argv: launch_argv,
                 line,
                 cwd: cwd_spec,
-                labels: serde_json::json!({ "neo-yard.source": "mobile" }),
+                labels,
                 on: None,
                 size: Some((88, 34)),
                 keep,
@@ -6549,7 +6900,7 @@ impl AppState {
                     });
                     sid
                 } else {
-                    let sid = format!("{host_apply}:{address}");
+                    let sid = core_io::live_session_id(&host_apply, &address);
                     st.sync_host_sessions(&host_apply);
                     sid
                 };

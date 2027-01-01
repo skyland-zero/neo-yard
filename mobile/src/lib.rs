@@ -24,7 +24,7 @@ use crate::ui::{tab_bar, toast};
 use crate::views::{
     add_host_sheet, agent_panel, commit_sheet, context_sheet, model_switch_sheet,
     new_session_sheet, regen_key_confirm_dialog, rename_host_sheet, settings_sheet,
-    tablet_layout,
+    tab_action_sheet, tablet_layout,
 };
 use crate::views::code_diff::code_diff;
 use crate::views::inbox::inbox;
@@ -248,6 +248,10 @@ pub fn App() -> impl IntoElement {
                 st.close_terminal_compose();
                 return true;
             }
+            if st.new_session_dir_picker_open.get_untracked() {
+                st.new_session_dir_picker_open.set(false);
+                return true;
+            }
             if st.new_session_open.get_untracked() {
                 st.new_session_open.set(false);
                 return true;
@@ -266,6 +270,10 @@ pub fn App() -> impl IntoElement {
             }
             if st.rename_host_open.get_untracked() {
                 st.rename_host_open.set(false);
+                return true;
+            }
+            if st.tab_action_open.get_untracked() {
+                st.tab_action_open.set(false);
                 return true;
             }
             if st.commit_open.get_untracked() {
@@ -307,6 +315,7 @@ pub fn App() -> impl IntoElement {
     let st_detail = state.clone();
     let st_add = state.clone();
     let st_rename = state.clone();
+    let st_tab_action = state.clone();
     let st_new_session = state.clone();
     let st_settings = state.clone();
     let st_model = state.clone();
@@ -350,6 +359,7 @@ pub fn App() -> impl IntoElement {
         .child(detail_drawer(&st_detail, anim))
         .child(add_host_sheet(&st_add, anim.add_sheet))
         .child(rename_host_sheet(&st_rename, anim.rename_sheet))
+        .child(tab_action_sheet(&st_tab_action, anim.tab_action_sheet))
         .child(new_session_sheet(&st_new_session, anim.new_session_sheet))
         .child(settings_sheet(&st_settings, anim.settings_sheet))
         .child(model_switch_sheet(&st_model, anim.model_sheet))

@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use yard_backend::{HostBackend, StdioAgentBackend};
 use yard_core::{
-    DirEntry, FileBytesMeta, FileChunkMeta, FileContentMeta, GitBinaryDiff, GitFileDiff,
+    DirEntry, DriveEntry, FileBytesMeta, FileChunkMeta, FileContentMeta, GitBinaryDiff, GitFileDiff,
     GitStatusInfo, HostId, PingInfo, SaveFileResult, SearchResponse, TranscriptCandidate,
     TranscriptCursor, TranscriptTailResult,
 };
@@ -132,6 +132,10 @@ impl MobileAgentBackend {
 
     pub fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>, String> {
         self.backend.list_dir(path)
+    }
+
+    pub fn list_drives(&self) -> Result<Vec<DriveEntry>, String> {
+        self.backend.list_drives()
     }
 
     pub fn read_file_meta(&self, path: &str) -> Result<FileContentMeta, String> {

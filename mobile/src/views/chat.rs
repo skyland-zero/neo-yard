@@ -6,19 +6,17 @@ use std::collections::HashSet;
 use nsh_core::prelude::*;
 
 use crate::models::{
-    AgentStatus, ChatItem, MobileTab, PanelMode, SessionDisplayMode, SessionDisplayState,
-    ToolStatus,
+    AgentStatus, ChatItem, MobileTab, PanelMode, SessionDisplayMode, ToolStatus,
 };
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
-    spring_for, with_alpha,
+    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms, with_alpha,
 };
 use crate::ui::icons::{IconName, icon, icon_dyn};
 use crate::ui::status_indicator::{
-    display_indicator, status_indicator, working_card_glow, working_dots, working_shimmer_line,
+    status_indicator, working_card_glow, working_dots, working_shimmer_line,
 };
-use crate::ui::{CardRim, PillTone, action_pill, box_shadow, content_card};
+use crate::ui::{CardRim, box_shadow, content_card};
 
 /// Continuous chat indicators only animate while the Chat pane is actually
 /// visible (phone Agent tab or tablet split).
@@ -905,151 +903,6 @@ fn chat_block(
     }
 }
 
-#[derive(Clone)]
-enum NoticeAction {
-    None,
-    Reconnect(String),
-    SwitchTerminal,
-}
-
-/// Unified session status strip: shows connection / sync states and the
-/// working state in one place. Working only appears after the session is
-/// connected and its transcript is attached.
-fn session_status_strip(
-    state: &AppState,
-    display: &SessionDisplayState,
-    progress: &AnimatedValue,
-) -> View {
-    let st_title = state.clone();
-    let st_body = state.clone();
-    let rim = match display {
-        SessionDisplayState::Working
-        | SessionDisplayState::Reconnecting { .. }
-        | SessionDisplayState::LoadingCache
-        | SessionDisplayState::WaitingTranscript => CardRim::Working,
-        _ => CardRim::Blocked,
-    };
-    let (title, body, action): (String, String, NoticeAction) = match display {
-        SessionDisplayState::Working => (
-            "正在工作".to_owned(),
-            "Agent 正在执行任务".to_owned(),
-            NoticeAction::None,
-        ),
-        SessionDisplayState::Reconnecting { host, .. } => (
-            if host.trim().is_empty() {
-                "连接已断开 · 正在重连".to_owned()
-            } else {
-                format!("正在重新连接 {host}…")
-            },
-            "正在恢复 SSH 与 herdr-core 会话，缓存内容仍可浏览。".to_owned(),
-            NoticeAction::None,
-        ),
-        SessionDisplayState::OfflineCached {
-            machine_id,
-            host,
-            error,
-        } => (
-            if host.trim().is_empty() {
-                "主机离线 · 只读缓存".to_owned()
-            } else {
-                format!("{host} 离线 · 只读缓存")
-            },
-            error
-                .clone()
-                .unwrap_or_else(|| "连接恢复后会自动刷新会话；当前为只读缓存。".to_owned()),
-            NoticeAction::Reconnect(machine_id.clone()),
-        ),
-        SessionDisplayState::LoadingCache => (
-            "正在载入缓存对话…".to_owned(),
-            "正在读取本地缓存的聊天记录与终端快照。".to_owned(),
-            NoticeAction::None,
-        ),
-        SessionDisplayState::WaitingTranscript => (
-            "正在等待远端对话日志".to_owned(),
-            "尚未匹配到会话日志，会自动重试；暂以终端实时文本降级。".to_owned(),
-            NoticeAction::SwitchTerminal,
-        ),
-        SessionDisplayState::TranscriptError { title, detail } => {
-            (title.clone(), detail.clone(), NoticeAction::SwitchTerminal)
-        }
-        _ => (String::new(), String::new(), NoticeAction::None),
-    };
-    let marker = display_indicator(
-        state,
-        display.clone(),
-        8.0,
-        chat_indicator_visible(state),
-    );
-    let is_working = matches!(display, SessionDisplayState::Working);
-    let mut row = view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .child(marker)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(1.0))
-                .child(
-                    text(title)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.0))
-                        .number_of_lines(1)
-                        .text_color(move || st_title.palette.get().foreground),
-                )
-                .child(
-                    text(body)
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
-                        .number_of_lines(2)
-                        .text_color(move || st_body.palette.get().fg_muted),
-                ),
-        );
-    if is_working {
-        let st_dots = state.clone();
-        row = row.child(working_dots(
-            &st_dots,
-            3.0,
-            chat_indicator_visible(&st_dots),
-        ));
-    }
-    match action {
-        NoticeAction::None => {}
-        NoticeAction::Reconnect(id) => {
-            let st_act = state.clone();
-            row = row.child(action_pill(
-                state,
-                "重连",
-                PillTone::Primary,
-                true,
-                true,
-                move || {
-                    st_act.reconnect_machine(&id);
-                },
-            ));
-        }
-        NoticeAction::SwitchTerminal => {
-            let st_act = state.clone();
-            row = row.child(action_pill(
-                state,
-                "切到终端",
-                PillTone::Primary,
-                true,
-                false,
-                move || {
-                    st_act.set_panel_mode(PanelMode::Terminal);
-                },
-            ));
-        }
-    }
-    view()
-        .w(relative(1.0))
-        .bind_opacity(progress)
-        .bind_translate_y(&progress.interpolate(&[0.0, 1.0], &[-6.0, 0.0]))
-        .child(content_card(state, rim, row).px(px(12.0)).py(px(9.0)))
-}
-
 pub fn chat_view(state: &AppState) -> AnyElement {
     // One stable, virtualized list for the whole app lifetime. It only reacts
     // to the active session's chat items (not terminal text/status changes),
@@ -1084,87 +937,9 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         (agent_id, mode, render_md, rows)
     });
 
-    // Unified session status strip (reconnecting / offline / sync / working).
-    let st_display = state.clone();
-    let display_state = computed(move || crate::session_status::active_session_display(&st_display));
-    let strip_progress = animated_value(0.0);
-    let strip_mounted = signal(false);
-    let strip_snapshot: Signal<Option<SessionDisplayState>> = signal(None);
-    {
-        let st = state.clone();
-        let sp = strip_progress.clone();
-        let sm = strip_mounted;
-        let ss = strip_snapshot;
-        let seq_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
-        effect(move || {
-            let current = display_state.get();
-            let visible = current
-                .as_ref()
-                .is_some_and(SessionDisplayState::show_strip);
-            let mode = st.motion_mode.get_untracked();
-            let anim = motion_enabled(mode);
-            let g = seq_gen.get().wrapping_add(1);
-            seq_gen.set(g);
-            let gen_ref = seq_gen.clone();
-            let sp_run = sp.clone();
-            spawn(async move {
-                if gen_ref.get() != g {
-                    return;
-                }
-                if visible {
-                    if let Some(display) = current {
-                        let was_mounted = sm.get_untracked();
-                        ss.set(Some(display));
-                        sm.set(true);
-                        if !was_mounted {
-                            if anim {
-                                sp_run.set(0.0);
-                                sp_run.spring(1.0, spring_for(mode, "snappy"));
-                            } else {
-                                sp_run.set(1.0);
-                            }
-                        } else if !anim {
-                            sp_run.set(1.0);
-                        }
-                    }
-                } else if anim {
-                    sp_run.spring(0.0, spring_for(mode, "snappy"));
-                    timer(std::time::Duration::from_millis(160)).await;
-                    if gen_ref.get() == g
-                        && display_state
-                            .get_untracked()
-                            .as_ref()
-                            .is_none_or(|d| !d.show_strip())
-                    {
-                        sm.set(false);
-                        ss.set(None);
-                    }
-                } else {
-                    sp_run.set(0.0);
-                    sm.set(false);
-                    ss.set(None);
-                }
-            });
-        });
-    }
-    let st_strip = state.clone();
-    let strip_progress_view = strip_progress.clone();
-    let strip_slot = dynamic(move || {
-        if !strip_mounted.get() {
-            return view().into_element();
-        }
-        let Some(display) = strip_snapshot.get() else {
-            return view().into_element();
-        };
-        view()
-            .px(px(12.0))
-            .pb(px(6.0))
-            .child(session_status_strip(&st_strip, &display, &strip_progress_view))
-            .into_element()
-    });
-
     let st_list = state.clone();
     let st_gap = state.clone();
+    let st_dock_pb = state.clone();
     let list_ref = element_ref();
     let rows = nsh_core::element::list(
         move || chat_rows.with(|(_, _, _, rows)| rows.len()),
@@ -1216,20 +991,19 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     .initial_scroll_at_end()
     // Follow content growth immediately (no animated catch-up, which made
     // streaming output visibly slide back to earlier rows) and keep rows
-    // scrolling underneath the floating top bar.
+    // scrolling underneath the floating top bar and quick tab strip.
     .follow_end(px(96.0))
     .scrollbar(false)
     .flex_1()
     .content_inset(EdgeInsets {
-        // Top bar is 8pt (phone) / 10pt (tablet) + 38pt tall; content starts
-        // right under it and scrolls underneath the floating bar.
-        top: px(if window().width.0 >= 700.0 { 48.0 } else { 46.0 }),
+        // Top bar (38pt) + gap (6pt) + quick tab strip (30pt) + breathing room.
+        top: px(if window().width.0 >= 700.0 { 88.0 } else { 86.0 }),
         right: px(0.0),
         bottom: px(0.0),
         left: px(0.0),
     })
     .content_padding_top(px(0.0))
-    .content_padding_bottom(px(230.0))
+    .content_padding_bottom(move || px((st_dock_pb.agent_dock_h.get() + 20.0).max(96.0)))
     .content_padding_x(px(0.0))
     .row_gap(move || {
         let st = st_gap.clone();
@@ -1240,7 +1014,6 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         })
     })
     .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
-    .header(strip_slot)
     .element_ref(&list_ref);
 
     // Jump to the newest message when switching sessions or when the active

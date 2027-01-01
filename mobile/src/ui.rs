@@ -978,6 +978,7 @@ pub fn overlay_open(state: &AppState) -> bool {
         || state.detail_drawer_open.get()
         || state.add_host_open.get()
         || state.rename_host_open.get()
+        || state.tab_action_open.get()
         || state.new_session_open.get()
         || state.settings_open.get()
         || state.regen_key_confirm_open.get()
