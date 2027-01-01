@@ -1,6 +1,6 @@
 [package]
 name = "neo-yard"
-version = "0.0.18"
+version = "0.0.19"
 edition = "2024"
 publish = false
 description = "Neo Yard: pure-Rust native terminal and editor workbench (NSH + libghostty-vt 1.1.0 + herdr-core)."
