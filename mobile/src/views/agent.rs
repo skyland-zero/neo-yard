@@ -455,83 +455,6 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .text_color(move || st_aa_text.palette.get().fg_secondary),
         ));
 
-    // Compact Markdown render toggle (Chat mode only).
-    let st_md_width = state.clone();
-    let st_md_press = state.clone();
-    let st_md_style = state.clone();
-    let st_md_text = state.clone();
-    let md_show = anim.aa.interpolate(&[0.0, 1.0], &[1.0, 0.0]);
-    let md_pill = view()
-        .h(px(34.0))
-        .overflow_hidden()
-        .bind_opacity(&md_show)
-        .bind_scale(&anim.aa.interpolate(&[0.0, 1.0], &[1.0, 0.55]))
-        .w(move || {
-            if st_md_width.panel_mode.get() == PanelMode::Chat {
-                px(34.0)
-            } else {
-                px(0.0)
-            }
-        })
-        .ml(move || {
-            if st_md_width.panel_mode.get() == PanelMode::Chat {
-                px(0.0)
-            } else {
-                px(-8.0)
-            }
-        })
-        .pointer_events(move || {
-            if st_md_width.panel_mode.get() == PanelMode::Chat {
-                PointerEvents::Auto
-            } else {
-                PointerEvents::None
-            }
-        })
-        .child(
-            view()
-                .role(AccessibilityRole::Button)
-                .label("切换 Markdown 渲染")
-                .w(px(34.0))
-                .h(px(34.0))
-                .rounded_full()
-                .items_center()
-                .justify_center()
-                .on_press(move || {
-                    let next = !st_md_press.render_markdown.get_untracked();
-                    st_md_press.set_render_markdown(next);
-                    st_md_press.show_toast(if next {
-                        "已开启 Markdown 渲染"
-                    } else {
-                        "已关闭 Markdown 渲染，显示源码"
-                    });
-                })
-                .style_with(move |s| {
-                    let p = st_md_style.palette.get();
-                    let on = st_md_style.render_markdown.get();
-                    if on {
-                        s.bg(with_alpha(p.primary, 0.22))
-                            .border_1()
-                            .border_color(with_alpha(p.primary, 0.52))
-                    } else {
-                        s.bg(p.field_bg).border_1().border_color(p.glass_border)
-                    }
-                })
-                .child(
-                    text("MD")
-                        .font_family(FONT_MONO)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(10.5))
-                        .text_color(move || {
-                            let p = st_md_text.palette.get();
-                            if st_md_text.render_markdown.get() {
-                                p.primary
-                            } else {
-                                p.fg_secondary
-                            }
-                        }),
-                ),
-        );
-
     let mut top_row_children: Vec<AnyElement> = Vec::new();
     if !tablet {
         top_row_children.push(
@@ -548,7 +471,6 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         );
     }
     top_row_children.push(session_pill.into_element());
-    top_row_children.push(md_pill.into_element());
     top_row_children.push(segmented.into_element());
     top_row_children.push(aa_pill.into_element());
 

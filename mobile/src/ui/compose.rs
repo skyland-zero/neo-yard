@@ -8,7 +8,7 @@ use crate::models::{PanelMode, SessionDisplayState};
 use crate::session_status;
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, allow_box_shadows, is_android, radius, rgba_u8, scaled_ms, with_alpha,
+    FONT_MONO, HOVER_MS, allow_box_shadows, radius, rgba_u8, scaled_ms, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
@@ -18,6 +18,8 @@ use crate::ui::{
 
 pub fn compose_bar(state: &AppState) -> View {
     let st_input = state.clone();
+    let st_input_value = state.clone();
+    let st_input_change = state.clone();
     let st_placeholder = state.clone();
     let st_caret = state.clone();
     let st_disabled = state.clone();
@@ -31,9 +33,11 @@ pub fn compose_bar(state: &AppState) -> View {
     let st_send_icon_stop = state.clone();
 
     let st_ph = state.clone();
+    let input_ref = element_ref();
     let input_el = input()
         .multiline(true)
-        .value(move || st_input.compose_draft.get())
+        .element_ref(&input_ref)
+        .value(move || st_input_value.active_compose_draft())
         .placeholder(move || match session_status::active_session_display(&st_ph) {
             Some(SessionDisplayState::OfflineCached { .. }) => {
                 "离线缓存 · 重连后可继续发送".to_owned()
@@ -51,13 +55,34 @@ pub fn compose_bar(state: &AppState) -> View {
                 || session_status::active_session_display(&st_disabled)
                     .is_some_and(|d| d.blocks_compose())
         })
-        .on_change(move |v: &str| st_input.compose_draft.set(v.to_owned()))
+        .on_change(move |v: &str| st_input_change.set_active_compose_draft(v))
         .max_h(px(96.0))
         .text_size(px(14.0))
         .line_height(px(20.0))
         .text_color(move || st_input.palette.get().foreground)
         .bg(transparent_black())
         .p(px(0.0));
+
+    // Keep the compose input focused when the Android IME animates in: the
+    // keyboard-height commit can move the dock and drop native focus. Only
+    // restore it on the 0 -> visible transition for the Chat pane itself.
+    {
+        let st_focus = state.clone();
+        let focus_ref = input_ref;
+        let prev_kb = std::rc::Rc::new(std::cell::Cell::new(-1.0_f32));
+        effect(move || {
+            let h = keyboard_height().0;
+            let prev = prev_kb.replace(h);
+            if h > 0.0
+                && prev <= 0.0
+                && st_focus.active_tab.get() == crate::models::MobileTab::Agent
+                && st_focus.panel_mode.get() == PanelMode::Chat
+                && !overlay_open(&st_focus)
+            {
+                focus_ref.focus();
+            }
+        });
+    }
 
     let send = press_fx(
         view()
@@ -71,7 +96,7 @@ pub fn compose_bar(state: &AppState) -> View {
             .on_press(move || {
                 let working = session_status::active_session_display(&st_send_press)
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
-                let draft = st_send_press.compose_draft.get_untracked();
+                let draft = st_send_press.active_compose_draft_now();
                 if working && draft.trim().is_empty() {
                     st_send_press.stop_active_agent();
                     return;
@@ -81,7 +106,7 @@ pub fn compose_bar(state: &AppState) -> View {
             .on_long_press(move || {
                 let working = session_status::active_session_display(&st_send_long)
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
-                let draft = st_send_long.compose_draft.get_untracked();
+                let draft = st_send_long.active_compose_draft_now();
                 if working && draft.trim().is_empty() {
                     st_send_long.stop_active_agent();
                 } else if !draft.trim().is_empty() {
@@ -95,7 +120,7 @@ pub fn compose_bar(state: &AppState) -> View {
                     .as_ref()
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
                 let blocked = display.as_ref().is_some_and(|d| d.blocks_compose());
-                let empty = st_send_style.compose_draft.get().trim().is_empty();
+                let empty = st_send_style.active_compose_draft().trim().is_empty();
                 let stop_mode = working && empty;
                 let can_send = !empty && !blocked;
                 let bg = if stop_mode {
@@ -122,7 +147,7 @@ pub fn compose_bar(state: &AppState) -> View {
             .child(dynamic(move || {
                 let working = session_status::active_session_display(&st_send_icon)
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
-                let empty = st_send_icon.compose_draft.get().trim().is_empty();
+                let empty = st_send_icon.active_compose_draft().trim().is_empty();
                 if working && empty {
                     icon(IconName::Stop, 14.0, move || {
                         st_send_icon_stop.palette.get().ground
@@ -238,13 +263,13 @@ pub fn compose_bar(state: &AppState) -> View {
         .interactive()
         .native_glass()
         .frosted(move || {
-            // Avoid re-rasterizing the native glass shader while the software
-            // keyboard is animating; fall back to the lightweight fill until
-            // the keyboard settles.
+            // Keep the native Liquid Glass material mounted while the software
+            // keyboard is open as well: toggling the glass mode on IME show
+            // used to both drop the glass effect and recreate the surface,
+            // which made the focused input lose focus.
             (st_frost.active_tab.get() == crate::models::MobileTab::Agent
                 || is_tablet())
                 && !overlay_open(&st_frost)
-                && !(is_android() && keyboard_height().0 > 0.0)
         });
 
     glass_surface(

@@ -45,6 +45,9 @@ pub enum PanelMode {
 pub enum TerminalStatus {
     Idle,
     Connecting,
+    /// Transport lost while a terminal was attached: keep the last rendered
+    /// screen and reattach silently when the host recovers.
+    Reconnecting,
     Attached,
     Ended(String),
     Lost,
@@ -893,6 +896,10 @@ pub struct AgentSession {
     pub is_live: bool,
     pub transcript_path: Option<String>,
     pub transcript_cursor: Option<yard_core::TranscriptCursor>,
+    /// Start timestamp parsed from the bound transcript's first record, used
+    /// to verify that a cached transcript still belongs to this terminal.
+    #[serde(default)]
+    pub transcript_started_ms: Option<u64>,
     pub app_hint: Option<String>,
     pub pid_hint: Option<u32>,
     /// True after the initial transcript.match attempt completed (found or not).
@@ -940,6 +947,7 @@ impl AgentSession {
             is_live: self.is_live,
             transcript_path: self.transcript_path.clone(),
             transcript_cursor: self.transcript_cursor.clone(),
+            transcript_started_ms: self.transcript_started_ms,
             app_hint: self.app_hint.clone(),
             pid_hint: self.pid_hint,
             transcript_checked: self.transcript_checked,
@@ -1184,6 +1192,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             is_live: false,
             transcript_path: None,
             transcript_cursor: None,
+            transcript_started_ms: None,
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
@@ -1239,6 +1248,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             is_live: false,
             transcript_path: None,
             transcript_cursor: None,
+            transcript_started_ms: None,
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
@@ -1296,6 +1306,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             is_live: false,
             transcript_path: None,
             transcript_cursor: None,
+            transcript_started_ms: None,
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
@@ -1347,6 +1358,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             is_live: false,
             transcript_path: None,
             transcript_cursor: None,
+            transcript_started_ms: None,
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,
@@ -1385,6 +1397,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
             is_live: false,
             transcript_path: None,
             transcript_cursor: None,
+            transcript_started_ms: None,
             app_hint: None,
             pid_hint: None,
             transcript_checked: false,

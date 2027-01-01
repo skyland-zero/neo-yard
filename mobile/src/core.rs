@@ -431,6 +431,7 @@ pub fn map_hc_terminal_record(
         is_live: true,
         transcript_path: None,
         transcript_cursor: None,
+        transcript_started_ms: None,
         app_hint,
         pid_hint,
         transcript_checked: false,
@@ -477,6 +478,7 @@ pub fn merge_live_sessions(
             fresh.terminal = old.terminal;
             fresh.transcript_path = old.transcript_path;
             fresh.transcript_cursor = old.transcript_cursor;
+            fresh.transcript_started_ms = old.transcript_started_ms;
             fresh.transcript_checked = old.transcript_checked;
             fresh.transcript_status = if fresh.transcript_path.is_some() {
                 crate::models::TranscriptStatus::Found

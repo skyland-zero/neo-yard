@@ -35,6 +35,18 @@ fn dot(size: f32, col: Hsla, opacity: f32) -> View {
         .opacity(opacity)
 }
 
+/// Centers an overlay on top of its parent (parent must be `relative()`),
+/// so indicator rings and their center dot never stack vertically.
+fn centered_overlay(child: View) -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None)
+        .child(child)
+}
+
 fn arc_ring(cell: f32, stroke: f32, col: Hsla, mode: MotionMode, animate: bool) -> View {
     let mut ring = view()
         .w(px(cell))
@@ -108,23 +120,21 @@ pub fn display_indicator(
             SessionDisplayState::Blocked => {
                 let col = status_color(&p, AgentStatus::Blocked);
                 if animate {
-                    root.child(
-                        view()
-                            .absolute()
-                            .w(px(size))
-                            .h(px(size))
-                            .rounded_full()
-                            .bg(col)
-                            .opacity(0.55)
-                            .pointer_events(PointerEvents::None)
-                            .animation(
-                                KeyframeAnimation::new(Keyframes::Ping)
-                                    .duration(scaled_ms(mode, BLOCKED_PING_MS))
-                                    .frame_rate(INDICATOR_FPS),
-                            ),
-                    )
-                    .child(dot(dot_size, col, 1.0))
-                    .into_element()
+                    let ping = view()
+                        .w(px(size))
+                        .h(px(size))
+                        .rounded_full()
+                        .bg(col)
+                        .opacity(0.55)
+                        .pointer_events(PointerEvents::None)
+                        .animation(
+                            KeyframeAnimation::new(Keyframes::Ping)
+                                .duration(scaled_ms(mode, BLOCKED_PING_MS))
+                                .frame_rate(INDICATOR_FPS),
+                        );
+                    root.child(centered_overlay(ping))
+                        .child(dot(dot_size, col, 1.0))
+                        .into_element()
                 } else {
                     root.child(dot(dot_size, col, 1.0)).into_element()
                 }
@@ -134,7 +144,7 @@ pub fn display_indicator(
                 match st.agent_anim.get() {
                     AgentAnim::Arc => root
                         .child(arc_ring(cell, stroke, col, mode, animate))
-                        .child(dot(dot_size, col, 1.0))
+                        .child(centered_overlay(dot(dot_size, col, 1.0)))
                         .into_element(),
                     AgentAnim::Dots => {
                         let d = dot_size;
@@ -179,13 +189,13 @@ pub fn display_indicator(
             SessionDisplayState::Reconnecting { .. } => {
                 let col = p.blocked;
                 root.child(arc_ring(cell, stroke, col, mode, animate))
-                    .child(dot(dot_size, col, 1.0))
+                    .child(centered_overlay(dot(dot_size, col, 1.0)))
                     .into_element()
             }
             SessionDisplayState::LoadingCache | SessionDisplayState::WaitingTranscript => {
                 let col = p.working;
                 root.child(arc_ring(cell, stroke, col, mode, animate))
-                    .child(dot(dot_size, col, 1.0))
+                    .child(centered_overlay(dot(dot_size, col, 1.0)))
                     .into_element()
             }
             SessionDisplayState::OfflineCached { .. } => {
@@ -199,7 +209,7 @@ pub fn display_indicator(
                         .border_color(with_alpha(col, 0.45))
                         .pointer_events(PointerEvents::None),
                 )
-                .child(dot(dot_size, col, 1.0))
+                .child(centered_overlay(dot(dot_size, col, 1.0)))
                 .into_element()
             }
             SessionDisplayState::TranscriptError { .. } => {
@@ -213,7 +223,7 @@ pub fn display_indicator(
                         .border_color(with_alpha(col, 0.45))
                         .pointer_events(PointerEvents::None),
                 )
-                .child(dot(dot_size, col, 1.0))
+                .child(centered_overlay(dot(dot_size, col, 1.0)))
                 .into_element()
             }
         }

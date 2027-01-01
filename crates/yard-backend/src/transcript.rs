@@ -291,6 +291,7 @@ fn scan_proc_candidates(pid: u32, map: &mut HashMap<String, TranscriptCandidate>
                     path: target.to_string_lossy().into_owned(),
                     source,
                     mtime_ms,
+                    session_start_ms: None,
                     score,
                     reason,
                     size_bytes: meta.len(),
@@ -429,6 +430,7 @@ fn match_candidates_from(
                         path: path.to_string_lossy().into_owned(),
                         source: TranscriptSource::Claude,
                         mtime_ms,
+                        session_start_ms: None,
                         score,
                         reason,
                         size_bytes: meta.len(),
@@ -465,6 +467,7 @@ fn match_candidates_from(
                     path: path.to_string_lossy().into_owned(),
                     source: TranscriptSource::Codex,
                     mtime_ms,
+                    session_start_ms: None,
                     score,
                     reason,
                     size_bytes: meta.len(),
@@ -481,6 +484,7 @@ fn match_candidates_from(
             .then_with(|| a.path.cmp(&b.path))
     });
     out.truncate(100);
+    fill_candidate_session_starts(&mut out);
     out
 }
 
@@ -575,6 +579,7 @@ pub fn match_candidates(
             .then_with(|| a.path.cmp(&b.path))
     });
     out.truncate(100);
+    fill_candidate_session_starts(&mut out);
     out
 }
 
@@ -620,6 +625,63 @@ fn read_first_line_hash(path: &Path) -> std::io::Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(format!("{:016x}", fnv1a(&line))))
+}
+
+/// Best-effort timestamp of a transcript's own first record (the moment the
+/// agent conversation started). Used by mobile chat mode to keep multiple
+/// sessions in the same working directory isolated from each other.
+fn transcript_session_start_ms(path: &Path, source: TranscriptSource) -> Option<u64> {
+    if source == TranscriptSource::OpenCode
+        || path.to_string_lossy().starts_with(OPENCODE_DB_PREFIX)
+    {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(SNIFF_BYTES));
+    let mut line = String::new();
+    let mut checked = 0usize;
+    while checked < 32 {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        checked += 1;
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            let ts = value
+                .get("timestamp")
+                .or_else(|| value.get("created_at"))
+                .or_else(|| value.get("createdAt"))
+                .or_else(|| value.get("time_created"))
+                .or_else(|| value.pointer("/payload/timestamp"))
+                .or_else(|| value.pointer("/payload/created_at"))
+                .or_else(|| value.pointer("/message/timestamp"));
+            if let Some(ts) = parse_timestamp_ms(ts) {
+                return Some(ts);
+            }
+        }
+    }
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.created().ok())
+        .map(system_time_ms)
+}
+
+fn fill_candidate_session_starts(candidates: &mut [TranscriptCandidate]) {
+    for candidate in candidates {
+        if candidate.session_start_ms.is_some()
+            || candidate.path.starts_with(OPENCODE_DB_PREFIX)
+        {
+            continue;
+        }
+        let path = Path::new(&candidate.path);
+        candidate.session_start_ms = transcript_session_start_ms(path, candidate.source);
+    }
 }
 
 fn file_identity(meta: &fs::Metadata) -> Option<String> {
@@ -2878,6 +2940,7 @@ fn collect_pi_candidates(
                     path: path.to_string_lossy().into_owned(),
                     source: TranscriptSource::Pi,
                     mtime_ms,
+                    session_start_ms: None,
                     score,
                     reason,
                     size_bytes: meta.len(),
@@ -3156,6 +3219,7 @@ fn collect_agy_candidates(
                     path: path.to_string_lossy().into_owned(),
                     source: TranscriptSource::Antigravity,
                     mtime_ms,
+                    session_start_ms: None,
                     score,
                     reason,
                     size_bytes: meta.len(),
@@ -3412,6 +3476,7 @@ fn collect_opencode_candidates(
                     path: vpath,
                     source: TranscriptSource::OpenCode,
                     mtime_ms: None,
+                    session_start_ms: None,
                     score: 1000,
                     reason: format!("opencode cmdline -s {sid} on pid {found_pid}"),
                     size_bytes: db_size,
@@ -3427,10 +3492,17 @@ fn collect_opencode_candidates(
 db, cwd = sys.argv[1], sys.argv[2]
 uri = "file:" + urllib.parse.quote(db, safe="/:\\") + "?mode=ro"
 con = sqlite3.connect(uri, uri=True, timeout=2.0)
-rows = con.execute("SELECT id, directory, time_updated FROM session_v2 WHERE directory = ? ORDER BY time_updated DESC LIMIT 10", (cwd,)).fetchall()
-if not rows:
-    rows = con.execute("SELECT id, directory, time_updated FROM session_v2 ORDER BY time_updated DESC LIMIT 5").fetchall()
-print(json.dumps([{"id": r[0], "dir": r[1] or "", "ts": r[2]} for r in rows]))
+try:
+    rows = con.execute("SELECT id, directory, time_updated, time_created FROM session_v2 WHERE directory = ? ORDER BY time_updated DESC LIMIT 10", (cwd,)).fetchall()
+    if not rows:
+        rows = con.execute("SELECT id, directory, time_updated, time_created FROM session_v2 ORDER BY time_updated DESC LIMIT 5").fetchall()
+    out = [{"id": r[0], "dir": r[1] or "", "ts": r[2], "created": r[3]} for r in rows]
+except Exception:
+    rows = con.execute("SELECT id, directory, time_updated FROM session_v2 WHERE directory = ? ORDER BY time_updated DESC LIMIT 10", (cwd,)).fetchall()
+    if not rows:
+        rows = con.execute("SELECT id, directory, time_updated FROM session_v2 ORDER BY time_updated DESC LIMIT 5").fetchall()
+    out = [{"id": r[0], "dir": r[1] or "", "ts": r[2]} for r in rows]
+print(json.dumps(out))
 con.close()"#;
 
     let Ok(stdout) = run_readonly_sqlite_python(LIST_SCRIPT, &[&db_str, &norm_cwd]) else {
@@ -3446,6 +3518,7 @@ con.close()"#;
         let dir = row.get("dir").and_then(Value::as_str).unwrap_or("");
         let cwd_match = !norm_cwd.is_empty() && normalize_cwd(dir) == norm_cwd;
         let mtime_ms = parse_timestamp_ms(row.get("ts"));
+        let session_start_ms = parse_timestamp_ms(row.get("created"));
         let (score, reason) = heuristic_score(
             TranscriptSource::OpenCode,
             mtime_ms,
@@ -3460,6 +3533,7 @@ con.close()"#;
                 path: vpath,
                 source: TranscriptSource::OpenCode,
                 mtime_ms,
+                session_start_ms,
                 score,
                 reason,
                 size_bytes: db_size,
@@ -4538,6 +4612,45 @@ mod tests {
         assert_eq!(candidates[1].source, TranscriptSource::Codex);
         assert!(candidates[1].reason.contains("session cwd matches"));
         assert!(candidates[1].reason.contains("app hint differs"));
+    }
+
+    #[test]
+    fn candidate_matching_exposes_transcript_session_start_timestamp() {
+        let tmp = TempDir::new("session-start");
+        let cwd = "/home/alice/my_app";
+        let encoded = encode_claude_dir_alnum(cwd);
+        let lines = [
+            json!({"type": "summary", "summary": "older summary"}).to_string(),
+            json!({
+                "type": "user",
+                "cwd": cwd,
+                "sessionId": "s1",
+                "timestamp": "2026-12-30T10:00:00.000Z",
+                "message": {"role": "user", "content": "hello"}
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let claude_path = tmp.write(
+            &format!(".claude/projects/{encoded}/session.jsonl"),
+            &lines,
+        );
+        // mtime is unrelated to the conversation start; matching must use the
+        // first timestamped record so same-cwd sessions stay isolated.
+        set_mtime(&claude_path, 1_900_000_000_000);
+        let candidates = match_candidates_from(
+            Some(&tmp.path.join(".claude").join("projects")),
+            None,
+            cwd,
+            Some("claude-code"),
+            None,
+            Some(1_800_000_000_000),
+        );
+        assert_eq!(candidates.len(), 1);
+        let expected = parse_iso8601_ms("2026-12-30T10:00:00.000Z").unwrap();
+        assert_eq!(candidates[0].session_start_ms, Some(expected));
+        assert_ne!(candidates[0].mtime_ms, Some(expected));
     }
 
     #[test]

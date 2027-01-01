@@ -1058,12 +1058,20 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     let chat_rows = computed(move || {
         let id = st_rows.active_agent_id.get();
         let list = st_rows.agents.get();
-        let agent = list.iter().find(|a| a.id == id).or_else(|| list.first());
+        // Never fall back to another session's chat: an empty/missing active
+        // id must render an empty transcript, not leak a different session.
+        let agent = list.iter().find(|a| a.id == id);
         let agent_id = agent.map(|a| a.id.clone()).unwrap_or_default();
         let items = agent.map(|a| a.chat.clone()).unwrap_or_default();
         let mode = st_rows.session_display_mode.get();
         let render_md = st_rows.render_markdown.get();
-        let expanded = st_rows.minimal_expanded_groups.get();
+        let prefix = format!("{agent_id}\u{1f}");
+        let expanded: HashSet<String> = st_rows
+            .minimal_expanded_groups
+            .get()
+            .into_iter()
+            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
         let rows = build_chat_rows(items, mode, &expanded);
         (agent_id, mode, render_md, rows)
     });

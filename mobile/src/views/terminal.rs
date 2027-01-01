@@ -16,10 +16,15 @@ use nsh_base::{
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::models::{AgentSession, PanelMode, TerminalStatus, TermTone};
+use crate::models::{
+    AgentSession, PanelMode, SessionDisplayState, TerminalStatus, TermTone,
+};
 use crate::state::{AppState, live_target};
 use crate::theme::{FONT_MONO, motion_enabled, radius, with_alpha};
-use crate::ui::{PillTone, action_pill, bottom_sheet_sized};
+use crate::ui::status_indicator::display_indicator;
+use crate::ui::{
+    GlassOpts, PillTone, action_pill, bottom_sheet_sized, glass_surface, press_fx,
+};
 
 /// Wraps NSH's VT emulator so query replies (DA/DSR/color queries) are sent
 /// as automatic input directly instead of surfacing through `TerminalEvent::Data`
@@ -237,6 +242,42 @@ fn status_overlay(
         .child(card)
 }
 
+/// Small non-blocking pill shown while a live terminal silently reconnects.
+/// The last rendered screen stays visible underneath; tapping retries now.
+fn reconnecting_pill(state: &AppState) -> View {
+    let st_press = state.clone();
+    let st_text = state.clone();
+    let inner = view()
+        .role(AccessibilityRole::Button)
+        .label("正在重连，点击立即重试")
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .h(px(28.0))
+        .on_press(move || st_press.retry_terminal())
+        .child(display_indicator(
+            state,
+            SessionDisplayState::Reconnecting {
+                machine_id: String::new(),
+                host: String::new(),
+            },
+            8.0,
+            || true,
+        ))
+        .child(
+            text("正在重连 · 点击重试")
+                .text_size(px(11.5))
+                .text_color(move || st_text.palette.get().fg_secondary),
+        );
+    press_fx(
+        glass_surface(state, GlassOpts::new(radius::FULL).strong(), inner),
+        state,
+        0.96,
+        0.9,
+    )
+}
+
 /// Terminal mode: a real `nsh-base` terminal bound to the live attach stream,
 /// with a read-only legacy transcript fallback for non-live sessions.
 pub fn terminal_view(state: &AppState, embedded: bool) -> View {
@@ -328,6 +369,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
             if reset != reset_seen.get() {
                 reset_seen.set(reset);
                 api.reset();
+                st_feed.terminal_clear_pending.set(false);
                 st_feed.terminal_paste_mode.borrow_mut().reset();
             }
             if let Some(session) = st_feed.terminal_session.borrow().clone() {
@@ -336,6 +378,13 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                 // chunk when more bytes remain pending.
                 let bytes = session.take_pending(64 * 1024);
                 if !bytes.is_empty() {
+                    if st_feed.terminal_clear_pending.replace(false) {
+                        // Silent reattach: keep the old screen during the
+                        // disconnect, then replace it in the same frame as the
+                        // first replayed snapshot bytes.
+                        api.reset();
+                        st_feed.terminal_paste_mode.borrow_mut().reset();
+                    }
                     st_feed.observe_terminal_output(&bytes);
                     api.write_bytes(&bytes);
                     session.credit(bytes.len());
@@ -360,6 +409,16 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         }
         match st_overlay.terminal_status.get() {
             TerminalStatus::Attached => None,
+            TerminalStatus::Reconnecting => Some(
+                view()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(8.0))
+                    .items_center()
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(reconnecting_pill(&st_overlay)),
+            ),
             TerminalStatus::Idle | TerminalStatus::Connecting => Some(status_overlay(
                 &st_overlay,
                 "正在连接终端…",
@@ -375,7 +434,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
             TerminalStatus::Lost => Some(status_overlay(
                 &st_overlay,
                 "终端连接已断开",
-                Some("主机连接中断，重新连接后会重放当前屏幕。".to_owned()),
+                Some("点击重新连接会从当前页面重连主机并恢复终端。".to_owned()),
                 true,
             )),
             TerminalStatus::Error(err) => Some(status_overlay(
@@ -429,6 +488,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
 /// paste + Enter via `hc terminal.send`. Chat mode keeps its own ComposeBar.
 pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let st_input = state.clone();
+    let st_input_value = state.clone();
     let st_ph = state.clone();
     let st_caret = state.clone();
     let st_fg = state.clone();
@@ -439,7 +499,7 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
 
     let input_el = input()
         .multiline(true)
-        .value(move || st_input.terminal_compose_draft.get())
+        .value(move || st_input_value.active_terminal_compose_draft())
         .placeholder("输入要发送到当前终端的内容…")
         .placeholder_color(move || st_ph.palette.get().fg_dim)
         .caret_color(move || st_caret.palette.get().primary)
@@ -453,7 +513,7 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
         .bg(transparent_black())
         .p(px(0.0))
         .on_change(move |value: &str| {
-            st_input.terminal_compose_draft.set(value.to_owned());
+            st_input.set_active_terminal_compose_draft(value);
         });
 
     let field = view()
@@ -492,7 +552,7 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
             false,
             true,
             move || {
-                let draft = st_send.terminal_compose_draft.get_untracked();
+                let draft = st_send.active_terminal_compose_draft_now();
                 st_send.send_terminal_compose(&draft);
             },
         )));

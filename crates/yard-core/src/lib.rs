@@ -347,6 +347,10 @@ pub struct TranscriptCandidate {
     pub source: TranscriptSource,
     #[serde(default)]
     pub mtime_ms: Option<u64>,
+    /// Timestamp of the transcript's own first record (when the agent
+    /// conversation started), used to keep same-cwd sessions isolated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_start_ms: Option<u64>,
     #[serde(default)]
     pub score: i32,
     #[serde(default)]
@@ -764,6 +768,7 @@ mod tests {
                     path: "/home/u/.claude/projects/-home-u-app/s.jsonl".into(),
                     source: TranscriptSource::Claude,
                     mtime_ms: Some(1_700_000_000_000),
+                    session_start_ms: Some(1_700_000_000_000),
                     score: 120,
                     reason: "mtime close to start".into(),
                     size_bytes: 42,

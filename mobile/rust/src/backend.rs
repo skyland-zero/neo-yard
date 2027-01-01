@@ -431,6 +431,7 @@ mod tests {
                                 path: format!("{cwd}/.claude/projects/demo/session.jsonl"),
                                 source: yard_core::TranscriptSource::Claude,
                                 mtime_ms: Some(1_700_000_000_000),
+                                session_start_ms: Some(1_700_000_000_000),
                                 score: 100,
                                 reason: "test".into(),
                                 size_bytes: 42,
