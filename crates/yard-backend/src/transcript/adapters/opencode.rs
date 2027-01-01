@@ -71,6 +71,8 @@ pub(crate) fn run_readonly_sqlite_python(script: &str, args: &[&str]) -> Result<
 
 #[cfg(target_os = "linux")]
 pub(crate) fn scan_opencode_cmdline_sessions(pid: u32) -> Vec<(u32, String)> {
+    use std::path::PathBuf;
+
     let mut pids = vec![pid];
     let mut idx = 0usize;
     while idx < pids.len() && pids.len() < 64 {
