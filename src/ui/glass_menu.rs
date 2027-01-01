@@ -33,6 +33,7 @@ pub fn glass_menu_popup_style(
         .max_h(px(420.0))
         .p(px(5.0))
         .rounded(px(RADIUS_PANEL))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || overlay_bg(state.appearance.get(), state.glass_on.get(), false))
         .border_1()
         .border_color(move || {

@@ -145,6 +145,7 @@ impl SlidingPillTrack {
             };
             v = v
                 .rounded_full()
+                .border_curve(BorderCurve::Circular)
                 .pointer_events(PointerEvents::None)
                 .bg(selected_pill_bg(app, glass))
                 .follow(move || target_sig.get())

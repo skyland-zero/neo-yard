@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    CardRim, GlassFill, GlassOpts, PillTone, action_pill, bottom_sheet, box_shadow, content_card,
+    CardRim, GlassOpts, PillTone, action_pill, bottom_sheet, box_shadow, content_card,
     glass_surface, overlay_open, press_fx, project_badge,
 };
 
@@ -218,33 +218,51 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
         1.0,
     );
 
-    let lens = glass_surface(
-        state,
-        GlassOpts::new(radius::FULL)
-            .strong()
-            .interactive()
-            .fill(GlassFill::Trough),
-        view()
-            .relative()
-            .w(px(90.0))
-            .h(px(24.0))
-            .flex_row()
-            .items_center()
-            .child(lens_thumb)
-            .child(files_btn)
-            .child(diff_btn),
-    )
-    .w(px(98.0))
-    .h(px(32.0))
-    .p(px(3.0))
-    .items_center()
-    .justify_center()
-    .flex_shrink_0();
+    // The segmented control is a plain trough inside the glass top bar: one
+    // layer of glass per surface (never glass-on-glass).
+    let st_lens_trough = state.clone();
+    let lens = view()
+        .rounded_full()
+        .border_curve(BorderCurve::Circular)
+        .border_1()
+        .relative()
+        .w(px(98.0))
+        .h(px(32.0))
+        .p(px(3.0))
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .style_with(move |s| {
+            let p = st_lens_trough.palette.get();
+            let bg = if p.dark {
+                rgba_u8(255, 255, 255, 0.08)
+            } else {
+                rgba_u8(120, 120, 128, 0.14)
+            };
+            s.bg(bg).border_color(p.glass_border)
+        })
+        .child(
+            view()
+                .relative()
+                .w(px(90.0))
+                .h(px(24.0))
+                .flex_row()
+                .items_center()
+                .child(lens_thumb)
+                .child(files_btn)
+                .child(diff_btn),
+        );
 
+    let st_frost_bar = state.clone();
     let top_bar = view().px(px(14.0)).pt(px(8.0)).child(
         glass_surface(
             state,
-            GlassOpts::new(radius::CARD).strong(),
+            GlassOpts::new(radius::CARD)
+                .strong()
+                .frosted(move || {
+                    st_frost_bar.active_tab.get() == crate::models::MobileTab::Code
+                        && !overlay_open(&st_frost_bar)
+                }),
             view()
                 .flex_row()
                 .items_center()
@@ -554,8 +572,7 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
                 GlassOpts::new(radius::FULL)
                     .strong()
                     .interactive()
-                    .native_glass()
-                    .frosted(move || {
+                                .frosted(move || {
                         st_frost.active_tab.get() == crate::models::MobileTab::Code
                             && !overlay_open(&st_frost)
                     }),

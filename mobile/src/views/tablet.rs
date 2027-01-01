@@ -7,12 +7,8 @@ use nsh_core::prelude::*;
 use crate::anim::Anim;
 use crate::models::{MainTab, MobileTab};
 use crate::state::AppState;
-use crate::theme::{
-    allow_box_shadows, black_a, radius, rgba_u8, white_a, with_alpha,
-};
-use crate::ui::{
-    GlassOpts, box_shadow, glass_surface, press_fx,
-};
+use crate::theme::{allow_box_shadows, black_a, rgba_u8, white_a, with_alpha};
+use crate::ui::{box_shadow, press_fx};
 use crate::views::agent::agent_panel;
 use crate::views::code_diff::code_diff;
 use crate::views::inbox::inbox;
@@ -124,42 +120,61 @@ pub fn tablet_layout(state: &AppState, anim: Anim) -> View {
         tab_views.push(press_fx(tab_btn, state, 0.96, 1.0));
     }
 
-    let side_tab_bar = glass_surface(
-        state,
-        GlassOpts::new(radius::FULL),
-        view()
-            .relative()
-            .flex_row()
-            .items_center()
-            .p(px(2.0))
-            .h(px(38.0))
-            .child(thumb)
-            .children(tab_views),
-    )
-    .on_layout(move |frame: &Bounds<Points>| {
-        if frame.size.width.0 > 120.0 {
-            track_w.set(frame.size.width.0);
-        }
-    });
+    // The segmented side switcher is a plain trough inside the solid sidebar:
+    // one layer of glass per surface (never glass-on-glass).
+    let st_side_track = state.clone();
+    let side_tab_bar = view()
+        .rounded_full()
+        .border_curve(BorderCurve::Circular)
+        .border_1()
+        .relative()
+        .flex_row()
+        .items_center()
+        .p(px(2.0))
+        .h(px(38.0))
+        .style_with(move |s| {
+            let p = st_side_track.palette.get();
+            let bg = if p.dark {
+                rgba_u8(255, 255, 255, 0.08)
+            } else {
+                rgba_u8(120, 120, 128, 0.14)
+            };
+            s.bg(bg).border_color(p.glass_border)
+        })
+        .child(thumb)
+        .children(tab_views)
+        .on_layout(move |frame: &Bounds<Points>| {
+            if frame.size.width.0 > 120.0 {
+                track_w.set(frame.size.width.0);
+            }
+        });
 
-    let sidebar = glass_surface(
-        state,
-        GlassOpts::new(22.0).strong(),
-        view()
-            .flex_1()
-            .flex_col()
-            .min_h(px(0.0))
-            .child(panes)
-            .child(
-                view()
-                    .p(px(10.0))
-                    .pt(px(4.0))
-                    .child(side_tab_bar),
-            ),
-    )
-    .w(px(292.0))
-    .flex_col()
-    .overflow_hidden();
+    // A pane-sized sidebar is a solid surface, never glass (AGENTS.md §4).
+    let st_sidebar = state.clone();
+    let sidebar = view()
+        .rounded(px(22.0))
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .w(px(292.0))
+        .flex_col()
+        .overflow_hidden()
+        .style_with(move |s| {
+            let p = st_sidebar.palette.get();
+            s.bg(p.solid_card).border_color(p.glass_border)
+        })
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .min_h(px(0.0))
+                .child(panes)
+                .child(
+                    view()
+                        .p(px(10.0))
+                        .pt(px(4.0))
+                        .child(side_tab_bar),
+                ),
+        );
 
     let st_island = state.clone();
     let island = view()

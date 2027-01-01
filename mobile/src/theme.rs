@@ -107,8 +107,58 @@ pub fn is_apple_glass_platform() -> bool {
     matches!(current_os_name(), "ios" | "macos")
 }
 
+/// The material the platform can draw behind a floating surface, per the NSH
+/// Liquid Glass design guide (see `AGENTS.md` §4):
+///
+/// * `Liquid`: iOS 26+ / macOS 26+ and Android 13+ (API 33+) — native glass
+///   material with refraction and its own rim, plus a `backdropFilter` fallback.
+/// * `Blur`: older Apple systems and Android 12 (API 31–32) — `backdropFilter`
+///   blur only, with a translucent fill capped at 0.8.
+/// * `Opaque`: Android < 12 (API < 31) and platforms that blur nothing —
+///   opaque fill only; never a 50% translucent wash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassPlatform {
+    Liquid,
+    Blur,
+    Opaque,
+}
+
+/// Classifies a platform by name and version (Android: API level; iOS/macOS:
+/// major version), so tests can check every branch without an engine.
+pub fn glass_platform(os_name: &str, version: u16) -> GlassPlatform {
+    match os_name {
+        "ios" | "macos" => {
+            if version >= 26 {
+                GlassPlatform::Liquid
+            } else {
+                GlassPlatform::Blur
+            }
+        }
+        "android" => {
+            if version >= 33 {
+                GlassPlatform::Liquid
+            } else if version >= 31 {
+                GlassPlatform::Blur
+            } else {
+                GlassPlatform::Opaque
+            }
+        }
+        _ => GlassPlatform::Opaque,
+    }
+}
+
+pub fn current_glass_platform() -> GlassPlatform {
+    let os = current_os_name();
+    let version = if matches!(os, "ios" | "macos" | "android") {
+        nsh_core::element::os_version().0
+    } else {
+        0
+    };
+    glass_platform(os, version)
+}
+
 pub fn supports_native_glass() -> bool {
-    matches!(current_os_name(), "ios" | "android" | "macos")
+    current_glass_platform() == GlassPlatform::Liquid
 }
 
 /// Whether multi-layer box shadows (well, any boxShadow except the one hero
@@ -503,5 +553,19 @@ mod tests {
         assert_eq!(spring_for(MotionMode::Fluid, "gentle").stiffness, 380.0);
         assert_eq!(spring_for(MotionMode::Fluid, "snappy").stiffness, 660.0);
         assert_eq!(spring_for(MotionMode::Snappy, "liquid").stiffness, 660.0);
+    }
+
+    #[test]
+    fn glass_platform_follows_nsh_design_guide() {
+        use GlassPlatform::*;
+        assert_eq!(glass_platform("ios", 26), Liquid);
+        assert_eq!(glass_platform("macos", 26), Liquid);
+        assert_eq!(glass_platform("ios", 18), Blur);
+        assert_eq!(glass_platform("android", 33), Liquid);
+        assert_eq!(glass_platform("android", 31), Blur);
+        assert_eq!(glass_platform("android", 30), Opaque);
+        assert_eq!(glass_platform("android", 26), Opaque);
+        assert_eq!(glass_platform("linux", 0), Opaque);
+        assert_eq!(glass_platform("", 0), Opaque);
     }
 }

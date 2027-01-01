@@ -21,7 +21,7 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
     GlassFill, GlassOpts, PillTone, action_pill, box_shadow, glass_button, glass_surface,
-    overlay_open, press_fx, project_badge,
+    is_tablet, overlay_open, press_fx, project_badge,
 };
 use crate::views::chat::chat_view;
 use crate::views::terminal::terminal_view;
@@ -620,9 +620,17 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         0.86,
     );
 
+    let st_frost_pill = state.clone();
     let session_pill = glass_surface(
         state,
-        GlassOpts::new(radius::FULL).strong().interactive(),
+        GlassOpts::new(radius::FULL)
+            .strong()
+            .interactive()
+            .frosted(move || {
+                (st_frost_pill.active_tab.get() == crate::models::MobileTab::Agent
+                    || is_tablet())
+                    && !overlay_open(&st_frost_pill)
+            }),
         view()
             .flex_row()
             .items_center()
@@ -740,12 +748,18 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         1.0,
     );
 
+    let st_frost_seg = state.clone();
     let segmented = glass_surface(
         state,
         GlassOpts::new(radius::FULL)
             .strong()
             .interactive()
-            .fill(GlassFill::Trough),
+            .fill(GlassFill::Trough)
+            .frosted(move || {
+                (st_frost_seg.active_tab.get() == crate::models::MobileTab::Agent
+                    || is_tablet())
+                    && !overlay_open(&st_frost_seg)
+            }),
         view()
             .relative()
             .w(px(88.0))

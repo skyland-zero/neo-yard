@@ -16,8 +16,8 @@ use crate::theme::{
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    GlassOpts, PillTone, Tint, action_pill, box_shadow, glass_surface, is_tablet, overlay_open,
-    press_fx,
+    GlassOpts, GlassTint, PillTone, Tint, action_pill, box_shadow, glass_surface, is_tablet,
+    overlay_open, press_fx,
 };
 
 /// Inline slash-command suggestions shared by Chat compose, Terminal compose
@@ -411,10 +411,13 @@ pub fn compose_bar(state: &AppState) -> View {
         },
     );
 
+    let st_typing = state.clone();
     let opts = GlassOpts::new(radius::COMPOSE)
         .strong()
         .interactive()
-        .native_glass()
+        .tint_with(move || GlassTint::Composer {
+            typing: !st_typing.active_compose_draft().trim().is_empty(),
+        })
         .frosted(move || {
             // Keep the native Liquid Glass material mounted while the software
             // keyboard is open as well: toggling the glass mode on IME show
@@ -466,6 +469,7 @@ pub fn approval_bar(state: &AppState, prompt: &str) -> View {
         state,
         GlassOpts::new(radius::CARD)
             .strong()
+            .tint(GlassTint::Wash)
             .rim(Tint::Blocked(0.58))
             .glow(Tint::Blocked(0.16)),
         view()
@@ -600,7 +604,9 @@ pub fn key_strip(state: &AppState) -> View {
 
     glass_surface(
         state,
-        GlassOpts::new(radius::FULL).strong(),
+        GlassOpts::new(radius::FULL)
+            .strong()
+            .tint(GlassTint::Wash),
         scroll()
             .horizontal()
             .scrollbar(false)

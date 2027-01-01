@@ -36,9 +36,9 @@ use crate::views::image_viewer::{
 use crate::views::markdown_editor::{markdown_live_pane, markdown_reader_pane};
 use crate::views::web_preview::{html_open_pill, pdf_preview_pane};
 use crate::ui::glass::{
-    card_surface_layer, glass_hover_pill_bg, glass_hover_pill_shadow, hover_surface_bg,
-    overlay_bg, overlay_shadow, pane_bg, pane_glass_edge, selected_pill_bg, selected_pill_shadow,
-    sh, shadow_overlay,
+    card_surface_layer, card_surface_layer_curved, glass_hover_pill_bg, glass_hover_pill_shadow,
+    hover_surface_bg, overlay_bg, overlay_shadow, pane_bg, pane_glass_edge, selected_pill_bg,
+    selected_pill_shadow, sh, shadow_overlay,
 };
 use crate::ui::icons::{IconName, icon, icon_uri};
 use crate::ui::programs::resolve_program;
@@ -4082,12 +4082,14 @@ fn pane_island(
                 view()
                     .flex_1()
                     .rounded(px(10.0))
+                    .border_curve(BorderCurve::Continuous)
                     .flex_col()
                     .relative()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .child(card_surface_layer(
+                    .child(card_surface_layer_curved(
                         10.0,
+                        BorderCurve::Continuous,
                         {
                             let gf = gid_focus.clone();
                             move || {
@@ -4126,12 +4128,14 @@ fn pane_island(
     } else {
         view()
             .rounded(px(10.0))
+            .border_curve(BorderCurve::Continuous)
             .flex_col()
             .relative()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 10.0,
+                BorderCurve::Continuous,
                 {
                     let gf = gid_focus.clone();
                     move || pane_bg(state.appearance.get(), state.active_group_id.get() == gf)

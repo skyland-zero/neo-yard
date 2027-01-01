@@ -700,8 +700,7 @@ pub fn machines(state: &AppState) -> View {
             let opts = GlassOpts::new(radius::FULL)
                 .strong()
                 .interactive()
-                .native_glass()
-                .frosted(move || {
+                        .frosted(move || {
                     st_frost.active_tab.get() == crate::models::MobileTab::Machines
                         && !overlay_open(&st_frost)
                 });

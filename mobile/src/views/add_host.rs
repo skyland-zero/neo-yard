@@ -10,8 +10,7 @@ use crate::theme::{
 };
 use crate::ui::icons::{IconName, icon_dyn};
 use crate::ui::{
-    GlassFill, GlassOpts, PillTone, Tint, action_pill, bottom_sheet, box_shadow, glass_surface,
-    press_fx,
+    CardRim, PillTone, action_pill, bottom_sheet, box_shadow, content_card, press_fx,
 };
 
 pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
@@ -30,14 +29,9 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let st_copy = state.clone();
     let st_key_box = state.clone();
 
-    let key_card = glass_surface(
+    let key_card = content_card(
         state,
-        GlassOpts::new(radius::CARD)
-            .rim(Tint::Primary(0.42))
-            .fill(GlassFill::PrimaryShade {
-                dark: 0.08,
-                light: 0.06,
-            }),
+        CardRim::Primary,
         view()
             .p(px(14.0))
             .gap(px(10.0))

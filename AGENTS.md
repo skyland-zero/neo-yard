@@ -43,3 +43,37 @@
 - 每次改动后运行增量类型检查与**改动相关的定向单元测试**（如 `cargo check --lib && cargo test --lib -- <module>`），**无需每次全量跑所有无关单元测试**；确认 **0 编译警告**。涉及发布前或跨模块大改时再跑 `cargo check --all-targets` 与全量单测；涉及视觉或交互改动时在 Windows 窗口核对 `RUST_LOG=warn` 下无 `warn`。
 - **启动项目统一使用 `nsh` CLI**（如 `nsh dev` 或 `nsh run`，禁用 `cargo run --bin neo-yard` 直接拉起），确保走 NSH 开发宿主与热重载链路。
 - 远程 SSH 验证仅在指定的测试主机上执行（避免误操作其他主机）。
+
+## 4. Liquid Glass 材质用法（NSH 设计指南）
+
+依据 NSH 官方设计指南（[longbridge/nsh#9376](https://github.com/longbridge/nsh/pull/9376)，即 `nsh-design-guides` skill），所有 `glassEffect` / 玻璃材质（桌面端与 `mobile/` 手机端）必须遵守：
+
+- **颜色是着色，不是背景**：
+  - 玻璃上的 `backgroundColor` 必须保持**透明**（`transparent_black()` / `"transparent"`）；半透明填充也会画在玻璃之上，把材质盖成平灰；
+  - 颜色与文字对比度统一放进 `glassTintColor`（Rust：`.glass_tint_color(Some(...))`，配合 `AdaptiveColor` 区分深浅色）；
+  - 起始 tint 透明度（超过约 0.8 会退化成平色，只有小块主操作可到 0.88）：
+
+    | 玻璃上的内容 | 浅色 | 深色 |
+    | --- | --- | --- |
+    | 菜单、通知（行短、点击区大） | 白色 0.34 | 深色表面色 0.42 |
+    | 输入框或带弱化文字的工具条 | 白色 0.32（打字时 0.50） | 0.58（打字时 0.64） |
+    | 次要按钮 | 白色 0.56 | 白色 0.08 |
+    | 文字与着色同色的彩色按钮 | 0.20 | 0.26 |
+    | 白字彩色胶囊 | 0.78 | 0.72 |
+    | 纯黑主操作（深色模式为纯白） | 0.88 | 0.88 |
+
+- **文字下面用 `"regular"`，不用 `"clear"`**：开启「降低透明度」后 macOS 会把 `"clear"` 画成不透明深灰（浅色模式也是）；`"clear"` 只留给 iOS 上浮在照片/视频上的胶囊。
+- **玻璃表面自己画边**：一条 `0.5px` 细边 + 一层柔和阴影（`0 6px 20px`，浅色约 0.10、深色约 0.42），不要实线边框；**深色模式的浅色边线用 `inset`**（外描边会被玻璃折射成内部亮斑）。Android 的 `Glass.java` 自带 rim 与内高光，只需补 tint 与轻阴影，不要叠多层阴影。
+- **玻璃只给小块浮动界面**：输入框、菜单、胶囊、工具条按钮、选中标签、Toast、Sheet/抽屉。**页面、卡片、设置分组用纯色填充**；阅读/编辑区（终端、编辑器、Diff、文档正文）保持 100% 不透明。**禁止做和窗口或面板一样大的玻璃**（M3 MacBook 120Hz 实测：窗口材质 + 窗口大小玻璃 + 面板玻璃滚动约 55fps，换纯色后约 115fps）。整页都是行的手机侧边栏，要在模糊之上铺约 `0.8` 的 wash。
+- **单层玻璃**：严禁在 `glassEffect` 内再嵌套 `glassEffect`（玻璃侧栏里放玻璃标签、玻璃顶栏里再放玻璃胶囊等）；唯一例外是表面上唯一的主操作（发送钮等）可用重着色玻璃（0.88）。
+- **交互玻璃**：`GlassEffect::Regular.interactive()` / `"regular interactive"` 必须放在**可点击视图本身**（iOS/macOS 上交互玻璃会接走落在它上面的触摸）；禁用态用普通 `"regular"`，按下不鼓起。玻璃上的 hover/按下态用低透明度前景 wash，不要用不透明色块或重投影。
+- **圆角曲线统一**：卡片/菜单/对话框/Sheet 用 `BorderCurve::Continuous`（`"continuous"`），胶囊/药丸用 `BorderCurve::Circular`（`"circular"`），玻璃内行圆角保持同心（外圆角 − 内边距）。
+- **平台与版本回退**（必须同时给出回退，不能只写 `glassEffect`）：
+  - **Android 13+（API ≥ 33）**：`glassEffect` + `glassTintColor` + `backdropFilter`（NSH 自带 AGSL 材质，含边缘折射）；
+  - **Android 12（API 31–32）**：仅 `backdropFilter` 模糊（`glassEffect` 不生效，**必须保留 blur 回退**）；
+  - **Android < 12（API < 31）与 Linux**：不透明填充，绝不铺 50% 半透明底；
+  - **iOS 26+ / macOS 26+**：原生玻璃；macOS 14–15 用 `behindWindow` 的 `macos.backdrop`，macOS 26+ 留空（显式 `backdrop` 会覆盖 `glassEffect`）；macOS 26+ 默认用不透明纯色窗口，除非确实要透出桌面（`backdrop: "sidebar"`）；
+  - **Windows**：弹层保持接近不透明（约 0.96），独立弹层背后无法可靠模糊；
+  - 版本判断用 `nsh_core::element::os_version()`（Android 返回 API level），不要只按 OS 名判断。
+- **验收与测试**：无界面测试不画材质、iOS `app.screenshot` 不含模糊、锁屏的 Mac 会画成平灰——必须用 `xcrun simctl io booted screenshot` 或正在使用的窗口、真机核对（背景有文字/图片滚动、浅色/深色、静止/打字、按下/禁用、开启「降低透明度」）。把规则写进测试：`liquid` 的 `backgroundColor` 透明、tint ≤ 0.8（主操作 ≤ 0.9）；`blur` 必须有 `backdropFilter` 且填充 ≤ 0.8；菜单保留细边与阴影。
+- **Rust API 提示**：`use nsh_core::prelude::*;`（含 `BorderCurve`）+ `use nsh_core::{Glass, GlassEffect, ...};`，链式调用 `.glass_effect(Glass { effect: GlassEffect::Regular, interactive }).glass_tint_color(Some(tint))`、`.backdrop_blur(px(24.0)).backdrop_saturate(1.6)`。`mobile/` 手机端玻璃实现集中在 `mobile/src/ui.rs::glass_surface`，改动时必须同步检查其回退分支。

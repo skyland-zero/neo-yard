@@ -24,7 +24,6 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
     let glass_opts = GlassOpts::new(radius::FULL)
         .strong()
         .interactive()
-        .native_glass()
         .frosted(move || {
             st_frost.active_tab.get() != MobileTab::Agent && !overlay_open(&st_frost)
         });

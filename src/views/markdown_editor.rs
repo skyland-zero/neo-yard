@@ -56,7 +56,9 @@ use crate::state::markdown::{
 };
 use crate::state::store::AppState;
 use crate::state::types::{AppearanceMode, FindState, TabItem};
-use crate::ui::glass::{card_surface_layer, hover_surface_bg, overlay_bg, overlay_shadow};
+use crate::ui::glass::{
+    card_surface_layer_curved, hover_surface_bg, overlay_bg, overlay_shadow,
+};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::tokens::{
     HOVER_MS, black_a, color_alpha, motion_enabled, scaled_ms, slate_a, tok, white_a,
@@ -1388,8 +1390,10 @@ pub fn markdown_live_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                         .p(px(6.0))
                         .z_index(30)
                         .rounded(px(11.0))
-                        .child(card_surface_layer(
+                        .border_curve(BorderCurve::Continuous)
+                        .child(card_surface_layer_curved(
                             11.0,
+                            BorderCurve::Continuous,
                             move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                             move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
                         ))

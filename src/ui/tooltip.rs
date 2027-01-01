@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 
 use crate::state::store::AppState;
 use crate::state::types::AppearanceMode;
-use crate::ui::glass::{card_surface_layer, overlay_bg, overlay_shadow};
+use crate::ui::glass::{card_surface_layer_curved, overlay_bg, overlay_shadow};
 use crate::ui::tokens::{
     POP_MS, RADIUS_PANE, motion_enabled, scaled_ms, slate_a, tok, white_a,
 };
@@ -34,6 +34,7 @@ pub fn glass_tooltip(state: AppState) -> TooltipElement {
         .px(px(10.0))
         .py(px(6.0))
         .rounded(px(RADIUS_PANE))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || {
             let app = state.appearance.get();
@@ -48,8 +49,9 @@ pub fn glass_tooltip(state: AppState) -> TooltipElement {
         .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), POP_MS))
         .ease_out()
-        .child(card_surface_layer(
+        .child(card_surface_layer_curved(
             RADIUS_PANE,
+            BorderCurve::Continuous,
             move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
             move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
         ));

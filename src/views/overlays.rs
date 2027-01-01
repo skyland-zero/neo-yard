@@ -22,8 +22,8 @@ use crate::state::types::{
     SplitDir, ThemePref, ToastItem, UpdateState,
 };
 use crate::ui::glass::{
-    card_surface_layer, hover_surface_bg, overlay_bg, overlay_shadow, selected_pill_bg,
-    selected_pill_shadow, shadow_overlay,
+    card_surface_layer, card_surface_layer_curved, hover_surface_bg, overlay_bg, overlay_shadow,
+    selected_pill_bg, selected_pill_shadow, shadow_overlay,
 };
 use crate::ui::glass_menu::{glass_context_menu, glass_menu_item};
 use crate::ui::icons::{IconName, icon};
@@ -73,11 +73,13 @@ fn confirm_close_tabs_modal(
             .w(px(380.0))
             .p(px(18.0))
             .rounded(px(14.0))
+            .border_curve(BorderCurve::Continuous)
             .relative()
             .flex_col()
             .gap(px(12.0))
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 14.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -631,10 +633,12 @@ fn command_palette(state: AppState) -> impl IntoElement {
         view()
             .w(px(460.0))
             .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
             .relative()
             .flex_col()
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -772,10 +776,12 @@ fn quick_open(state: AppState) -> impl IntoElement {
         view()
             .w(px(460.0))
             .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
             .relative()
             .flex_col()
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -994,12 +1000,14 @@ fn agents_popover(state: AppState) -> impl IntoElement {
         view()
             .w(px(310.0))
             .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
             .p(px(6.0))
             .relative()
             .flex_col()
             .gap(px(4.0))
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -4481,10 +4489,12 @@ fn settings_modal(state: AppState) -> impl IntoElement {
             .w(px(780.0))
             .h(px(640.0))
             .rounded(px(14.0))
+            .border_curve(BorderCurve::Continuous)
             .relative()
             .flex_col()
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 14.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), true),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -5006,12 +5016,14 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
         view()
             .w(px(460.0))
             .rounded(px(14.0))
+            .border_curve(BorderCurve::Continuous)
             .p(px(16.0))
             .relative()
             .flex_col()
             .gap(px(12.0))
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 14.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -5642,8 +5654,10 @@ fn symbols_modal(state: AppState) -> impl IntoElement {
             .relative()
             .flex_col()
             .rounded(px(12.0))
-            .child(card_surface_layer(
+            .border_curve(BorderCurve::Continuous)
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -5860,8 +5874,10 @@ fn symbol_hits_modal(
             .relative()
             .flex_col()
             .rounded(px(12.0))
-            .child(card_surface_layer(
+            .border_curve(BorderCurve::Continuous)
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -6079,13 +6095,15 @@ fn toast_card(state: AppState, t: ToastItem) -> impl IntoElement {
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(10.0))
+        .border_curve(BorderCurve::Continuous)
         .relative()
         .flex_col()
         .gap(px(2.0))
         .bind_opacity(&progress)
         .bind_translate_x(&tx)
-        .child(card_surface_layer(
+        .child(card_surface_layer_curved(
             10.0,
+            BorderCurve::Continuous,
             move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
             move || overlay_shadow(state.appearance.get(), state.glass_on.get(), true),
         ))
@@ -6132,11 +6150,13 @@ fn rename_host_modal(state: AppState, machine: String) -> impl IntoElement {
             .w(px(380.0))
             .p(px(18.0))
             .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
             .relative()
             .flex_col()
             .gap(px(12.0))
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -6384,11 +6404,13 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
             .w(px(440.0))
             .p(px(18.0))
             .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
             .relative()
             .flex_col()
             .gap(px(12.0))
-            .child(card_surface_layer(
+            .child(card_surface_layer_curved(
                 12.0,
+                BorderCurve::Continuous,
                 move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                 move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
             ))
@@ -6902,9 +6924,11 @@ pub fn overlays(state: AppState) -> impl IntoElement {
                         .w(px(280.0))
                         .p(px(8.0))
                         .rounded(px(12.0))
+                        .border_curve(BorderCurve::Continuous)
                         .relative()
-                        .child(card_surface_layer(
+                        .child(card_surface_layer_curved(
                             12.0,
+                            BorderCurve::Continuous,
                             move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
                             move || {
                                 overlay_shadow(state.appearance.get(), state.glass_on.get(), false)

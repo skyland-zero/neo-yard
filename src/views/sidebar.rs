@@ -16,7 +16,7 @@ use crate::state::types::{
     TreeCreateState, TreeDeleteState, TreeRenameState,
 };
 use crate::ui::glass::{
-    card_surface_layer, glass_hover_pill_bg, glass_hover_pill_shadow, hover_surface_bg,
+    card_surface_layer_curved, glass_hover_pill_bg, glass_hover_pill_shadow, hover_surface_bg,
     shadow_overlay, sidebar_bg, sidebar_shadow,
 };
 use crate::ui::glass_menu::{glass_context_menu, glass_menu_item, glass_menu_separator};
@@ -3166,9 +3166,11 @@ pub fn sidebar(state: AppState) -> impl IntoElement {
                 .min_h(px(0.0))
                 .relative()
                 .rounded(px(10.0))
+                .border_curve(BorderCurve::Continuous)
                 .flex_col()
-                .child(card_surface_layer(
+                .child(card_surface_layer_curved(
                     10.0,
+                    BorderCurve::Continuous,
                     move || sidebar_bg(state.appearance.get(), state.glass_on.get()),
                     move || sidebar_shadow(state.appearance.get(), state.glass_on.get()),
                 ))
@@ -3249,9 +3251,11 @@ pub fn right_agents_dock(state: AppState) -> impl IntoElement {
                 .min_h(px(0.0))
                 .relative()
                 .rounded(px(10.0))
+                .border_curve(BorderCurve::Continuous)
                 .flex_col()
-                .child(card_surface_layer(
+                .child(card_surface_layer_curved(
                     10.0,
+                    BorderCurve::Continuous,
                     move || sidebar_bg(state.appearance.get(), state.glass_on.get()),
                     move || sidebar_shadow(state.appearance.get(), state.glass_on.get()),
                 ))

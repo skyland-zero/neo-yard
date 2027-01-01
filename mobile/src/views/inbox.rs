@@ -725,8 +725,7 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                     let opts = GlassOpts::new(crate::theme::radius::FULL)
                         .strong()
                         .interactive()
-                        .native_glass()
-                        .frosted(move || {
+                                        .frosted(move || {
                             !compact
                                 && st_frost.active_tab.get() == crate::models::MobileTab::Inbox
                                 && !overlay_open(&st_frost)

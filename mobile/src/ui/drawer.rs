@@ -14,7 +14,7 @@ use crate::theme::{FONT_MONO, allow_box_shadows, rgba_u8, white_a, with_alpha};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
-    GlassOpts, PillTone, action_pill, box_shadow, glass_surface, press_fx, project_badge,
+    GlassOpts, GlassTint, PillTone, action_pill, box_shadow, glass_surface, press_fx, project_badge,
 };
 
 pub const DRAWER_OPEN_DISTANCE: f32 = DRAWER_W;
@@ -700,9 +700,14 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         .child(list)
         .child(footer);
 
+    let st_frost_drawer = state.clone();
     let glass = glass_surface(
         state,
-        GlassOpts::new(28.0).strong().right_only(),
+        GlassOpts::new(28.0)
+            .strong()
+            .right_only()
+            .tint(GlassTint::Wash)
+            .frosted(move || st_frost_drawer.drawer_open.get()),
         inner,
     )
     .w(relative(1.0))

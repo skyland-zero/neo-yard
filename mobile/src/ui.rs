@@ -15,8 +15,8 @@ use nsh_core::{Glass, GlassEffect, PanActivation, PanDirection};
 
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, Palette, black_a, is_android, is_apple_glass_platform, motion_enabled,
-    radius, rgba_u8, scaled_ms, spring_for, white_a, with_alpha,
+    FONT_MONO, GlassPlatform, HOVER_MS, Palette, black_a, current_glass_platform, is_android,
+    motion_enabled, radius, rgba_u8, scaled_ms, spring_for, white_a, with_alpha,
 };
 
 pub fn box_shadow(
@@ -68,6 +68,82 @@ pub enum GlassFill {
     PrimaryShade { dark: f32, light: f32 },
 }
 
+/// Starting tint for a native glass surface, from the NSH Liquid Glass design
+/// guide table (`AGENTS.md` §4). The color is carried by `glassTintColor`,
+/// never by a `backgroundColor` drawn over the material.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlassTint {
+    /// Menus, notifications and small floating chrome: white 0.34 light /
+    /// dark surface 0.42.
+    Auto,
+    /// Composer or toolbar with muted text: white 0.32 (0.50 typing) light /
+    /// 0.58 (0.64 typing) dark.
+    Composer { typing: bool },
+    /// Secondary button: white 0.56 light / white 0.08 dark.
+    Secondary,
+    /// Recessed trough behind a glass thumb.
+    Trough,
+    /// Row-heavy surfaces (sheets, drawers, terminal key strips): ~0.8 wash
+    /// over blur so rows stay readable.
+    Wash,
+    /// The one main action on a surface (black glass, white in dark): 0.88.
+    PrimaryAction,
+    /// Colored button with text in the same color.
+    Colored { dark: f32, light: f32 },
+}
+
+impl GlassTint {
+    pub fn resolve(self, p: &Palette) -> Hsla {
+        match self {
+            GlassTint::Auto => {
+                if p.dark {
+                    rgba_u8(14, 18, 24, 0.42)
+                } else {
+                    white_a(0.34)
+                }
+            }
+            GlassTint::Composer { typing } => {
+                if p.dark {
+                    rgba_u8(14, 18, 24, if typing { 0.64 } else { 0.58 })
+                } else {
+                    white_a(if typing { 0.50 } else { 0.32 })
+                }
+            }
+            GlassTint::Secondary => {
+                if p.dark {
+                    white_a(0.08)
+                } else {
+                    white_a(0.56)
+                }
+            }
+            GlassTint::Trough => {
+                if p.dark {
+                    white_a(0.08)
+                } else {
+                    rgba_u8(120, 120, 128, 0.16)
+                }
+            }
+            GlassTint::Wash => {
+                if p.dark {
+                    rgba_u8(18, 22, 29, 0.78)
+                } else {
+                    white_a(0.78)
+                }
+            }
+            GlassTint::PrimaryAction => {
+                if p.dark {
+                    white_a(0.88)
+                } else {
+                    rgba_u8(0, 0, 0, 0.88)
+                }
+            }
+            GlassTint::Colored { dark, light } => {
+                with_alpha(p.primary, if p.dark { dark } else { light })
+            }
+        }
+    }
+}
+
 /// Options for [`glass_surface`].
 pub struct GlassOpts {
     pub strong: bool,
@@ -79,8 +155,8 @@ pub struct GlassOpts {
     pub rim: Tint,
     pub glow: Tint,
     pub fill: GlassFill,
-    pub native_glass: bool,
     pub frosted: Option<Box<dyn Fn() -> bool>>,
+    pub tint: Option<Box<dyn Fn() -> GlassTint>>,
 }
 
 impl GlassOpts {
@@ -95,8 +171,8 @@ impl GlassOpts {
             rim: Tint::None,
             glow: Tint::None,
             fill: GlassFill::Auto,
-            native_glass: false,
             frosted: None,
+            tint: None,
         }
     }
 
@@ -140,24 +216,34 @@ impl GlassOpts {
         self
     }
 
-    pub fn native_glass(mut self) -> Self {
-        self.native_glass = true;
-        self
-    }
-
     pub fn frosted(mut self, f: impl Fn() -> bool + 'static) -> Self {
         self.frosted = Some(Box::new(f));
         self
     }
+
+    /// Sets a fixed `glassTintColor` source for the material.
+    pub fn tint(mut self, tint: GlassTint) -> Self {
+        self.tint = Some(Box::new(move || tint));
+        self
+    }
+
+    /// Sets a reactive `glassTintColor` source for the material.
+    pub fn tint_with(mut self, f: impl Fn() -> GlassTint + 'static) -> Self {
+        self.tint = Some(Box::new(f));
+        self
+    }
 }
 
-/// Liquid Glass surface: a two-layer material that adapts to the theme, glass
-/// opacity/blur settings and platform rules:
+/// Liquid Glass surface following the NSH design guide (`AGENTS.md` §4):
 ///
-/// * iOS / macOS frosted surfaces use native `glassEffect` only (no backdrop
-///   filter); Android uses lightweight `backdropFilter` only, and skips heavy
-///   multi-layer shadows so animations stay at 120 FPS.
-/// * Callers keep at most one frosted surface visible at a time.
+/// * Liquid platforms (iOS/macOS 26+, Android 13+) draw `glassEffect` with a
+///   transparent background and `glassTintColor`; Android 12 and older Apple
+///   systems fall back to `backdropFilter` blur with a fill ≤ 0.8; platforms
+///   that blur nothing (Android < 12, Linux) use an opaque fill.
+/// * `backdropFilter` is always kept next to `glassEffect` as the fallback.
+/// * The surface draws its own edge: one 0.5px hairline plus one soft
+///   `0 6px 20px` shadow (light ~0.10 / dark ~0.42); the dark-mode light line
+///   is `inset` so the glass never refracts it into bright smears.
 pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElement) -> View {
     let st = state.clone();
     let strong = opts.strong;
@@ -169,25 +255,22 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
     let rim = opts.rim;
     let glow = opts.glow;
     let fill_override = opts.fill;
-    let native_glass = opts.native_glass;
     let frosted = opts.frosted;
+    let tint_fn = opts.tint;
 
     view()
-        .border_curve(BorderCurve::Continuous)
+        .border_curve(if radius >= crate::theme::radius::FULL {
+            BorderCurve::Circular
+        } else {
+            BorderCurve::Continuous
+        })
         .style_with(move |s| {
             let p = st.palette.get();
             let glass = st.glass_on.get();
-            let is_frosted = frosted.as_ref().is_some_and(|f| f());
+            let is_frosted = frosted.as_ref().map_or(glass, |f| f());
+            let platform = current_glass_platform();
             let android = is_android();
             let op = (st.glass_opacity.get() / 100.0).clamp(0.2, 0.96);
-            let strong_op = (op + 0.14).min(0.96);
-            let pill_op = if is_frosted {
-                if strong { strong_op } else { op }
-            } else if android {
-                (op + 0.08).clamp(0.62, 0.78)
-            } else {
-                (strong_op + 0.08).min(0.96)
-            };
             let blur = st.glass_blur_px.get().round().max(0.0);
             let strong_blur = if blur == 0.0 {
                 0.0
@@ -196,43 +279,53 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
             };
             let effective_blur = if strong { strong_blur } else { blur };
 
+            // Liquid glass only exists on iOS/macOS 26+ and Android 13+; every
+            // glass surface uses it when the material is active.
+            let use_native_glass = glass && is_frosted && platform == GlassPlatform::Liquid;
+            // Blur fallback for older Apple systems and Android 12 (API 31–32).
+            let allow_blur = glass && is_frosted && platform != GlassPlatform::Opaque;
+
+            let tint = tint_fn.as_ref().map(|f| f()).unwrap_or(match fill_override {
+                GlassFill::PrimaryShade { dark, light } => GlassTint::Colored { dark, light },
+                GlassFill::Trough => GlassTint::Trough,
+                GlassFill::Auto => GlassTint::Auto,
+            });
+
+            // Fallback fills: blur keeps a translucent wash capped at 0.8
+            // (above that the glass turns into a flat color); platforms that
+            // blur nothing get an opaque surface, never a 50% wash.
+            let blur_fill_alpha = (op + 0.08).clamp(0.62, 0.78);
             let fill = match fill_override {
                 GlassFill::PrimaryShade { dark, light } => {
                     with_alpha(p.primary, if p.dark { dark } else { light })
                 }
                 GlassFill::Trough => {
-                    if glass {
-                        if p.dark {
-                            rgba_u8(36, 36, 42, 0.52)
-                        } else {
-                            rgba_u8(224, 230, 240, 0.44)
-                        }
-                    } else if p.dark {
-                        rgba_u8(32, 32, 36, 0.92)
-                    } else {
-                        rgba_u8(232, 236, 242, 0.92)
-                    }
-                }
-                GlassFill::Auto => {
-                    if glass {
-                        if p.dark {
-                            rgba_u8(42, 42, 46, pill_op)
-                        } else {
-                            rgba_u8(255, 255, 255, pill_op)
-                        }
-                    } else if strong {
-                        p.solid_popover
-                    } else {
+                    if platform == GlassPlatform::Opaque {
                         p.solid_card
+                    } else if p.dark {
+                        rgba_u8(36, 36, 42, 0.52)
+                    } else {
+                        rgba_u8(224, 230, 240, 0.44)
                     }
                 }
+                GlassFill::Auto => match platform {
+                    GlassPlatform::Opaque => {
+                        if strong { p.solid_popover } else { p.solid_card }
+                    }
+                    _ if glass => {
+                        if p.dark {
+                            rgba_u8(18, 22, 29, blur_fill_alpha)
+                        } else {
+                            rgba_u8(255, 255, 255, blur_fill_alpha)
+                        }
+                    }
+                    _ => {
+                        if strong { p.solid_popover } else { p.solid_card }
+                    }
+                },
             };
 
-            let android = is_android();
-            let sheen_on = glass && (!android || is_frosted);
-            let use_full_shadow = !android;
-
-            let inner_rim = if p.dark { white_a(0.22) } else { white_a(0.96) };
+            let sheen_on = allow_blur && !use_native_glass && !android;
             let rim_color = rim.resolve(&p).unwrap_or(if p.dark {
                 p.glass_border
             } else if android && !is_frosted {
@@ -242,22 +335,6 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
             });
             let glow_color = glow.resolve(&p);
 
-            let drop = if p.dark {
-                if let Some(g) = glow_color {
-                    vec![box_shadow(0.0, 8.0, 20.0, 0.0, g, false)]
-                } else {
-                    vec![box_shadow(0.0, 6.0, 18.0, 0.0, black_a(0.34), false)]
-                }
-            } else if let Some(g) = glow_color {
-                vec![box_shadow(0.0, 8.0, 20.0, 0.0, g, false)]
-            } else if strong {
-                vec![box_shadow(0.0, 6.0, 18.0, 0.0, black_a(0.09), false)]
-            } else {
-                vec![box_shadow(0.0, 3.0, 10.0, 0.0, black_a(0.05), false)]
-            };
-
-            let use_native_glass =
-                glass && is_frosted && (is_apple_glass_platform() || native_glass);
             let mut out = s;
             if top_only {
                 out = out
@@ -293,16 +370,14 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
                 }
             }
             if use_native_glass {
-                // Leave fill transparent and border off so Android's AGSL
-                // `Glass.java` shader (refraction, chromatic rim, inner
-                // highlight, press swell) renders unobstructed instead of
-                // being painted over by Decor.java.
+                // Transparent background: a fill drawn over the material would
+                // flatten it. The color lives in `glassTintColor`.
                 out = out.bg(transparent_black()).border(px(0.0));
             } else {
                 out = out.bg(fill).border_color(rim_color);
             }
 
-            if sheen_on && !use_native_glass {
+            if sheen_on {
                 let (from, to) = if p.dark {
                     (white_a(0.10), white_a(0.03))
                 } else {
@@ -314,28 +389,48 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
                     .gradient_to(to);
             }
 
+            let soft_shadow = if let Some(g) = glow_color {
+                box_shadow(0.0, 6.0, 20.0, 0.0, g, false)
+            } else {
+                box_shadow(
+                    0.0,
+                    6.0,
+                    20.0,
+                    0.0,
+                    if p.dark { black_a(0.42) } else { black_a(0.10) },
+                    false,
+                )
+            };
             let layers: Vec<BoxShadow> = if use_native_glass {
-                // On Android, skip the moving 22px drop-shadow pass while keeping
-                // the live AGSL Glass shader rim and highlight intact.
-                if android {
-                    Vec::new()
-                } else if p.dark {
-                    vec![box_shadow(0.0, 8.0, 22.0, 0.0, black_a(0.38), false)]
-                } else {
-                    vec![box_shadow(0.0, 8.0, 22.0, 0.0, black_a(0.11), false)]
-                }
-            } else if use_full_shadow {
+                // The Android material draws its own rim and inner highlight;
+                // Apple's material has no edge, so draw the hairline there.
                 let mut layers = Vec::new();
-                if glass {
-                    layers.push(box_shadow(0.0, 1.0, 0.0, 0.0, inner_rim, true));
+                if !android {
+                    if p.dark {
+                        layers.push(box_shadow(0.0, 0.0, 0.0, 0.5, white_a(0.14), true));
+                    } else {
+                        layers.push(box_shadow(0.0, 0.0, 0.0, 0.5, black_a(0.16), false));
+                    }
                 }
-                layers.extend(drop);
+                layers.push(soft_shadow);
                 layers
-            } else if is_frosted && strong {
+            } else if allow_blur {
+                // Blur fallback: one hairline + one soft shadow; the dark-mode
+                // light line stays inset.
+                let mut layers = Vec::new();
                 if p.dark {
-                    vec![box_shadow(0.0, 4.0, 12.0, 0.0, black_a(0.36), false)]
+                    layers.push(box_shadow(0.0, 0.0, 0.0, 0.5, white_a(0.14), true));
                 } else {
-                    vec![box_shadow(0.0, 4.0, 12.0, 0.0, black_a(0.08), false)]
+                    layers.push(box_shadow(0.0, 0.0, 0.0, 0.5, black_a(0.16), false));
+                }
+                layers.push(soft_shadow);
+                layers
+            } else if glass && is_frosted {
+                // Opaque platforms: just a hairline so surfaces stay crisp.
+                if p.dark {
+                    vec![box_shadow(0.0, 0.0, 0.0, 0.5, white_a(0.14), true)]
+                } else {
+                    vec![box_shadow(0.0, 0.0, 0.0, 0.5, black_a(0.16), false)]
                 }
             } else {
                 Vec::new()
@@ -344,30 +439,20 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
                 out = out.shadow(layers);
             }
 
-            if glass && is_frosted {
-                if use_native_glass {
-                    let tint = match fill_override {
-                        GlassFill::PrimaryShade { dark, light } => {
-                            Some(AdaptiveColor::from(with_alpha(
-                                p.primary,
-                                if p.dark { dark } else { light },
-                            )))
-                        }
-                        _ => None,
-                    };
-                    out = out
-                        .glass_effect(Glass {
-                            effect: GlassEffect::Regular,
-                            interactive,
-                        })
-                        .glass_tint_color(tint);
-                } else if !android || effective_blur > 0.0 {
-                    if effective_blur > 0.0 {
-                        out = out
-                            .backdrop_blur(px(effective_blur))
-                            .backdrop_saturate(1.6);
-                    }
-                }
+            if use_native_glass {
+                out = out
+                    .glass_effect(Glass {
+                        effect: GlassEffect::Regular,
+                        interactive,
+                    })
+                    .glass_tint_color(Some(AdaptiveColor::from(tint.resolve(&p))));
+            }
+            if allow_blur && effective_blur > 0.0 {
+                // Kept alongside `glassEffect` as the fallback older systems
+                // draw (Android 12, iOS/macOS < 26).
+                out = out
+                    .backdrop_blur(px(effective_blur))
+                    .backdrop_saturate(1.6);
             }
             out
         })
@@ -784,7 +869,11 @@ pub fn bottom_sheet_sized(
 
     let sheet = glass_surface(
         state,
-        GlassOpts::new(radius::SHEET).strong().top_only(),
+        GlassOpts::new(radius::SHEET)
+            .strong()
+            .top_only()
+            .tint(GlassTint::Wash)
+            .frosted(move || open.get()),
         panel_content,
     )
     .flex_1()
@@ -944,7 +1033,9 @@ pub fn confirm_dialog(
         .child(
             glass_surface(
                 state,
-                GlassOpts::new(radius::CARD).strong(),
+                GlassOpts::new(radius::CARD)
+                    .strong()
+                    .frosted(move || open.get()),
                 panel_content,
             ),
         );
@@ -1002,7 +1093,10 @@ pub fn glass_button(
 ) -> View {
     let glass = glass_surface(
         state,
-        GlassOpts::new(radius::FULL).strong().interactive(),
+        GlassOpts::new(radius::FULL)
+            .strong()
+            .interactive()
+            .tint(GlassTint::Secondary),
         view()
             .items_center()
             .justify_center()
@@ -1014,4 +1108,43 @@ pub fn glass_button(
     .label(label)
     .on_press(move || on_press());
     press_fx(glass, state, 0.92, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::get_palette;
+
+    #[test]
+    fn glass_tints_follow_the_design_guide_table() {
+        let light = get_palette(false);
+        let dark = get_palette(true);
+        // Menus / notifications: white 0.34 light, dark surface 0.42.
+        assert!((GlassTint::Auto.resolve(&light).a - 0.34).abs() < 1e-4);
+        assert!((GlassTint::Auto.resolve(&dark).a - 0.42).abs() < 1e-4);
+        // Composer: white 0.32 -> 0.50 while typing, 0.58 -> 0.64 in dark.
+        assert!((GlassTint::Composer { typing: false }.resolve(&light).a - 0.32).abs() < 1e-4);
+        assert!((GlassTint::Composer { typing: true }.resolve(&light).a - 0.50).abs() < 1e-4);
+        assert!((GlassTint::Composer { typing: false }.resolve(&dark).a - 0.58).abs() < 1e-4);
+        assert!((GlassTint::Composer { typing: true }.resolve(&dark).a - 0.64).abs() < 1e-4);
+        // Secondary button: white 0.56 light / white 0.08 dark.
+        assert!((GlassTint::Secondary.resolve(&light).a - 0.56).abs() < 1e-4);
+        assert!((GlassTint::Secondary.resolve(&dark).a - 0.08).abs() < 1e-4);
+        // Row-heavy wash stays at ~0.8; the single main action may reach 0.88.
+        assert!(GlassTint::Wash.resolve(&light).a <= 0.8);
+        assert!(GlassTint::Wash.resolve(&dark).a <= 0.8);
+        assert!((GlassTint::PrimaryAction.resolve(&light).a - 0.88).abs() < 1e-4);
+        assert!((GlassTint::PrimaryAction.resolve(&dark).a - 0.88).abs() < 1e-4);
+        // Every non-main-action tint is at or below the 0.8 flat-color cap.
+        for tint in [
+            GlassTint::Auto,
+            GlassTint::Composer { typing: true },
+            GlassTint::Secondary,
+            GlassTint::Trough,
+            GlassTint::Wash,
+        ] {
+            assert!(tint.resolve(&light).a <= 0.8, "{tint:?} light");
+            assert!(tint.resolve(&dark).a <= 0.8, "{tint:?} dark");
+        }
+    }
 }
