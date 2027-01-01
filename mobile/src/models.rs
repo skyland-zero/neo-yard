@@ -384,11 +384,19 @@ impl AgentCliKind {
             Some(Self::Claude)
         } else if lower.starts_with("codex") {
             Some(Self::Codex)
-        } else if lower == "pi" || lower.starts_with("pi ") || lower.contains("pi-coding") {
+        } else if lower == "pi"
+            || lower == "pi.exe"
+            || lower.starts_with("pi ")
+            || lower.contains("pi-coding")
+        {
             Some(Self::Pi)
         } else if lower.starts_with("opencode") {
             Some(Self::OpenCode)
-        } else if lower.starts_with("antigravity") || lower == "agy" || lower.starts_with("agy ") {
+        } else if lower.starts_with("antigravity")
+            || lower == "agy"
+            || lower == "agy.exe"
+            || lower.starts_with("agy ")
+        {
             Some(Self::Antigravity)
         } else {
             None
@@ -714,6 +722,8 @@ pub struct AgentModelOption {
     pub id: String,
     pub label: String,
     pub detail: String,
+    /// Context window reported by the CLI model catalog, when available.
+    pub context_tokens: Option<u64>,
 }
 
 /// Cached model list for the active session's Agent CLI.
@@ -758,6 +768,7 @@ pub fn claude_alias_models() -> Vec<AgentModelOption> {
         id: id.to_owned(),
         label: label.to_owned(),
         detail: detail.to_owned(),
+        context_tokens: None,
     })
     .collect()
 }
@@ -770,6 +781,61 @@ pub fn parse_agent_models(kind: AgentCliKind, output: &str) -> Vec<AgentModelOpt
         AgentCliKind::OpenCode => parse_opencode_models(output),
         AgentCliKind::Antigravity => parse_agy_models(output),
     }
+}
+
+/// Parse a CLI-reported context window label such as `1.0M`, `262.1K` or
+/// `200K` into tokens.
+pub fn parse_context_window_label(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (number, multiplier) = if let Some(rest) = upper.strip_suffix('M') {
+        (rest, 1_000_000f64)
+    } else if let Some(rest) = upper.strip_suffix('K') {
+        (rest, 1_000f64)
+    } else if let Some(rest) = upper.strip_suffix('B') {
+        (rest, 1_000_000_000f64)
+    } else {
+        (upper.as_str(), 1f64)
+    };
+    let value: f64 = number.trim().parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some((value * multiplier).round() as u64)
+}
+
+/// Resolve the context window for a transcript's model name from a parsed CLI
+/// model catalog. Catalog ids often include a provider prefix
+/// (`magpie/group/dsf4.1`) while transcript usage only carries the bare model
+/// (`group/dsf4.1`), so suffix matching is required.
+pub fn resolve_model_context_window(
+    models: &[AgentModelOption],
+    model: &str,
+) -> Option<u64> {
+    let target = model.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let lower = target.to_ascii_lowercase();
+    if let Some(found) = models.iter().find(|option| {
+        option.context_tokens.is_some()
+            && (option.id.eq_ignore_ascii_case(target)
+                || option.label.eq_ignore_ascii_case(target))
+    }) {
+        return found.context_tokens;
+    }
+    let suffix = format!("/{lower}");
+    models
+        .iter()
+        .find(|option| {
+            option.context_tokens.is_some()
+                && (option.id.to_ascii_lowercase().ends_with(&suffix)
+                    || option.label.eq_ignore_ascii_case(target))
+        })
+        .and_then(|option| option.context_tokens)
 }
 
 fn parse_pi_models(output: &str) -> Vec<AgentModelOption> {
@@ -799,6 +865,7 @@ fn parse_pi_models(output: &str) -> Vec<AgentModelOption> {
             id,
             label: model.to_owned(),
             detail: format!("{provider} · {} ctx", cols[2]),
+            context_tokens: parse_context_window_label(cols[2]),
         });
     }
     out
@@ -823,6 +890,7 @@ fn parse_opencode_models(output: &str) -> Vec<AgentModelOption> {
             id: trimmed.to_owned(),
             label: trimmed.to_owned(),
             detail: provider.to_owned(),
+            context_tokens: None,
         });
     }
     out
@@ -851,6 +919,7 @@ fn parse_agy_models(output: &str) -> Vec<AgentModelOption> {
                 label.to_owned()
             },
             detail: "Antigravity".to_owned(),
+            context_tokens: None,
         });
     }
     out
@@ -905,10 +974,24 @@ fn collect_codex_models(value: &serde_json::Value, out: &mut Vec<AgentModelOptio
                         .map(str::trim)
                         .filter(|d| !d.is_empty())
                         .unwrap_or("Codex");
+                    let context_tokens = [
+                        "context_window",
+                        "contextWindow",
+                        "context_window_tokens",
+                        "model_context_window",
+                    ]
+                    .iter()
+                    .find_map(|key| {
+                        let value = map.get(*key)?;
+                        value.as_u64().or_else(|| {
+                            value.as_str().and_then(parse_context_window_label)
+                        })
+                    });
                     out.push(AgentModelOption {
                         id: id.to_owned(),
                         label: label.to_owned(),
                         detail: detail.to_owned(),
+                        context_tokens,
                     });
                 }
                 return;
@@ -1935,7 +2018,17 @@ mod tests {
         assert_eq!(pi_models[0].id, "magpie/group/dsf4.1");
         assert_eq!(pi_models[0].label, "group/dsf4.1");
         assert!(pi_models[0].detail.contains("magpie"));
+        assert_eq!(pi_models[0].context_tokens, Some(1_000_000));
         assert_eq!(pi_models[1].id, "openai-codex/gpt-5.4");
+        assert_eq!(pi_models[1].context_tokens, Some(272_000));
+        assert_eq!(
+            resolve_model_context_window(&pi_models, "group/dsf4.1"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            resolve_model_context_window(&pi_models, "gpt-5.4"),
+            Some(272_000)
+        );
 
         let opencode = "magpie-group/dsf4.1\nopencode/big-pickle\nError: no provider\n";
         let oc = parse_agent_models(AgentCliKind::OpenCode, opencode);
@@ -1952,13 +2045,17 @@ mod tests {
         assert_eq!(agy_models[0].id, "gemini-4-neon-high");
         assert_eq!(agy_models[0].label, "Gemini Neon (High)");
 
-        let codex = r#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"gpt-6-sol"}]}"#;
+        let codex = r#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4","context_window":272000},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"gpt-6-sol"}]}"#;
         let cx = parse_agent_models(AgentCliKind::Codex, codex);
         assert_eq!(
             cx.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["gpt-5.4", "gpt-6-sol"]
         );
         assert_eq!(cx[0].label, "GPT-5.4");
+        assert_eq!(cx[0].context_tokens, Some(272_000));
+        assert_eq!(parse_context_window_label("262.1K"), Some(262_100));
+        assert_eq!(parse_context_window_label("1M"), Some(1_000_000));
+        assert_eq!(parse_context_window_label("bogus"), None);
 
         let claude = parse_agent_models(AgentCliKind::Claude, "");
         assert!(claude.iter().any(|m| m.id == "sonnet"));

@@ -40,6 +40,17 @@ const REVALIDATE_RETRY_LIMIT: u32 = 1;
 /// Network route-change debounce windows.
 const NETWORK_ROUTE_DEBOUNCE_MS: u64 = 800;
 const NETWORK_RESTORE_DEBOUNCE_MS: u64 = 300;
+/// Upper bound on in-memory chat items for a live session. Older items remain
+/// available in the transcript file, but keeping the phone list bounded avoids
+/// O(n^2) merges/re-renders on very long sessions.
+const MAX_LIVE_CHAT_ITEMS: usize = 400;
+/// Minimum interval between automatic CLI model-catalog probes used to resolve
+/// a missing context-window percentage.
+const MODEL_WINDOW_RETRY_MS: u64 = 60_000;
+
+fn model_catalog_key(host_id: &str, kind: AgentCliKind) -> String {
+    format!("{host_id}\u{1f}{kind:?}")
+}
 
 /// Deterministic per-host seed so retries from different hosts do not lockstep.
 fn host_seed(host_id: &str) -> u64 {
@@ -214,6 +225,10 @@ pub struct AppState {
     pub context_sheet_open: Signal<bool>,
     /// Cached selectable model list for the active session's Agent CLI.
     pub model_list: Signal<ModelListState>,
+    /// Per-host+kind parsed model catalogs (used to resolve context windows).
+    pub model_catalogs: Rc<RefCell<HashMap<String, Vec<AgentModelOption>>>>,
+    /// Last automatic model-catalog probe per host+model (throttle).
+    pub model_window_attempts: Rc<RefCell<HashMap<String, Instant>>>,
     pub update_checking: Signal<bool>,
     pub commit_open: Signal<bool>,
     pub drawer_open: Signal<bool>,
@@ -700,7 +715,11 @@ pub(crate) fn normalize_agent_hint(hint: Option<&str>) -> String {
         "opencode".to_owned()
     } else if lower.contains("antigravity") || lower == "agy" || lower.contains("agy ") {
         "antigravity".to_owned()
-    } else if lower == "pi" || lower.starts_with("pi ") || lower.contains("pi-coding") {
+    } else if lower == "pi"
+        || lower == "pi.exe"
+        || lower.starts_with("pi ")
+        || lower.contains("pi-coding")
+    {
         "pi".to_owned()
     } else {
         lower
@@ -1054,6 +1073,45 @@ fn merge_transcript_items(
         chat_changed = true;
     }
     (changed, chat_changed)
+}
+
+/// Keep the in-memory chat bounded so very long sessions do not make every
+/// merge/render O(total history).
+fn trim_live_chat(chat: &mut Vec<ChatItem>) -> bool {
+    if chat.len() <= MAX_LIVE_CHAT_ITEMS {
+        return false;
+    }
+    let keep_from = chat.len() - MAX_LIVE_CHAT_ITEMS;
+    chat.drain(..keep_from);
+    true
+}
+
+/// Whether a tail cursor should replace the stored one. A stale poll response
+/// from a slower RPC must not move the cursor backwards while the streaming
+/// watch has already advanced past it.
+fn cursor_accepts(
+    old: Option<&TranscriptCursor>,
+    new: &TranscriptCursor,
+    reset: bool,
+) -> bool {
+    if reset {
+        return true;
+    }
+    match old {
+        None => true,
+        Some(old) => old.path != new.path || new.offset >= old.offset,
+    }
+}
+
+/// Whether `new` usage is at least as recent as `old` (by transcript timestamp).
+fn usage_not_older(
+    old: Option<&yard_core::ContextUsage>,
+    new: &yard_core::ContextUsage,
+) -> bool {
+    match (old.and_then(|usage| usage.ts_ms), new.ts_ms) {
+        (Some(old_ts), Some(new_ts)) => new_ts >= old_ts,
+        _ => true,
+    }
 }
 
 /// Merge a lazily loaded cache blob's older chat with items already in memory
@@ -1561,6 +1619,8 @@ impl AppState {
             model_switch_open: signal(false),
             context_sheet_open: signal(false),
             model_list: signal(ModelListState::default()),
+            model_catalogs: Rc::new(RefCell::new(HashMap::new())),
+            model_window_attempts: Rc::new(RefCell::new(HashMap::new())),
             update_checking: signal(false),
             commit_open: signal(false),
             drawer_open: signal(false),
@@ -2626,7 +2686,16 @@ impl AppState {
                     merge_transcript_items(&mut agent.chat, converted, tail.truncated_reset);
                 changed |= chat_diff;
                 chat_changed |= chat_mutated;
-                if agent.transcript_cursor.as_ref() != Some(&tail.cursor) {
+                if trim_live_chat(&mut agent.chat) {
+                    changed = true;
+                    chat_changed = true;
+                }
+                if cursor_accepts(
+                    agent.transcript_cursor.as_ref(),
+                    &tail.cursor,
+                    tail.truncated_reset,
+                ) && agent.transcript_cursor.as_ref() != Some(&tail.cursor)
+                {
                     agent.transcript_cursor = Some(tail.cursor.clone());
                     changed = true;
                 }
@@ -2638,6 +2707,7 @@ impl AppState {
                     changed = true;
                 } else if let Some(usage) = &tail.context_usage
                     && agent.context_usage.as_ref() != Some(usage)
+                    && usage_not_older(agent.context_usage.as_ref(), usage)
                 {
                     agent.context_usage = Some(usage.clone());
                     changed = true;
@@ -2783,6 +2853,9 @@ impl AppState {
             if chat_changed || terminal_changed {
                 self.mark_session_dirty(&id);
             }
+        }
+        if self.active_agent_id.get_untracked() == result.agent_id {
+            self.resolve_context_window_for_agent(&result.agent_id);
         }
         if transcript_binding_changed
             && self.agent_panel_active()
@@ -3021,7 +3094,14 @@ impl AppState {
         let st = self.clone();
         let id = agent_id.to_owned();
         let host = host_id.clone();
-        let cursor = agent.transcript_cursor.clone();
+        // When the cached session has no context usage yet, open the watch
+        // without a cursor so the agent's recent-tail window can report the
+        // latest usage together with the recent items.
+        let cursor = if agent.context_usage.is_some() {
+            agent.transcript_cursor.clone()
+        } else {
+            None
+        };
         self.spawn_app(async move {
             let host_work = host.clone();
             let opened = blocking(move || -> Result<Option<std::sync::Arc<MobileTranscriptWatch>>, String> {
@@ -3162,11 +3242,24 @@ impl AppState {
                 let (c, cc) = merge_transcript_items(&mut agent.chat, converted.clone(), reset);
                 changed |= c;
                 chat_changed |= cc;
-                if let Some(cursor) = &cursor {
+                if trim_live_chat(&mut agent.chat) {
+                    changed = true;
+                    chat_changed = true;
+                }
+                if let Some(cursor) = &cursor
+                    && cursor_accepts(agent.transcript_cursor.as_ref(), cursor, reset)
+                {
                     agent.transcript_cursor = Some(cursor.clone());
                 }
-                if has_context {
-                    agent.context_usage = context_usage.clone();
+                if has_context
+                    && let Some(usage) = &context_usage
+                    && agent.context_usage.as_ref() != Some(usage)
+                    && usage_not_older(agent.context_usage.as_ref(), usage)
+                {
+                    agent.context_usage = Some(usage.clone());
+                    changed = true;
+                } else if reset && !has_context && agent.context_usage.is_some() {
+                    agent.context_usage = None;
                     changed = true;
                 }
                 if agent.transcript_status != TranscriptStatus::Found {
@@ -3190,6 +3283,9 @@ impl AppState {
         if chat_changed {
             self.mark_session_dirty(agent_id);
         }
+        if self.active_agent_id.get_untracked() == agent_id {
+            self.resolve_context_window_for_agent(agent_id);
+        }
     }
 
     fn start_live_poll(&self, agent_id: &str) {
@@ -3201,11 +3297,14 @@ impl AppState {
         let st = self.clone();
         let id = agent_id.to_owned();
         self.spawn_app(async move {
+            let mut last_watch_version: Option<u64> = None;
             loop {
                 // When the streaming watch channel is active, polling is only
-                // a slow safety reconciliation. Otherwise use adaptive polling
-                // (fast while Working in Chat, relaxed when idle).
-                let watch_active = st.transcript_watch_handle.borrow().is_some();
+                // a slow safety reconciliation. The watch emits a heartbeat
+                // every second; while its version keeps changing we skip the
+                // RPC entirely so watch and poll never race on the same file.
+                let watch = st.transcript_watch_handle.borrow().clone();
+                let watch_active = watch.is_some();
                 let (working, has_transcript) = st.agents.with_untracked(|list| {
                     list.iter()
                         .find(|a| a.id == id)
@@ -3213,14 +3312,7 @@ impl AppState {
                         .unwrap_or((false, false))
                 });
                 let delay_ms = if watch_active {
-                    // The streaming watch is the primary path; keep a short
-                    // safety reconciliation so a silently broken watch cannot
-                    // freeze cross-client updates for long.
-                    if st.panel_mode.get_untracked() == PanelMode::Chat {
-                        2000
-                    } else {
-                        3000
-                    }
+                    5000
                 } else if st.panel_mode.get_untracked() == PanelMode::Chat {
                     // Poll fast only when there is a transcript to tail; a
                     // session waiting for its first match backs off instead
@@ -3250,6 +3342,17 @@ impl AppState {
                     .with_untracked(|list| list.iter().any(|a| a.id == id && a.is_live));
                 if !still_live {
                     break;
+                }
+                if let Some(watch) = watch {
+                    if !watch.is_closed() {
+                        let version = watch.version();
+                        if last_watch_version != Some(version) {
+                            last_watch_version = Some(version);
+                            continue;
+                        }
+                    }
+                } else {
+                    last_watch_version = None;
                 }
                 st.refresh_live_agent(&id, false);
             }
@@ -3377,6 +3480,7 @@ impl AppState {
             self.refresh_live_agent(id, true);
             self.start_live_poll(id);
             self.start_transcript_watch(id);
+            self.resolve_context_window_for_agent(id);
             if mode == PanelMode::Terminal {
                 self.request_terminal_sync();
             }
@@ -4690,6 +4794,10 @@ impl AppState {
     }
 
     pub fn open_context_sheet(&self) {
+        let active = self.active_agent_id.get_untracked();
+        if !active.is_empty() {
+            self.resolve_context_window_for_agent(&active);
+        }
         self.context_sheet_open.set(true);
     }
 
@@ -4711,12 +4819,15 @@ impl AppState {
             self.model_list.set(ModelListState::default());
             return;
         };
-        if !agent.is_live {
+        if !agent.is_live || AgentCliKind::from_hint(agent.app_hint.as_deref()).is_none() {
             self.model_list.set(ModelListState::default());
             return;
         }
+        self.load_model_list_for(&agent, force);
+    }
+
+    fn load_model_list_for(&self, agent: &AgentSession, force: bool) {
         let Some(kind) = AgentCliKind::from_hint(agent.app_hint.as_deref()) else {
-            self.model_list.set(ModelListState::default());
             return;
         };
         if agent.stale {
@@ -4741,12 +4852,13 @@ impl AppState {
                 || !existing.loaded
                 || existing.models.is_empty()
             {
+                let models = claude_alias_models();
                 self.model_list.set(ModelListState {
                     agent_id: agent.id.clone(),
                     kind: Some(kind),
                     loading: false,
                     loaded: true,
-                    models: claude_alias_models(),
+                    models,
                     error: None,
                 });
             }
@@ -4788,7 +4900,7 @@ impl AppState {
             });
             return;
         };
-        let Some((host_id, _address)) = live_target(&agent) else {
+        let Some((host_id, _address)) = live_target(agent) else {
             self.model_list.set(ModelListState {
                 agent_id,
                 kind: Some(kind),
@@ -4804,7 +4916,8 @@ impl AppState {
         let command_label = command.join(" ");
         let argv_for_work = argv.clone();
         let core_for_work = core;
-        let host_for_work = host_id;
+        let host_for_work = host_id.clone();
+        let host_for_apply = host_id;
         let agent_for_apply = agent_id;
         let work = move || -> Result<Vec<AgentModelOption>, String> {
             let output = core_for_work.capture_agent_cli(Some(&host_for_work), &argv_for_work)?;
@@ -4829,6 +4942,10 @@ impl AppState {
                             delete: None,
                         });
                     }
+                    st.model_catalogs
+                        .borrow_mut()
+                        .insert(model_catalog_key(&host_for_apply, kind), models.clone());
+                    st.apply_model_catalog_to_agents(&host_for_apply, kind, &models);
                     st.model_list.set(ModelListState {
                         agent_id: agent_for_apply,
                         kind: Some(kind),
@@ -4850,6 +4967,164 @@ impl AppState {
                 }
             }
         });
+    }
+
+    /// Apply a freshly loaded model catalog to any live sessions on `host_id`
+    /// whose transcript reported a model but no context window.
+    fn apply_model_catalog_to_agents(
+        &self,
+        host_id: &str,
+        kind: AgentCliKind,
+        models: &[AgentModelOption],
+    ) {
+        let has_match = self.agents.with_untracked(|list| {
+            list.iter().any(|agent| {
+                agent.is_live
+                    && agent.machine_id.as_deref() == Some(host_id)
+                    && AgentCliKind::from_hint(agent.app_hint.as_deref()) == Some(kind)
+                    && agent.context_usage.as_ref().is_some_and(|usage| {
+                        usage.used_tokens > 0
+                            && usage.window_tokens.is_none()
+                            && usage
+                                .model
+                                .as_deref()
+                                .and_then(|model| resolve_model_context_window(models, model))
+                                .is_some()
+                    })
+            })
+        });
+        if !has_match {
+            return;
+        }
+        let mut changed_ids = Vec::new();
+        self.agents.update(|list| {
+            for agent in list.iter_mut() {
+                if !agent.is_live
+                    || agent.machine_id.as_deref() != Some(host_id)
+                    || AgentCliKind::from_hint(agent.app_hint.as_deref()) != Some(kind)
+                {
+                    continue;
+                }
+                let Some(usage) = agent.context_usage.as_mut() else {
+                    continue;
+                };
+                if usage.used_tokens == 0 || usage.window_tokens.is_some() {
+                    continue;
+                }
+                let Some(model) = usage.model.as_deref() else {
+                    continue;
+                };
+                let Some(window) = resolve_model_context_window(models, model) else {
+                    continue;
+                };
+                usage.window_tokens = Some(window);
+                changed_ids.push(agent.id.clone());
+            }
+        });
+        if !changed_ids.is_empty() {
+            for id in changed_ids {
+                self.mark_session_dirty(&id);
+            }
+            self.mark_cache_dirty();
+        }
+    }
+
+    fn set_agent_context_window(&self, agent_id: &str, window_tokens: u64) {
+        let needs = self.agents.with_untracked(|list| {
+            list.iter().any(|agent| {
+                agent.id == agent_id
+                    && agent.context_usage.as_ref().is_some_and(|usage| {
+                        usage.used_tokens > 0 && usage.window_tokens.is_none()
+                    })
+            })
+        });
+        if !needs {
+            return;
+        }
+        let mut changed = false;
+        self.agents.update(|list| {
+            for agent in list.iter_mut() {
+                if agent.id != agent_id {
+                    continue;
+                }
+                if let Some(usage) = agent.context_usage.as_mut()
+                    && usage.used_tokens > 0
+                    && usage.window_tokens.is_none()
+                {
+                    usage.window_tokens = Some(window_tokens);
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            self.mark_session_dirty(agent_id);
+            self.mark_cache_dirty();
+        }
+    }
+
+    /// Resolve a missing context-window percentage from the cached CLI model
+    /// catalog, probing the catalog once per host/model when needed.
+    fn resolve_context_window_for_agent(&self, agent_id: &str) {
+        let Some(agent) = self.agents.with_untracked(|list| {
+            list.iter()
+                .find(|agent| agent.id == agent_id)
+                .map(AgentSession::runtime_clone)
+        }) else {
+            return;
+        };
+        if !agent.is_live || agent.stale {
+            return;
+        }
+        let Some(usage) = agent.context_usage.as_ref() else {
+            return;
+        };
+        if usage.used_tokens == 0 || usage.window_tokens.is_some() {
+            return;
+        }
+        let Some(model) = usage
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        else {
+            return;
+        };
+        let Some(kind) = AgentCliKind::from_hint(agent.app_hint.as_deref()) else {
+            return;
+        };
+        let Some(host_id) = agent.machine_id.clone() else {
+            return;
+        };
+        let key = model_catalog_key(&host_id, kind);
+        if let Some(models) = self.model_catalogs.borrow().get(&key).cloned() {
+            if let Some(window) = resolve_model_context_window(&models, model) {
+                self.set_agent_context_window(agent_id, window);
+            }
+            return;
+        }
+        if self.active_agent_id.get_untracked() != agent_id {
+            return;
+        }
+        if kind.models_command().is_none()
+            || !self.runtime_available
+            || core_io::core().is_none()
+            || !self.host_is_online(&host_id)
+        {
+            return;
+        }
+        let attempt_key = format!("{host_id}\u{1f}{}", model.to_ascii_lowercase());
+        {
+            let mut attempts = self.model_window_attempts.borrow_mut();
+            let now = Instant::now();
+            if attempts
+                .get(&attempt_key)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_millis(MODEL_WINDOW_RETRY_MS))
+            {
+                return;
+            }
+            attempts.insert(attempt_key, now);
+        }
+        self.load_model_list_for(&agent, false);
     }
 
     fn host_is_online(&self, host_id: &str) -> bool {
@@ -8290,6 +8565,45 @@ mod tests {
             assert!(!s.send_cli_slash_command_opts("/compact\nrm", false));
             assert!(!s.model_switch_open.get_untracked());
             assert!(!s.context_sheet_open.get_untracked());
+        });
+    }
+
+    #[test]
+    fn model_catalog_resolves_missing_context_window_percentage() {
+        use yard_core::ContextUsage;
+
+        with_state(|s| {
+            let mut agent = s.agents.get_untracked().into_iter().next().unwrap();
+            agent.is_live = true;
+            agent.machine_id = Some("vps".into());
+            agent.app_hint = Some("pi".into());
+            agent.context_usage = Some(ContextUsage {
+                used_tokens: 250_000,
+                window_tokens: None,
+                model: Some("group/dsf4.1".into()),
+                ts_ms: Some(1_000),
+            });
+            let id = agent.id.clone();
+            s.agents.set(vec![agent]);
+            s.model_catalogs.borrow_mut().insert(
+                model_catalog_key("vps", AgentCliKind::Pi),
+                vec![AgentModelOption {
+                    id: "magpie/group/dsf4.1".into(),
+                    label: "group/dsf4.1".into(),
+                    detail: "magpie · 1.0M ctx".into(),
+                    context_tokens: Some(1_000_000),
+                }],
+            );
+            s.resolve_context_window_for_agent(&id);
+            let updated = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|agent| agent.id == id)
+                .unwrap();
+            let usage = updated.context_usage.expect("usage");
+            assert_eq!(usage.window_tokens, Some(1_000_000));
+            assert_eq!(usage.percent(), Some(25));
         });
     }
 

@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::Value;
 use yard_core::{ChatItemKind, ContextUsage, ToolStatus, TranscriptCandidate, TranscriptSource};
@@ -37,6 +39,151 @@ impl JsonlAdapter for PiAdapter {
     }
 }
 
+#[derive(Default)]
+struct PiCatalogCache {
+    signature: Vec<(PathBuf, Option<(u64, Option<SystemTime>)>)>,
+    by_provider: HashMap<(String, String), u64>,
+    by_model: HashMap<String, u64>,
+}
+
+static PI_CATALOG_CACHE: OnceLock<Mutex<PiCatalogCache>> = OnceLock::new();
+
+fn pi_catalog_paths() -> Vec<PathBuf> {
+    let root = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env_home().map(|home| home.join(".pi").join("agent")));
+    root.into_iter()
+        .flat_map(|root| {
+            [
+                root.join("models-store.json"),
+                root.join("models.json"),
+            ]
+        })
+        .collect()
+}
+
+fn context_window_number(value: &Value) -> Option<u64> {
+    let parsed = value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    (parsed > 0).then_some(parsed)
+}
+
+fn collect_pi_provider_models(
+    provider_name: &str,
+    provider: &Value,
+    by_provider: &mut HashMap<(String, String), u64>,
+    by_model: &mut HashMap<String, u64>,
+) {
+    let Some(models) = provider.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    for model in models {
+        let Some(id) = model
+            .get("id")
+            .or_else(|| model.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let window = model
+            .get("contextWindow")
+            .or_else(|| model.get("context_window"))
+            .and_then(context_window_number);
+        let Some(window) = window else {
+            continue;
+        };
+        let provider = model
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .unwrap_or(provider_name);
+        by_provider
+            .entry((provider.to_ascii_lowercase(), id.to_ascii_lowercase()))
+            .or_insert(window);
+        by_model
+            .entry(id.to_ascii_lowercase())
+            .or_insert(window);
+    }
+}
+
+fn load_pi_catalog(paths: &[PathBuf]) -> (HashMap<(String, String), u64>, HashMap<String, u64>) {
+    let mut by_provider = HashMap::new();
+    let mut by_model = HashMap::new();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(providers) = value.get("providers").and_then(Value::as_object) {
+            for (provider_name, provider) in providers {
+                collect_pi_provider_models(
+                    provider_name,
+                    provider,
+                    &mut by_provider,
+                    &mut by_model,
+                );
+            }
+        } else if let Some(providers) = value.as_object() {
+            for (provider_name, provider) in providers {
+                if provider.is_object() {
+                    collect_pi_provider_models(
+                        provider_name,
+                        provider,
+                        &mut by_provider,
+                        &mut by_model,
+                    );
+                }
+            }
+        }
+    }
+    (by_provider, by_model)
+}
+
+/// Resolve the model context window from Pi's read-only model config/cache
+/// files (`models-store.json` / `models.json`). This works on every host OS
+/// without spawning the CLI and gives exact windows for custom provider aliases.
+fn pi_model_context_window(provider: Option<&str>, model: Option<&str>) -> Option<u64> {
+    let model = model?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let paths = pi_catalog_paths();
+    let signature: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let meta = fs::metadata(path).ok();
+            (
+                path.clone(),
+                meta.map(|meta| (meta.len(), meta.modified().ok())),
+            )
+        })
+        .collect();
+    let cache = PI_CATALOG_CACHE.get_or_init(|| Mutex::new(PiCatalogCache::default()));
+    let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+    if guard.signature != signature {
+        let (by_provider, by_model) = load_pi_catalog(&paths);
+        guard.signature = signature;
+        guard.by_provider = by_provider;
+        guard.by_model = by_model;
+    }
+    let model_lower = model.to_ascii_lowercase();
+    if let Some(provider) = provider.map(str::trim).filter(|provider| !provider.is_empty())
+        && let Some(window) = guard
+            .by_provider
+            .get(&(provider.to_ascii_lowercase(), model_lower.clone()))
+    {
+        return Some(*window);
+    }
+    guard.by_model.get(&model_lower).copied()
+}
+
 pub(crate) fn extract_pi_usage(msg: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
     let usage = msg.get("usage")?;
     let total = json_u64(usage, "totalTokens");
@@ -51,12 +198,18 @@ pub(crate) fn extract_pi_usage(msg: &Value, ts_ms: Option<u64>) -> Option<Contex
     if used_tokens == 0 {
         return None;
     }
+    let provider = msg
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
     let model = msg
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let window_tokens = infer_context_window(model.as_deref());
+    let window_tokens = pi_model_context_window(provider, model.as_deref())
+        .or_else(|| infer_context_window(model.as_deref()));
     Some(ContextUsage {
         used_tokens,
         window_tokens,
@@ -386,4 +539,44 @@ mod tests {
         assert!(cand.reason.contains("session cwd matches"));
         assert!(cand.reason.contains("app hint matches"));
     }
+    #[test]
+    fn pi_model_catalog_reads_context_windows_from_store_and_config() {
+        let tmp = TempDir::new("pi-catalog");
+        let store = tmp.write(
+            "models-store.json",
+            &json!({
+                "magpie": {
+                    "models": [
+                        { "id": "group/dsf4.1", "provider": "magpie", "contextWindow": 1_048_000 }
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        let config = tmp.write(
+            "models.json",
+            &json!({
+                "providers": {
+                    "laputa": {
+                        "models": [
+                            { "id": "hy4-flash", "contextWindow": 1_048_576 }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let (by_provider, by_model) = load_pi_catalog(&[store, config]);
+        assert_eq!(
+            by_provider.get(&("magpie".to_owned(), "group/dsf4.1".to_owned())),
+            Some(&1_048_000)
+        );
+        assert_eq!(by_model.get("group/dsf4.1"), Some(&1_048_000));
+        assert_eq!(
+            by_provider.get(&("laputa".to_owned(), "hy4-flash".to_owned())),
+            Some(&1_048_576)
+        );
+        assert_eq!(by_model.get("hy4-flash"), Some(&1_048_576));
+    }
+
 }

@@ -64,12 +64,17 @@ impl WatchState {
             self.last_poll = Instant::now();
             return true;
         }
-        if self.drain {
-            return true;
-        }
         let sig = fs::metadata(&self.path)
             .map(|m| (m.len(), m.modified().ok()))
             .unwrap_or((u64::MAX, None));
+        if self.drain {
+            // Keep draining a partially consumed file even when its metadata
+            // signature is unchanged (for example a >1MB line or a batch that
+            // hit max_items before EOF).
+            self.last_sig = Some(sig);
+            self.last_poll = Instant::now();
+            return true;
+        }
         if self.last_sig == Some(sig) {
             return false;
         }
@@ -148,6 +153,7 @@ pub fn run() {
         }
         let path = w.path.clone();
         let cursor = w.cursor.clone();
+        let prev_offset = cursor.as_ref().map(|c| c.offset);
         match tail_events_with_state(&path, cursor.as_ref(), w.max_items, &mut w.tail_state) {
             Ok(tail) => {
                 let usage_changed = tail.context_usage != w.last_usage;
@@ -155,11 +161,23 @@ pub fn run() {
                     || tail.truncated_reset
                     || usage_changed
                     || !w.initial_sent;
+                let advanced = prev_offset != Some(tail.cursor.offset);
+                let opencode = w.is_opencode();
                 w.cursor = Some(tail.cursor.clone());
                 w.last_usage = tail.context_usage.clone();
                 w.last_error = None;
                 w.initial_sent = true;
-                w.drain = tail.items.len() >= w.max_items;
+                w.drain = if opencode {
+                    tail.items.len() >= w.max_items
+                } else {
+                    let file_len = fs::metadata(&w.path)
+                        .map(|m| m.len())
+                        .unwrap_or(tail.cursor.offset);
+                    // Only keep draining when bytes remain AND this call made
+                    // progress. A trailing partial line leaves the cursor
+                    // unchanged; polling stops until metadata changes again.
+                    tail.cursor.offset < file_len && (advanced || !tail.items.is_empty())
+                };
                 if should_send && !send(&mut out, &TranscriptWatchEvent::Delta(tail)) {
                     break;
                 }

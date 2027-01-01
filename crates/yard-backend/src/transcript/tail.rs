@@ -1,7 +1,8 @@
 //! Generic incremental JSONL tail engine shared by all line-based adapters.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use serde_json::Value;
 use yard_core::{ChatItem, ChatItemKind, TranscriptCursor, TranscriptSource, TranscriptTailResult};
@@ -10,6 +11,18 @@ use super::adapters::{self, SourceRuntime};
 use super::discovery::sniff_source_file;
 use super::shared::*;
 use super::types::{CommonState, ItemDraft, RecordCtx};
+
+/// Largest single JSONL line buffered and parsed. Lines above this are
+/// skipped with a compact placeholder so the cursor always advances.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Files up to this size are parsed from the beginning so small sessions keep
+/// their complete history.
+const FULL_READ_LIMIT: u64 = 2 * 1024 * 1024;
+/// A cursor lagging further than this behind EOF jumps to the recent tail
+/// window instead of replaying megabytes of stale history.
+const MAX_CATCHUP_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum bytes scanned backward to build the recent-tail window.
+const TAIL_WINDOW_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Reusable incremental parser state for a streaming transcript watch.
 /// Keeps cross-chunk state (source + per-adapter parser state + usage).
@@ -85,6 +98,146 @@ impl TailState {
     }
 }
 
+enum LineRead {
+    Eof,
+    Partial,
+    Complete {
+        bytes: Vec<u8>,
+        total_len: u64,
+        oversized: bool,
+    },
+}
+
+/// Read one newline-terminated line with a bounded buffer. A trailing partial
+/// line at EOF is left unread so the next call can pick it up after append.
+fn read_line_bounded(
+    reader: &mut BufReader<File>,
+    max_bytes: usize,
+    line_start: u64,
+) -> std::io::Result<LineRead> {
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    let mut oversized = false;
+    let mut saw_any = false;
+    loop {
+        let mut eof = false;
+        let (chunk_len, has_newline) = {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                eof = true;
+                (0usize, false)
+            } else {
+                saw_any = true;
+                let (chunk_len, has_newline) = match buf.iter().position(|&b| b == b'\n') {
+                    Some(index) => (index + 1, true),
+                    None => (buf.len(), false),
+                };
+                if !oversized {
+                    if out.len().saturating_add(chunk_len) > max_bytes {
+                        oversized = true;
+                        out.clear();
+                    } else {
+                        out.extend_from_slice(&buf[..chunk_len]);
+                    }
+                }
+                total = total.saturating_add(chunk_len as u64);
+                (chunk_len, has_newline)
+            }
+        };
+        if eof {
+            if !saw_any {
+                return Ok(LineRead::Eof);
+            }
+            reader.seek(SeekFrom::Start(line_start))?;
+            return Ok(LineRead::Partial);
+        }
+        reader.consume(chunk_len);
+        if has_newline {
+            return Ok(LineRead::Complete {
+                bytes: out,
+                total_len: total,
+                oversized,
+            });
+        }
+    }
+}
+
+/// Find a line boundary near EOF so a large initial/catch-up read only parses
+/// the most recent records instead of the whole conversation.
+fn tail_window_start(
+    file_path: &Path,
+    file_len: u64,
+    max_items: usize,
+) -> std::io::Result<u64> {
+    if file_len == 0 {
+        return Ok(0);
+    }
+    let target_lines = max_items.saturating_add(32).clamp(64, 600) as u64;
+    let min_start = file_len.saturating_sub(TAIL_WINDOW_MAX_BYTES);
+    let mut file = File::open(file_path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut pos = file_len;
+    let mut newlines = 0u64;
+    while pos > min_start {
+        let read_len = (pos - min_start).min(buf.len() as u64) as usize;
+        pos -= read_len as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..read_len])?;
+        for index in (0..read_len).rev() {
+            if buf[index] == b'\n' {
+                newlines += 1;
+                if newlines > target_lines {
+                    return Ok(pos + index as u64 + 1);
+                }
+            }
+        }
+    }
+    if min_start == 0 {
+        return Ok(0);
+    }
+    // Cap reached: skip the partial line at min_start so parsing starts clean.
+    file.seek(SeekFrom::Start(min_start))?;
+    let mut offset = min_start;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(file_len);
+        }
+        if let Some(index) = buf[..n].iter().position(|&b| b == b'\n') {
+            return Ok(offset + index as u64 + 1);
+        }
+        offset += n as u64;
+    }
+}
+
+fn push_draft(
+    items: &mut Vec<ChatItem>,
+    cur: &mut TranscriptCursor,
+    draft: ItemDraft,
+) {
+    if cur.next_seq == 0 {
+        cur.next_seq = 1;
+    }
+    items.push(ChatItem {
+        id: draft.id,
+        seq: cur.next_seq,
+        ts_ms: draft.ts_ms,
+        kind: draft.kind,
+    });
+    cur.next_seq += 1;
+}
+
+fn skipped_line_draft(path: &str, line_offset: u64, total_len: u64) -> ItemDraft {
+    let seed = format!("{}:{}", hash_hex(path), line_offset);
+    ItemDraft {
+        id: format!("raw:{seed}"),
+        ts_ms: None,
+        kind: ChatItemKind::RawFallback {
+            text: format!("[日志行过大，已跳过 {total_len} 字节]"),
+        },
+    }
+}
+
 fn parse_line(
     line_bytes: &[u8],
     line_offset: u64,
@@ -138,7 +291,7 @@ pub fn tail_events_with_state(
         state.reset();
         state.path = path.to_owned();
     }
-    let file_path = std::path::Path::new(path);
+    let file_path = Path::new(path);
     let meta =
         fs::metadata(file_path).map_err(|e| format!("transcript metadata `{path}` failed: {e}"))?;
     if !meta.is_file() {
@@ -148,7 +301,11 @@ pub fn tail_events_with_state(
     let file_id = file_identity(&meta);
     let first_line_hash = read_first_line_hash(file_path)
         .map_err(|e| format!("transcript first line `{path}` failed: {e}"))?;
-    let sniffed = sniff_source_file(file_path);
+    let sniffed = if state.source == TranscriptSource::Unknown {
+        sniff_source_file(file_path)
+    } else {
+        state.source
+    };
     if state.source == TranscriptSource::Unknown && sniffed != TranscriptSource::Unknown {
         state.ensure_source(sniffed);
     }
@@ -182,6 +339,9 @@ pub fn tail_events_with_state(
         cur.next_seq = 0;
         truncated_reset = true;
         state.reset_parse();
+        if sniffed != TranscriptSource::Unknown {
+            state.ensure_source(sniffed);
+        }
     }
     cur.path = path.to_owned();
     cur.inode_or_id = file_id;
@@ -190,66 +350,118 @@ pub fn tail_events_with_state(
         cur.offset = file_len;
     }
 
-    let remaining = file_len.saturating_sub(cur.offset);
-    let read_cap = remaining.min(MAX_READ_BYTES as u64) as usize;
-    let mut buffer = vec![0u8; read_cap];
-    let mut filled = 0usize;
-    if read_cap > 0 {
-        let mut file =
-            File::open(file_path).map_err(|e| format!("transcript open `{path}` failed: {e}"))?;
-        file.seek(SeekFrom::Start(cur.offset))
-            .map_err(|e| format!("transcript seek `{path}` failed: {e}"))?;
-        while filled < read_cap {
-            match file.read(&mut buffer[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) => return Err(format!("transcript read `{path}` failed: {e}")),
-            }
-        }
-    }
-    buffer.truncate(filled);
-
-    if state.source == TranscriptSource::Antigravity
-        && cur.offset > 0
-        && state.needs_restore()
-        && buffer.windows(9).any(|window| window == b"\"GENERIC\"")
-    {
-        state.restore_state(file_path, path, cur.offset);
-    }
-
     let limit = max_items.max(1);
-    let mut items = Vec::new();
-    let mut consumed = 0usize;
-    let mut line_start = 0usize;
-    while line_start < buffer.len() {
-        let Some(relative_newline) = buffer[line_start..].iter().position(|&b| b == b'\n') else {
-            break;
+    let backlog = file_len.saturating_sub(cur.offset);
+
+    // Large files (or a cursor far behind EOF after a long offline period)
+    // jump straight to the most recent window. The phone cache only keeps the
+    // newest ~200 items anyway; replaying a 100MB+ history over SSH is what
+    // made large-context sessions slow and stalled context usage updates.
+    if file_len > FULL_READ_LIMIT && (cur.offset == 0 || backlog > MAX_CATCHUP_BYTES) {
+        let start = tail_window_start(file_path, file_len, limit)
+            .map_err(|e| format!("transcript seek `{path}` failed: {e}"))?;
+        let source = if state.source != TranscriptSource::Unknown {
+            state.source
+        } else {
+            sniffed
         };
-        let line_end = line_start + relative_newline + 1;
-        let line_offset = cur.offset + consumed as u64;
-        let trimmed = trim_ascii(&buffer[line_start..line_start + relative_newline]);
-        if !trimmed.is_empty() {
-            let drafts = parse_line(trimmed, line_offset, path, state);
-            for draft in drafts {
-                if cur.next_seq == 0 {
-                    cur.next_seq = 1;
+        state.reset_parse();
+        if source != TranscriptSource::Unknown {
+            state.ensure_source(source);
+        }
+        let file =
+            File::open(file_path).map_err(|e| format!("transcript open `{path}` failed: {e}"))?;
+        let mut reader = BufReader::new(file);
+        reader
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| format!("transcript seek `{path}` failed: {e}"))?;
+        let mut drafts: Vec<ItemDraft> = Vec::new();
+        let mut consumed = 0u64;
+        loop {
+            let line_start = start.saturating_add(consumed);
+            match read_line_bounded(&mut reader, MAX_LINE_BYTES, line_start)
+                .map_err(|e| format!("transcript read `{path}` failed: {e}"))?
+            {
+                LineRead::Eof | LineRead::Partial => break,
+                LineRead::Complete {
+                    bytes,
+                    total_len,
+                    oversized,
+                } => {
+                    consumed = consumed.saturating_add(total_len);
+                    let trimmed = trim_ascii(&bytes);
+                    if oversized {
+                        drafts.push(skipped_line_draft(path, line_start, total_len));
+                    } else if !trimmed.is_empty() {
+                        drafts.extend(parse_line(trimmed, line_start, path, state));
+                    }
                 }
-                items.push(ChatItem {
-                    id: draft.id,
-                    seq: cur.next_seq,
-                    ts_ms: draft.ts_ms,
-                    kind: draft.kind,
-                });
-                cur.next_seq += 1;
             }
         }
-        consumed = line_end;
-        line_start = line_end;
-        if items.len() >= limit {
-            break;
+        if drafts.len() > limit {
+            let drop_n = drafts.len() - limit;
+            drafts.drain(..drop_n);
         }
+        let mut items = Vec::with_capacity(drafts.len());
+        cur.next_seq = 0;
+        for draft in drafts {
+            push_draft(&mut items, &mut cur, draft);
+        }
+        cur.offset = start.saturating_add(consumed);
+        return Ok(TranscriptTailResult {
+            items,
+            cursor: cur,
+            truncated_reset: true,
+            source: state.source,
+            context_usage: state.common.latest_usage.clone(),
+        });
     }
-    cur.offset = cur.offset.saturating_add(consumed as u64);
+
+    let mut items = Vec::new();
+    let mut consumed = 0u64;
+    if cur.offset < file_len {
+        let file =
+            File::open(file_path).map_err(|e| format!("transcript open `{path}` failed: {e}"))?;
+        let mut reader = BufReader::new(file);
+        reader
+            .seek(SeekFrom::Start(cur.offset))
+            .map_err(|e| format!("transcript seek `{path}` failed: {e}"))?;
+        let mut needs_restore = state.source == TranscriptSource::Antigravity
+            && cur.offset > 0
+            && state.needs_restore();
+        loop {
+            let line_start = cur.offset.saturating_add(consumed);
+            match read_line_bounded(&mut reader, MAX_LINE_BYTES, line_start)
+                .map_err(|e| format!("transcript read `{path}` failed: {e}"))?
+            {
+                LineRead::Eof | LineRead::Partial => break,
+                LineRead::Complete {
+                    bytes,
+                    total_len,
+                    oversized,
+                } => {
+                    consumed = consumed.saturating_add(total_len);
+                    let trimmed = trim_ascii(&bytes);
+                    if needs_restore && trimmed.windows(9).any(|w| w == b"\"GENERIC\"") {
+                        state.restore_state(file_path, path, line_start);
+                        needs_restore = false;
+                    }
+                    if oversized {
+                        let draft = skipped_line_draft(path, line_start, total_len);
+                        push_draft(&mut items, &mut cur, draft);
+                    } else if !trimmed.is_empty() {
+                        for draft in parse_line(trimmed, line_start, path, state) {
+                            push_draft(&mut items, &mut cur, draft);
+                        }
+                    }
+                    if items.len() >= limit || consumed >= MAX_READ_BYTES as u64 {
+                        break;
+                    }
+                }
+            }
+        }
+        cur.offset = cur.offset.saturating_add(consumed);
+    }
 
     Ok(TranscriptTailResult {
         items,
@@ -419,4 +631,113 @@ mod tests {
             ChatItemKind::RawFallback { text } if text.contains("not json")
         ));
     }
+    #[test]
+    fn huge_line_over_one_megabyte_does_not_stall_cursor() {
+        let tmp = TempDir::new("huge-line");
+        let huge = "x".repeat(1_100_000);
+        let first = json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "content": [{ "type": "text", "text": huge }]
+            }
+        })
+        .to_string();
+        let second = json!({
+            "type": "user",
+            "uuid": "u1",
+            "message": { "role": "user", "content": "after huge line" }
+        })
+        .to_string();
+        let path = tmp.write("huge.jsonl", &format!("{first}\n{second}\n"));
+        let len = fs::metadata(&path).unwrap().len();
+
+        let first_result = tail(&path, None, 100);
+        assert_eq!(first_result.items.len(), 1);
+        assert!(first_result.cursor.offset > 1_100_000);
+        assert!(!first_result.truncated_reset);
+        // The oversized line consumed the per-call byte budget, but the
+        // cursor advanced; the next call immediately picks up the next line.
+        let result = tail(&path, Some(&first_result.cursor), 100);
+        assert_eq!(result.items.len(), 1);
+        assert!(matches!(
+            &result.items[0].kind,
+            ChatItemKind::UserMessage { text, .. } if text == "after huge line"
+        ));
+        assert_eq!(result.cursor.offset, len);
+        assert!(!result.truncated_reset);
+
+        let third = json!({
+            "type": "user",
+            "uuid": "u2",
+            "message": { "role": "user", "content": "incremental after huge" }
+        })
+        .to_string();
+        append(&path, &format!("{third}\n"));
+        let next = tail(&path, Some(&result.cursor), 100);
+        assert_eq!(next.items.len(), 1);
+        assert!(matches!(
+            &next.items[0].kind,
+            ChatItemKind::UserMessage { text, .. } if text == "incremental after huge"
+        ));
+    }
+
+    #[test]
+    fn large_file_initial_tail_returns_recent_items_and_context_usage() {
+        let tmp = TempDir::new("tail-window");
+        let filler = "y".repeat(100_000);
+        let mut lines = Vec::new();
+        for index in 0..25 {
+            lines.push(
+                json!({
+                    "type": "user",
+                    "uuid": format!("u{index}"),
+                    "message": { "role": "user", "content": format!("msg-{index} {filler}") }
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            json!({
+                "type": "assistant",
+                "uuid": "a-last",
+                "timestamp": "2026-12-31T10:00:00Z",
+                "message": {
+                    "id": "m-last",
+                    "model": "claude-sonnet-4-5-20250929",
+                    "role": "assistant",
+                    "usage": {
+                        "input_tokens": 2000,
+                        "cache_creation_input_tokens": 1000,
+                        "cache_read_input_tokens": 9000,
+                        "output_tokens": 1000
+                    },
+                    "content": [{ "type": "text", "text": "latest reply" }]
+                }
+            })
+            .to_string(),
+        );
+        let path = tmp.write("large.jsonl", &(lines.join("\n") + "\n"));
+        assert!(fs::metadata(&path).unwrap().len() > 2 * 1024 * 1024);
+
+        let result = tail(&path, None, 5);
+        assert!(result.truncated_reset);
+        assert_eq!(result.items.len(), 5);
+        assert!(matches!(
+            &result.items[4].kind,
+            ChatItemKind::AssistantText { markdown, .. } if markdown == "latest reply"
+        ));
+        assert_eq!(result.cursor.offset, fs::metadata(&path).unwrap().len());
+        let usage = result.context_usage.expect("usage from recent tail");
+        assert_eq!(usage.used_tokens, 13_000);
+        assert_eq!(usage.percent(), Some(7));
+
+        // Cursor is at EOF, so a follow-up tail is empty and does not reset.
+        let again = tail(&path, Some(&result.cursor), 5);
+        assert!(again.items.is_empty());
+        assert!(!again.truncated_reset);
+    }
+
 }

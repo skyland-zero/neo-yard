@@ -6,14 +6,24 @@
 
 mod watch;
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
+use yard_backend::transcript::TailState;
 use yard_backend::{files, read_dir_entries, search, transcript};
 use yard_core::{
     AGENT_PROTOCOL_VERSION, AgentEnvelope, AgentReply, AgentRequest, AgentResponse, PingInfo,
 };
 
-fn handle(req: AgentRequest) -> Result<AgentResponse, String> {
+struct CachedTail {
+    state: TailState,
+    cursor_offset: u64,
+}
+
+fn handle(
+    req: AgentRequest,
+    tail_cache: &mut HashMap<String, CachedTail>,
+) -> Result<AgentResponse, String> {
     match req {
         AgentRequest::Ping => Ok(AgentResponse::Pong(PingInfo {
             protocol_version: AGENT_PROTOCOL_VERSION,
@@ -132,11 +142,27 @@ fn handle(req: AgentRequest) -> Result<AgentResponse, String> {
             path,
             cursor,
             max_items,
-        } => Ok(AgentResponse::TranscriptTail(transcript::tail_events(
-            &path,
-            cursor.as_ref(),
-            max_items.unwrap_or(200),
-        )?)),
+        } => {
+            if tail_cache.len() > 16 {
+                tail_cache.clear();
+            }
+            let requested_offset = cursor.as_ref().map(|c| c.offset).unwrap_or(0);
+            let entry = tail_cache.entry(path.clone()).or_insert_with(|| CachedTail {
+                state: TailState::default(),
+                cursor_offset: 0,
+            });
+            if cursor.is_none() || requested_offset == 0 || requested_offset != entry.cursor_offset {
+                entry.state.reset();
+            }
+            let result = transcript::tail_events_with_state(
+                &path,
+                cursor.as_ref(),
+                max_items.unwrap_or(200),
+                &mut entry.state,
+            )?;
+            entry.cursor_offset = result.cursor.offset;
+            Ok(AgentResponse::TranscriptTail(result))
+        }
     }
 }
 
@@ -148,6 +174,7 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut tail_cache: HashMap<String, CachedTail> = HashMap::new();
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
@@ -159,7 +186,7 @@ fn main() {
         let reply = match serde_json::from_str::<AgentEnvelope>(&line) {
             Ok(env) => AgentReply {
                 id: env.id,
-                result: handle(env.request),
+                result: handle(env.request, &mut tail_cache),
             },
             Err(e) => AgentReply {
                 id: 0,
