@@ -38,7 +38,7 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let display = {
         let machines = state.machines.get();
         let machine = crate::session_status::machine_for_agent(&machines, a);
-        crate::session_status::resolve(a, machine)
+        crate::session_status::resolve_summary(a, machine)
     };
     let is_working = matches!(display, SessionDisplayState::Working);
     let is_offline = matches!(
@@ -246,7 +246,7 @@ fn section_group(
         items.iter().any(|a| {
             let machine = crate::session_status::machine_for_agent(&machines, a);
             matches!(
-                crate::session_status::resolve(a, machine),
+                crate::session_status::resolve_summary(a, machine),
                 SessionDisplayState::Working
             )
         })

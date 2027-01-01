@@ -72,7 +72,7 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     let display = {
         let machines = state.machines.get();
         let machine = crate::session_status::machine_for_agent(&machines, a);
-        crate::session_status::resolve(a, machine)
+        crate::session_status::resolve_summary(a, machine)
     };
 
     let st_press = state.clone();

@@ -35,9 +35,6 @@ pub fn resolve(agent: &AgentSession, machine: Option<&Machine>) -> SessionDispla
             };
         }
     }
-    if !agent.cache_hydrated {
-        return SessionDisplayState::LoadingCache;
-    }
     if agent.stale {
         if let Some(m) = machine {
             if !m.online {
@@ -50,11 +47,16 @@ pub fn resolve(agent: &AgentSession, machine: Option<&Machine>) -> SessionDispla
         }
         return SessionDisplayState::Reconnecting { machine_id, host };
     }
+    if !agent.cache_hydrated {
+        return SessionDisplayState::LoadingCache;
+    }
     match &agent.transcript_status {
+        // A session that has not attempted transcript matching yet is a
+        // normal live session: show its real agent status instead of a
+        // perpetual spinner.
+        TranscriptStatus::Pending => SessionDisplayState::from_agent_status(agent.status),
         TranscriptStatus::Found => SessionDisplayState::from_agent_status(agent.status),
-        TranscriptStatus::Pending | TranscriptStatus::Waiting => {
-            SessionDisplayState::WaitingTranscript
-        }
+        TranscriptStatus::Waiting => SessionDisplayState::WaitingTranscript,
         TranscriptStatus::Unavailable(err) => SessionDisplayState::TranscriptError {
             title: "远端 yard-agent 不可用".to_owned(),
             detail: format!(
@@ -70,6 +72,37 @@ pub fn resolve(agent: &AgentSession, machine: Option<&Machine>) -> SessionDispla
             detail: format!("已保留上次同步的内容 · {}", short_reason(err)),
         },
     }
+}
+
+/// Compact status for list surfaces (Inbox cards, session drawer, section
+/// headers). Connection state still wins, but per-session transcript sync
+/// states (pending/waiting/read errors) never turn an old session into a
+/// perpetual spinner — only an actually Working agent spins.
+pub fn resolve_summary(agent: &AgentSession, machine: Option<&Machine>) -> SessionDisplayState {
+    if !agent.is_live {
+        return SessionDisplayState::from_agent_status(agent.status);
+    }
+    let host = machine.map(|m| m.name.clone()).unwrap_or_default();
+    let machine_id = machine.map(|m| m.id.clone()).unwrap_or_default();
+    if let Some(m) = machine {
+        if m.connecting {
+            return SessionDisplayState::Reconnecting {
+                machine_id,
+                host: m.name.clone(),
+            };
+        }
+        if !m.online {
+            return SessionDisplayState::OfflineCached {
+                machine_id,
+                host: m.name.clone(),
+                error: m.last_error.clone(),
+            };
+        }
+    }
+    if agent.stale {
+        return SessionDisplayState::Reconnecting { machine_id, host };
+    }
+    SessionDisplayState::from_agent_status(agent.status)
 }
 
 /// Reactive read of the currently active session's display state.
@@ -132,6 +165,54 @@ mod tests {
             resolve(&agent, Some(&machine)),
             SessionDisplayState::Reconnecting { .. }
         ));
+    }
+
+    #[test]
+    fn pending_transcript_and_unhydrated_cache_do_not_spin() {
+        let (mut agent, mut machine) = sample();
+        agent.transcript_status = TranscriptStatus::Pending;
+        assert_eq!(resolve(&agent, Some(&machine)), SessionDisplayState::Working);
+
+        // Stale offline cache must resolve as offline (static ring), not
+        // LoadingCache spinner, even before its blob is hydrated.
+        agent.stale = true;
+        agent.cache_hydrated = false;
+        machine.online = false;
+        assert!(matches!(
+            resolve(&agent, Some(&machine)),
+            SessionDisplayState::OfflineCached { .. }
+        ));
+        assert!(matches!(
+            resolve_summary(&agent, Some(&machine)),
+            SessionDisplayState::OfflineCached { .. }
+        ));
+    }
+
+    #[test]
+    fn summary_only_spins_for_actually_working_sessions() {
+        let (mut agent, machine) = sample();
+        agent.cache_hydrated = false;
+        agent.transcript_status = TranscriptStatus::Waiting;
+        agent.status = AgentStatus::Done;
+        assert_eq!(
+            resolve_summary(&agent, Some(&machine)),
+            SessionDisplayState::Done
+        );
+        agent.status = AgentStatus::Idle;
+        assert_eq!(
+            resolve_summary(&agent, Some(&machine)),
+            SessionDisplayState::Idle
+        );
+        agent.status = AgentStatus::Working;
+        assert_eq!(
+            resolve_summary(&agent, Some(&machine)),
+            SessionDisplayState::Working
+        );
+        agent.status = AgentStatus::Blocked;
+        assert_eq!(
+            resolve_summary(&agent, Some(&machine)),
+            SessionDisplayState::Blocked
+        );
     }
 
     #[test]
