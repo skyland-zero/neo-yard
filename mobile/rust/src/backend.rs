@@ -422,6 +422,7 @@ mod tests {
                             os: "linux".into(),
                             arch: "x86_64".into(),
                             hostname: Some("duplex".into()),
+                            features: vec![],
                         })
                     }
                     yard_core::AgentRequest::TranscriptMatch { cwd, .. } => {

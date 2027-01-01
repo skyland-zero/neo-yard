@@ -19,6 +19,7 @@ pub mod keys;
 pub mod ssh;
 pub mod terminal;
 pub mod tofu;
+pub mod transcript_watch;
 
 mod storage;
 
@@ -26,6 +27,7 @@ pub use backend::MobileAgentBackend;
 pub use events::{EventStreamState, MobileEventSession};
 pub use hc_client::MobileHcClient;
 pub use terminal::{MobileTerminalSession, TerminalStreamState};
+pub use transcript_watch::{MobileTranscriptWatch, TranscriptWatchState};
 pub use hosts::{
     DEFAULT_SSH_PORT, DEFAULT_SSH_USER, HostConfig, HostStore, ParsedSshTarget, parse_ssh_target,
 };
@@ -773,6 +775,49 @@ impl MobileCore {
             Ok(result) => Ok(result),
             Err(err) => {
                 self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Whether the attached `yard-agent` advertises `transcript_watch`.
+    pub fn supports_transcript_watch(&self, host_id: Option<&str>) -> bool {
+        let Ok(id) = self.resolve_host_id(host_id) else {
+            return false;
+        };
+        let Ok(backend) = self.backend_for(Some(&id)) else {
+            return false;
+        };
+        backend
+            .ping()
+            .map(|info| {
+                info.features
+                    .iter()
+                    .any(|f| f == yard_core::FEATURE_TRANSCRIPT_WATCH)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Open a dedicated `yard-agent --watch` SSH channel for `path`.
+    pub fn open_transcript_watch(
+        &self,
+        host_id: Option<&str>,
+        path: &str,
+        cursor: Option<&TranscriptCursor>,
+        max_items: Option<usize>,
+    ) -> Result<Arc<MobileTranscriptWatch>, String> {
+        let (id, connection) = self.connection_for(host_id)?;
+        let windows = self.is_windows_host(Some(&id));
+        match MobileTranscriptWatch::attach_ssh(
+            &connection,
+            path,
+            cursor,
+            max_items,
+            windows,
+        ) {
+            Ok(watch) => Ok(watch),
+            Err(err) => {
+                self.note_transport_error(&id, Some(connection.instance_id()), &err);
                 Err(err)
             }
         }

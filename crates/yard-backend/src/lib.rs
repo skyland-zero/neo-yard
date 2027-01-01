@@ -325,6 +325,7 @@ impl HostBackend for LocalBackend {
             hostname: std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .ok(),
+            features: vec![],
         })
     }
 
@@ -995,6 +996,7 @@ mod tests {
                         os: "linux".into(),
                         arch: "x86_64".into(),
                         hostname: Some("pipe".into()),
+                        features: vec![],
                     })),
                 };
                 let wire = format!("{}\n", serde_json::to_string(&reply).unwrap());
@@ -1039,6 +1041,7 @@ mod tests {
                     os: "linux".into(),
                     arch: "x86_64".into(),
                     hostname: Some("pipe".into()),
+                    features: vec![],
                 })),
             };
             writing_reply(&mut writer, &reply);

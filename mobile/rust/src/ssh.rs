@@ -1462,6 +1462,7 @@ mod tests {
                             os: "linux".into(),
                             arch: "x86_64".into(),
                             hostname: Some("duplex".into()),
+                            features: vec![],
                         })
                     }
                     other => panic!("unexpected agent request: {other:?}"),

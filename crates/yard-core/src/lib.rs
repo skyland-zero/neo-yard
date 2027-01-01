@@ -10,6 +10,9 @@ pub mod programs;
 /// Companion protocol version negotiated between `yard-backend` and `yard-agent`.
 pub const AGENT_PROTOCOL_VERSION: u32 = 6;
 
+/// `PingInfo::features` capability: `yard-agent --watch` streams transcript deltas.
+pub const FEATURE_TRANSCRIPT_WATCH: &str = "transcript_watch";
+
 /// Canonical identifier for a host machine (`"local"`, `"vps"`, `"wsl:ubuntu"`, ...).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -118,6 +121,8 @@ pub struct PingInfo {
     pub os: String,
     pub arch: String,
     pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// Text file content and lossless round-trip metadata (`read_file_meta`).
@@ -550,6 +555,37 @@ pub enum AgentResponse {
     TranscriptTail(TranscriptTailResult),
 }
 
+/// Control frames accepted by `yard-agent --watch` on stdin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TranscriptWatchRequest {
+    Watch {
+        path: String,
+        #[serde(default)]
+        cursor: Option<TranscriptCursor>,
+        #[serde(default)]
+        max_items: Option<usize>,
+    },
+    UpdateCursor {
+        cursor: TranscriptCursor,
+    },
+    Unwatch,
+    Ping,
+}
+
+/// Event frames emitted by `yard-agent --watch` on stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptWatchEvent {
+    Delta(TranscriptTailResult),
+    Heartbeat { ts_ms: u64 },
+    Error {
+        message: String,
+        #[serde(default)]
+        fatal: bool,
+    },
+}
+
 /// Splits a canonical SSH target `[user@]host[:port]` into the OpenSSH
 /// destination (`[user@]host`) and an optional port. Accepts bracketed IPv6
 /// (`user@[::1]:2222`) and leaves unbracketed IPv6 unparsed (no port).
@@ -640,6 +676,7 @@ mod tests {
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 hostname: Some("gw".into()),
+                features: vec![FEATURE_TRANSCRIPT_WATCH.to_owned()],
             }),
             AgentResponse::DirEntries {
                 entries: vec![DirEntry {

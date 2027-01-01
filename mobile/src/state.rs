@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 use nsh_core::platform::{HttpCache, HttpRequest, Lifecycle, NetworkKind};
 use nsh_core::{LayoutAnimation, LayoutTransition};
 use nsh_core::prelude::*;
-use yard_core::{TranscriptCandidate, TranscriptCursor, TranscriptTailResult};
+use yard_core::{
+    TranscriptCandidate, TranscriptCursor, TranscriptTailResult, TranscriptWatchEvent,
+};
 use yard_mobile_core::{
     EventStreamState, HostConfig, MobileCore, MobileEventSession, MobileTerminalSession,
-    TerminalStreamState, backoff_delay_jittered, is_connection_lost_error, is_timeout_error,
-    parse_ssh_target,
+    MobileTranscriptWatch, TerminalStreamState, backoff_delay_jittered, is_connection_lost_error,
+    is_timeout_error, parse_ssh_target,
 };
 
 use crate::cache;
@@ -228,6 +230,14 @@ pub struct AppState {
     pub live_inflight: Rc<RefCell<HashSet<String>>>,
     /// Generation counter used to stop stale live polling loops.
     pub live_poll_gen: Rc<Cell<u64>>,
+    /// Active `yard-agent --watch` streaming handle (when supported).
+    pub transcript_watch_handle: Rc<RefCell<Option<std::sync::Arc<MobileTranscriptWatch>>>>,
+    /// Generation counter used to stop stale watch loops.
+    pub transcript_watch_gen: Rc<Cell<u64>>,
+    /// Per-host cached `transcript_watch` capability probe.
+    pub transcript_watch_supported: Rc<RefCell<HashMap<String, bool>>>,
+    /// Earliest retry instant after a watch channel failure.
+    pub transcript_watch_retry_at: Rc<RefCell<Option<Instant>>>,
     /// Last transcript-match retry time per session (throttles re-matching
     /// while a new session's `.jsonl` file is not created yet).
     pub live_match_retry: Rc<RefCell<HashMap<String, Instant>>>,
@@ -1179,6 +1189,10 @@ impl AppState {
             seq: Rc::new(Cell::new(0)),
             live_inflight: Rc::new(RefCell::new(HashSet::new())),
             live_poll_gen: Rc::new(Cell::new(0)),
+            transcript_watch_handle: Rc::new(RefCell::new(None)),
+            transcript_watch_gen: Rc::new(Cell::new(0)),
+            transcript_watch_supported: Rc::new(RefCell::new(HashMap::new())),
+            transcript_watch_retry_at: Rc::new(RefCell::new(None)),
             live_match_retry: Rc::new(RefCell::new(HashMap::new())),
             model_list_gen: Rc::new(Cell::new(0)),
             chat_anim_agent: Rc::new(RefCell::new(String::new())),
@@ -1354,6 +1368,7 @@ impl AppState {
         let removed_set: HashSet<String> = removed.iter().cloned().collect();
         if removed_set.contains(&self.active_agent_id.get_untracked()) {
             self.stop_live_poll();
+            self.stop_transcript_watch();
             self.active_agent_id.set(String::new());
         }
         self.live_inflight
@@ -1525,6 +1540,17 @@ impl AppState {
     /// Mark a host disconnected (keeping cached sessions browsable) and
     /// schedule an automatic reconnect with exponential backoff.
     fn handle_host_transport_loss(&self, host_id: &str, err: &str, announce: bool) {
+        if self
+            .active_agent
+            .get_untracked()
+            .and_then(|a| a.machine_id)
+            .as_deref()
+            == Some(host_id)
+        {
+            self.stop_transcript_watch();
+        }
+        self.transcript_watch_supported.borrow_mut().remove(host_id);
+        *self.transcript_watch_retry_at.borrow_mut() = None;
         let terminal_here = self.terminal_host_active(host_id);
         if terminal_here {
             self.close_terminal_session();
@@ -1718,6 +1744,7 @@ impl AppState {
                         .is_some_and(|id| id == host_id)
                 {
                     self.refresh_live_agent(&agent.id, false);
+                    self.start_transcript_watch(&agent.id);
                 }
                 if announce {
                     if let Some(err) = sync_error {
@@ -2065,6 +2092,13 @@ impl AppState {
                 self.mark_session_dirty(&id);
             }
         }
+        if transport_error.is_none()
+            && self.active_tab.get_untracked() == MobileTab::Agent
+            && self.active_agent_id.get_untracked() == result.agent_id
+            && self.transcript_watch_handle.borrow().is_none()
+        {
+            self.start_transcript_watch(&result.agent_id);
+        }
         if let Some(err) = transport_error {
             self.handle_host_transport_loss(&host_id, &err, false);
         }
@@ -2154,6 +2188,216 @@ impl AppState {
         });
     }
 
+    /// Stop the active transcript watch stream (if any).
+    fn stop_transcript_watch(&self) {
+        self.transcript_watch_gen
+            .set(self.transcript_watch_gen.get().wrapping_add(1));
+        if let Some(watch) = self.transcript_watch_handle.borrow_mut().take() {
+            watch.close();
+        }
+    }
+
+    /// Open a streaming `yard-agent --watch` channel for the active session.
+    /// Falls back silently to polling when the remote agent does not support
+    /// `transcript_watch`.
+    fn start_transcript_watch(&self, agent_id: &str) {
+        if self.transcript_watch_handle.borrow().is_some() {
+            return;
+        }
+        if self
+            .transcript_watch_retry_at
+            .borrow()
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        let Some(agent) = self
+            .agents
+            .get_untracked()
+            .into_iter()
+            .find(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        if !agent.is_live || agent.stale {
+            return;
+        }
+        let Some(path) = agent
+            .transcript_path
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(host_id) = agent.machine_id.clone() else {
+            return;
+        };
+        if !self.host_is_online(&host_id) {
+            return;
+        }
+        if self.transcript_watch_supported.borrow().get(&host_id) == Some(&false) {
+            return;
+        }
+        if !self.runtime_available {
+            return;
+        }
+        let generation = self.transcript_watch_gen.get().wrapping_add(1);
+        self.transcript_watch_gen.set(generation);
+        let st = self.clone();
+        let id = agent_id.to_owned();
+        let host = host_id.clone();
+        let cursor = agent.transcript_cursor.clone();
+        self.spawn_app(async move {
+            let host_work = host.clone();
+            let opened = blocking(move || -> Result<Option<std::sync::Arc<MobileTranscriptWatch>>, String> {
+                let Some(core) = core_io::core() else {
+                    return Ok(None);
+                };
+                if !core.supports_transcript_watch(Some(&host_work)) {
+                    return Ok(None);
+                }
+                core.open_transcript_watch(Some(&host_work), &path, cursor.as_ref(), Some(200))
+                    .map(Some)
+            })
+            .await;
+            let watch = match opened {
+                Ok(Ok(Some(watch))) => watch,
+                Ok(Ok(None)) => {
+                    st.transcript_watch_supported
+                        .borrow_mut()
+                        .insert(host, false);
+                    return;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    *st.transcript_watch_retry_at.borrow_mut() =
+                        Some(Instant::now() + Duration::from_secs(2));
+                    return;
+                }
+            };
+            if st.transcript_watch_gen.get() != generation {
+                watch.close();
+                return;
+            }
+            st.transcript_watch_supported
+                .borrow_mut()
+                .insert(host.clone(), true);
+            *st.transcript_watch_retry_at.borrow_mut() = None;
+            *st.transcript_watch_handle.borrow_mut() = Some(std::sync::Arc::clone(&watch));
+            loop {
+                timer(Duration::from_millis(30)).await;
+                if st.transcript_watch_gen.get() != generation {
+                    break;
+                }
+                if st.active_tab.get_untracked() != MobileTab::Agent
+                    || st.active_agent_id.get_untracked() != id
+                    || !st.host_is_online(&host)
+                {
+                    break;
+                }
+                let events = watch.drain_events();
+                if !events.is_empty() {
+                    st.apply_transcript_watch_events(&id, &events);
+                }
+                if watch.is_closed() {
+                    break;
+                }
+            }
+            {
+                let mut slot = st.transcript_watch_handle.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &watch))
+                {
+                    *slot = None;
+                }
+            }
+            watch.close();
+            let still_ours = st.transcript_watch_gen.get() == generation;
+            if still_ours {
+                *st.transcript_watch_retry_at.borrow_mut() =
+                    Some(Instant::now() + Duration::from_secs(2));
+                let active = st.active_tab.get_untracked() == MobileTab::Agent
+                    && st.active_agent_id.get_untracked() == id
+                    && st.host_is_online(&host);
+                if active {
+                    st.refresh_live_agent(&id, false);
+                    st.start_live_poll(&id);
+                }
+            }
+        });
+    }
+
+    fn apply_transcript_watch_events(&self, agent_id: &str, events: &[TranscriptWatchEvent]) {
+        let mut items: Vec<yard_core::ChatItem> = Vec::new();
+        let mut reset = false;
+        let mut cursor: Option<TranscriptCursor> = None;
+        let mut context_usage: Option<yard_core::ContextUsage> = None;
+        let mut has_context = false;
+        for event in events {
+            match event {
+                TranscriptWatchEvent::Delta(tail) => {
+                    if tail.truncated_reset {
+                        reset = true;
+                        items.clear();
+                    }
+                    items.extend(tail.items.iter().cloned());
+                    cursor = Some(tail.cursor.clone());
+                    if let Some(usage) = &tail.context_usage {
+                        context_usage = Some(usage.clone());
+                        has_context = true;
+                    }
+                }
+                TranscriptWatchEvent::Error { .. } => {}
+                TranscriptWatchEvent::Heartbeat { .. } => {}
+            }
+        }
+        if items.is_empty() && cursor.is_none() && !has_context {
+            return;
+        }
+        let converted = core_io::convert_transcript_items(&items);
+        let mut changed = false;
+        let mut chat_changed = false;
+        self.agents.update(|list| {
+            for agent in list.iter_mut() {
+                if agent.id != agent_id {
+                    continue;
+                }
+                if reset {
+                    agent.chat.clear();
+                }
+                let (c, cc) = merge_transcript_items(&mut agent.chat, converted.clone(), reset);
+                changed |= c;
+                chat_changed |= cc;
+                if let Some(cursor) = &cursor {
+                    agent.transcript_cursor = Some(cursor.clone());
+                }
+                if has_context {
+                    agent.context_usage = context_usage.clone();
+                    changed = true;
+                }
+                if agent.transcript_status != TranscriptStatus::Found {
+                    agent.transcript_status = TranscriptStatus::Found;
+                    changed = true;
+                }
+                agent.transcript_checked = true;
+                if agent.stale {
+                    agent.stale = false;
+                    changed = true;
+                }
+                if chat_changed {
+                    agent.updated_at = "now".to_owned();
+                    agent.last_activity_ms = now_epoch_ms();
+                }
+            }
+        });
+        if changed {
+            self.mark_cache_dirty();
+        }
+        if chat_changed {
+            self.mark_session_dirty(agent_id);
+        }
+    }
+
     fn start_live_poll(&self, agent_id: &str) {
         let generation = self.live_poll_gen.get().wrapping_add(1);
         self.live_poll_gen.set(generation);
@@ -2164,10 +2408,19 @@ impl AppState {
         let id = agent_id.to_owned();
         self.spawn_app(async move {
             loop {
-                // Chat mode polls faster so assistant turns/tool cards appear
-                // promptly; Terminal mode can relax slightly.
-                let delay_ms = if st.panel_mode.get_untracked() == PanelMode::Chat {
-                    700
+                // When the streaming watch channel is active, polling is only
+                // a slow safety reconciliation. Otherwise use adaptive polling
+                // (fast while Working in Chat, relaxed when idle).
+                let watch_active = st.transcript_watch_handle.borrow().is_some();
+                let delay_ms = if watch_active {
+                    8000
+                } else if st.panel_mode.get_untracked() == PanelMode::Chat {
+                    let working = st
+                        .agents
+                        .get_untracked()
+                        .iter()
+                        .any(|a| a.id == id && a.status == AgentStatus::Working);
+                    if working { 250 } else { 1200 }
                 } else {
                     1200
                 };
@@ -2283,6 +2536,7 @@ impl AppState {
             self.last_main_tab.set(main);
         }
         self.close_terminal_session();
+        self.stop_transcript_watch();
         self.terminal_compose_open.set(false);
         self.active_agent_id.set(id.to_owned());
         self.panel_mode.set(mode);
@@ -2310,11 +2564,13 @@ impl AppState {
             self.hydrate_cached_session(id);
             self.refresh_live_agent(id, true);
             self.start_live_poll(id);
+            self.start_transcript_watch(id);
             if mode == PanelMode::Terminal {
                 self.request_terminal_sync();
             }
         } else {
             self.stop_live_poll();
+            self.stop_transcript_watch();
         }
     }
 
@@ -2324,6 +2580,7 @@ impl AppState {
         }
         if !self.agent_always_visible() {
             self.stop_live_poll();
+            self.stop_transcript_watch();
             self.close_terminal_session();
             self.terminal_compose_open.set(false);
         }
@@ -2338,6 +2595,7 @@ impl AppState {
         // sidebar tabs must not tear down its poll/terminal stream.
         if !self.agent_always_visible() {
             self.stop_live_poll();
+            self.stop_transcript_watch();
             self.close_terminal_session();
             self.terminal_compose_open.set(false);
         }
@@ -4364,6 +4622,16 @@ impl AppState {
                 }
             }
         });
+        if self
+            .active_agent
+            .get_untracked()
+            .and_then(|a| a.machine_id)
+            .as_deref()
+            == Some(id)
+        {
+            self.stop_transcript_watch();
+        }
+        self.transcript_watch_supported.borrow_mut().remove(id);
         self.auto_paused.borrow_mut().insert(id.to_owned());
         self.retry_at.borrow_mut().remove(id);
         self.mark_host_sessions_stale(id, true);
@@ -4464,6 +4732,7 @@ impl AppState {
         if lifecycle == Lifecycle::Background {
             if prev_lifecycle != Lifecycle::Background {
                 self.stop_live_poll();
+                self.stop_transcript_watch();
                 self.exit_agent_terminal_only();
                 self.detach_all_events();
             }
@@ -4499,6 +4768,7 @@ impl AppState {
                 && agent.is_live
             {
                 self.start_live_poll(&agent.id);
+                self.start_transcript_watch(&agent.id);
             }
         }
     }
@@ -6704,5 +6974,146 @@ mod tests {
         assert!(tracker.enabled);
         tracker.reset();
         assert!(!tracker.enabled);
+    }
+}
+
+#[cfg(test)]
+mod transcript_watch_tests {
+    use super::*;
+    use nsh_core::element::{Runtime, create_root};
+
+    fn with_state<R>(f: impl FnOnce(AppState) -> R) -> R {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+        let (_owner, state) = create_root(AppState::test_new);
+        f(state)
+    }
+
+    #[test]
+    fn watch_deltas_merge_update_and_reset_without_losing_cursor() {
+        with_state(|s| {
+            let id = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .next()
+                .expect("agent")
+                .id;
+            s.active_agent_id.set(id.clone());
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    if a.id == id {
+                        a.is_live = true;
+                        a.stale = false;
+                        a.cache_hydrated = true;
+                        a.chat.clear();
+                        a.transcript_path = Some("/tmp/session.jsonl".into());
+                        a.transcript_status = TranscriptStatus::Waiting;
+                        a.machine_id = Some("host1".into());
+                    }
+                }
+            });
+            let cursor = |offset| TranscriptCursor {
+                path: "/tmp/session.jsonl".into(),
+                offset,
+                ..Default::default()
+            };
+            let delta = |items, offset, reset| TranscriptWatchEvent::Delta(TranscriptTailResult {
+                items,
+                cursor: cursor(offset),
+                truncated_reset: reset,
+                source: yard_core::TranscriptSource::Claude,
+                context_usage: None,
+            });
+            s.apply_transcript_watch_events(
+                &id,
+                &[delta(
+                    vec![
+                        yard_core::ChatItem {
+                            id: "u1".into(),
+                            seq: 1,
+                            ts_ms: Some(1_000),
+                            kind: yard_core::ChatItemKind::UserMessage {
+                                text: "hello".into(),
+                                attachments: vec![],
+                            },
+                        },
+                        yard_core::ChatItem {
+                            id: "a1".into(),
+                            seq: 2,
+                            ts_ms: Some(2_000),
+                            kind: yard_core::ChatItemKind::AssistantText {
+                                markdown: "hi".into(),
+                                streaming: true,
+                            },
+                        },
+                    ],
+                    10,
+                    false,
+                )],
+            );
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap();
+            assert_eq!(agent.chat.len(), 2);
+            assert_eq!(agent.transcript_cursor.as_ref().unwrap().offset, 10);
+            assert_eq!(agent.transcript_status, TranscriptStatus::Found);
+
+            // Same item id grows in place.
+            s.apply_transcript_watch_events(
+                &id,
+                &[delta(
+                    vec![yard_core::ChatItem {
+                        id: "a1".into(),
+                        seq: 3,
+                        ts_ms: Some(2_100),
+                        kind: yard_core::ChatItemKind::AssistantText {
+                            markdown: "hi there".into(),
+                            streaming: false,
+                        },
+                    }],
+                    20,
+                    false,
+                )],
+            );
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap();
+            assert_eq!(agent.chat.len(), 2);
+            assert!(matches!(&agent.chat[1], ChatItem::Assistant { text, .. } if text == "hi there"));
+            assert_eq!(agent.transcript_cursor.as_ref().unwrap().offset, 20);
+
+            // Truncated reset replaces the transcript-derived chat.
+            s.apply_transcript_watch_events(
+                &id,
+                &[delta(
+                    vec![yard_core::ChatItem {
+                        id: "u2".into(),
+                        seq: 1,
+                        ts_ms: Some(3_000),
+                        kind: yard_core::ChatItemKind::UserMessage {
+                            text: "fresh".into(),
+                            attachments: vec![],
+                        },
+                    }],
+                    5,
+                    true,
+                )],
+            );
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap();
+            assert_eq!(agent.chat.len(), 1);
+            assert_eq!(agent.transcript_cursor.as_ref().unwrap().offset, 5);
+        });
     }
 }

@@ -4,6 +4,8 @@
 //! remote hosts behave identically to local workspaces without touching
 //! `herdr-core`'s PTY stream.
 
+mod watch;
+
 use std::io::{self, BufRead, Write};
 
 use yard_backend::{files, read_dir_entries, search, transcript};
@@ -21,6 +23,7 @@ fn handle(req: AgentRequest) -> Result<AgentResponse, String> {
             hostname: std::env::var("HOSTNAME")
                 .or_else(|_| std::env::var("COMPUTERNAME"))
                 .ok(),
+            features: vec![yard_core::FEATURE_TRANSCRIPT_WATCH.to_owned()],
         })),
         AgentRequest::ListDir { path } => Ok(AgentResponse::DirEntries {
             entries: read_dir_entries(&path)?,
@@ -138,6 +141,10 @@ fn handle(req: AgentRequest) -> Result<AgentResponse, String> {
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|arg| arg == "--watch") {
+        watch::run();
+        return;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
