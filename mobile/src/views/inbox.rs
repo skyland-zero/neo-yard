@@ -444,13 +444,13 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(
-                                    text(format!("更多 · {archived_count}"))
+                                    text(format!("归档 · {archived_count}"))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_size(px(14.0))
                                         .text_color(move || st_fg.palette.get().foreground),
                                 )
                                 .child(
-                                    text("超过 7 天无活动，已自动归档")
+                                    text("非当前打开 Tab 或超过 7 天无活动")
                                         .text_size(px(11.5))
                                         .text_color(move || st_muted.palette.get().fg_muted),
                                 ),
@@ -463,7 +463,7 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                         ),
                 )
                 .role(AccessibilityRole::Button)
-                .label("更多，已归档会话")
+                .label("归档会话")
                 .on_press(move || st_toggle.toggle_inbox_more());
                 children.push(press_fx(more_header, &st, 0.985, 0.94).into_element());
 

@@ -5,8 +5,8 @@
 //!   multiplexes all terminal byte streams.
 //! - New terminals are created with `keep: true` (like `herdr-app`) so their
 //!   machine's core recovers them in place after a core restart/loss.
-//! - Owned sessions (spawned by Neo Yard) are killed only on an explicit tab
-//!   close; dropping the hub (app exit) detaches streams and never kills.
+//! - Owned sessions (spawned by Neo Yard) keep running in `herdr-core` when a
+//!   tab is closed or the app exits; only an explicit `kill_session` ends them.
 //! - Attached sessions (existing `hc` agents/shells) are ONLY detached on close
 //!   and are never killed.
 //! - Lost/closed streams and transient attach failures retry automatically when
@@ -697,7 +697,16 @@ impl HcHub {
         term
     }
 
+    /// Detach a session from this Yard window while leaving its process alive
+    /// in `herdr-core` (the terminal keeps `keep: true`).
     pub fn close_session(self: &Rc<Self>, id: &str) {
+        if let Some(term) = self.sessions.borrow_mut().remove(id) {
+            term.teardown(false);
+        }
+    }
+
+    /// Explicitly end a session's process (`terminal.kill`) and detach it.
+    pub fn kill_session(self: &Rc<Self>, id: &str) {
         if let Some(term) = self.sessions.borrow_mut().remove(id) {
             term.teardown(true);
         }
@@ -770,8 +779,8 @@ pub struct LiveTerm {
     last_scroll: Cell<Option<(usize, usize, u16, u16, u64)>>,
     starting: Cell<bool>,
     stopped: Cell<bool>,
-    /// Explicit close (`close_session`): owned terminals are killed. Dropping
-    /// the hub on app exit leaves this false so terminals keep running.
+    /// Explicit kill (`kill_session`): owned terminals are killed. Normal tab
+    /// close and app exit leave this false so terminals keep running in core.
     close_requested: Cell<bool>,
     /// The terminal is gone for good (`finished` / `not_found`): no auto retry.
     ended: Cell<bool>,
@@ -1265,7 +1274,17 @@ impl LiveTerm {
                     };
                     let labels = match project_meta {
                         Some(meta) => {
-                            meta.build_labels("desktop", Some(&session_label), None, true)
+                            let host = on_host.as_deref().unwrap_or("local");
+                            let space = c_work.herdr_app_space_id(
+                                on_host.as_deref(),
+                                &meta.cwd,
+                                &meta.name,
+                                host,
+                            );
+                            yard_core::tab_sync::with_herdr_space_label(
+                                meta.build_labels("desktop", Some(&session_label), None, true),
+                                &space,
+                            )
                         }
                         None => json!({
                             yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_OPEN,
@@ -1667,7 +1686,8 @@ impl LiveTerm {
     }
 
     /// Pure IO teardown with zero reactive signal access (safe inside `Drop`).
-    /// `kill_owned` is true only for an explicit tab close; app exit detaches.
+    /// `kill_owned` is true only for an explicit `kill_session`; tab close and
+    /// app exit only detach the stream and leave the core process running.
     fn teardown(&self, kill_owned: bool) {
         if kill_owned {
             self.close_requested.set(true);

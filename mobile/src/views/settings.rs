@@ -7,13 +7,15 @@ use nsh_base::{SliderValue, slider};
 use nsh_core::prelude::*;
 
 use crate::models::{
-    AgentAnim, BgStyle, ComposeSendMode, InterfaceStyle, MotionMode, SessionDisplayMode, ThemePref,
+    AgentAnim, AgentStatus, BgStyle, ComposeSendMode, InterfaceStyle, MotionMode,
+    SessionDisplayMode, ThemePref,
 };
 use crate::state::{AppState, short_pubkey};
 use crate::theme::{
     FONT_MONO, WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, radius,
     wallpaper_swatch_paint, white_a, with_alpha,
 };
+use crate::ui::status_indicator::status_indicator;
 use crate::ui::{
     CardRim, PillTone, action_pill, bottom_sheet, box_shadow, confirm_dialog, content_card,
     press_fx,
@@ -105,6 +107,74 @@ fn seg_row<T: Copy + PartialEq + 'static>(
                 .bg(move || st_track.palette.get().field_bg)
                 .children(pills),
         )
+}
+
+fn agent_anim_picker(state: &AppState) -> View {
+    let st_title = state.clone();
+    let mut grid = view().flex_row().flex_wrap().gap(px(6.0));
+    for anim in AgentAnim::ALL {
+        let st_press = state.clone();
+        let st_style = state.clone();
+        let st_text = state.clone();
+        grid = grid.child(press_fx(
+            view()
+                .role(AccessibilityRole::Button)
+                .label(anim.label())
+                .px(px(10.0))
+                .h(px(28.0))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .on_press(move || st_press.set_agent_anim(anim))
+                .style_with(move |s| {
+                    let p = st_style.palette.get();
+                    let on = st_style.agent_anim.get() == anim;
+                    if on {
+                        s.bg(with_alpha(p.primary, if p.dark { 0.18 } else { 0.12 }))
+                            .border_color(with_alpha(
+                                p.primary,
+                                if p.dark { 0.55 } else { 0.45 },
+                            ))
+                    } else {
+                        s.bg(p.field_bg).border_color(p.glass_border)
+                    }
+                })
+                .child(
+                    text(anim.label())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.0))
+                        .text_color(move || {
+                            let p = st_text.palette.get();
+                            if st_text.agent_anim.get() == anim {
+                                p.foreground
+                            } else {
+                                p.fg_muted
+                            }
+                        }),
+                ),
+            state,
+            0.94,
+            1.0,
+        ));
+    }
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text("Agent 状态动画")
+                        .text_size(px(13.5))
+                        .text_color(move || st_title.palette.get().foreground),
+                )
+                .child(status_indicator(state, AgentStatus::Working, 7.0, || true)),
+        )
+        .child(grid)
 }
 
 fn slider_row(
@@ -366,18 +436,7 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
         ],
         move |v| st_motion.set_motion_mode(v),
     );
-    let st_anim = state.clone();
-    let agent_anim_row = seg_row(
-        state,
-        "Agent 状态动画",
-        state.agent_anim,
-        &[
-            ("弧线", AgentAnim::Arc),
-            ("三点", AgentAnim::Dots),
-            ("呼吸", AgentAnim::Pulse),
-        ],
-        move |v| st_anim.set_agent_anim(v),
-    );
+    let agent_anim_row = agent_anim_picker(state);
     let st_send_mode = state.clone();
     let send_mode_row = seg_row(
         state,

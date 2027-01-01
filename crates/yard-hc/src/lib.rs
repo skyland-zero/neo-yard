@@ -870,15 +870,68 @@ impl HcClient {
     }
 
     pub fn doc_get(&self, name: &str) -> Result<Value, String> {
-        self.call("doc.get", json!({ "name": name }), Duration::from_secs(5))
+        self.doc_get_on(name, None)
+    }
+
+    /// Read an opaque core document from this core or another machine.
+    pub fn doc_get_on(&self, name: &str, on: Option<&str>) -> Result<Value, String> {
+        let mut params = json!({ "name": name });
+        if let Some(machine) = on.map(str::trim).filter(|m| !m.is_empty()) {
+            params["on"] = Value::String(machine.to_owned());
+        }
+        self.call("doc.get", params, Duration::from_secs(5))
     }
 
     pub fn doc_set(&self, name: &str, value: Value) -> Result<Value, String> {
-        self.call(
-            "doc.set",
-            json!({ "name": name, "value": value }),
-            Duration::from_secs(5),
-        )
+        let current = self.doc_get(name)?;
+        let version = current["version"].as_u64().unwrap_or(0);
+        self.doc_set_on(name, None, value, version)
+    }
+
+    /// CAS-write an opaque core document on this core or another machine.
+    pub fn doc_set_on(
+        &self,
+        name: &str,
+        on: Option<&str>,
+        value: Value,
+        version: u64,
+    ) -> Result<Value, String> {
+        let mut params = json!({ "name": name, "value": value, "version": version });
+        if let Some(machine) = on.map(str::trim).filter(|m| !m.is_empty()) {
+            params["on"] = Value::String(machine.to_owned());
+        }
+        self.call("doc.set", params, Duration::from_secs(5))
+    }
+
+    /// Resolve the herdr-app shared space id for a project, reusing an existing
+    /// space with the same folder/name when possible, else a deterministic id.
+    pub fn herdr_app_space_id(
+        &self,
+        on: Option<&str>,
+        folder: &str,
+        name: &str,
+        fallback_host: &str,
+    ) -> String {
+        let doc = self
+            .doc_get_on(yard_core::tab_sync::HERDR_APP_DOC, on)
+            .ok()
+            .map(|result| result.get("value").cloned().unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
+        if let Some(id) = yard_core::tab_sync::herdr_app_space_id_from_doc(&doc, folder, name) {
+            return id;
+        }
+        if let Ok(list) = self.terminal_list()
+            && let Some(records) = list.get("terminals").and_then(Value::as_array)
+            && let Some(id) = yard_core::tab_sync::herdr_app_space_id_matching_records(
+                &doc,
+                folder,
+                fallback_host,
+                records,
+            )
+        {
+            return id;
+        }
+        yard_core::tab_sync::stable_herdr_space_id(fallback_host, folder, name)
     }
 
     pub fn terminal_keep(&self, address: &str, keep: bool) -> Result<Value, String> {

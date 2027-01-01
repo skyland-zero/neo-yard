@@ -20,6 +20,19 @@ pub const PORT_LABEL: &str = "neo-yard.port";
 pub const HERDR_PORT_LABEL: &str = "herdr.port";
 pub const HERDR_SPACE_LABEL: &str = "herdr.space";
 pub const HERDR_SEEN_LABEL: &str = "herdr.seen";
+pub const HERDR_TAB_LABEL: &str = "herdr.tab";
+/// Shared active-session marker (LWW register across live terminals).
+///
+/// Value format: `<lamport-seq>:<client>` (e.g. `"42:desktop"`). The terminal
+/// with the lexicographically highest `(seq, client, address)` wins, so
+/// switching sessions only needs one atomic `terminal.label` write and no
+/// wall-clock assumptions between desktop, mobile, and Herdr.
+pub const ACTIVE_LABEL: &str = "neo-yard.active";
+pub const ACTIVE_CLIENT_DESKTOP: &str = "desktop";
+pub const ACTIVE_CLIENT_MOBILE: &str = "mobile";
+pub const ACTIVE_CLIENT_HERDR: &str = "herdr";
+/// herdr-app's per-machine shared layout document.
+pub const HERDR_APP_DOC: &str = "herdr-app";
 
 /// Project metadata stamped onto synced terminal/agent tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +41,110 @@ pub struct TabProjectMeta {
     pub name: String,
     pub code: String,
     pub accent: String,
+}
+
+/// One client's shared active-session stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveStamp {
+    pub seq: u64,
+    pub client: String,
+}
+
+impl ActiveStamp {
+    pub fn new(seq: u64, client: impl Into<String>) -> Self {
+        Self {
+            seq,
+            client: client.into().trim().to_owned(),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}:{}", self.seq, self.client)
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let (seq, client) = raw.split_once(':')?;
+        let seq = seq.trim().parse::<u64>().ok()?;
+        Some(Self {
+            seq,
+            client: client.trim().to_owned(),
+        })
+    }
+
+    pub fn rank(&self) -> (u64, &str) {
+        (self.seq, self.client.as_str())
+    }
+}
+
+/// Read a terminal record's shared active stamp.
+pub fn active_stamp(record: &Value) -> Option<ActiveStamp> {
+    label_str(record, ACTIVE_LABEL).and_then(ActiveStamp::parse)
+}
+
+/// Build the label patch that publishes `seq` for `client`.
+pub fn active_label_patch(seq: u64, client: &str) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        ACTIVE_LABEL.to_owned(),
+        Value::String(ActiveStamp::new(seq, client).encode()),
+    );
+    Value::Object(map)
+}
+
+/// Highest active sequence seen on any record (including hidden/dead ones), so
+/// the next publish always moves the shared clock forward.
+pub fn max_active_seq(records: &[Value]) -> u64 {
+    records
+        .iter()
+        .filter_map(active_stamp)
+        .map(|stamp| stamp.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// A live, non-tunnel terminal record (the base eligibility for active sync).
+pub fn is_live_terminal_record(record: &Value) -> bool {
+    let state = record["state"].as_str().unwrap_or("live");
+    !matches!(state, "finished" | "exited" | "dead") && !is_port_tunnel_record(record)
+}
+
+/// Pick the shared active terminal among eligible records. Ties are resolved
+/// deterministically by `(seq, client, address)`.
+pub fn pick_active_terminal<'a>(
+    records: &'a [Value],
+    eligible: impl Fn(&Value) -> bool,
+) -> Option<(String, ActiveStamp)> {
+    let mut best: Option<(String, ActiveStamp)> = None;
+    for record in records {
+        if !eligible(record) {
+            continue;
+        }
+        let Some(address) = record["address"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(stamp) = active_stamp(record) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_addr, best_stamp)) => {
+                (stamp.seq, stamp.client.as_str(), address)
+                    > (best_stamp.seq, best_stamp.client.as_str(), best_addr.as_str())
+            }
+        };
+        if replace {
+            best = Some((address.to_owned(), stamp));
+        }
+    }
+    best
 }
 
 impl TabProjectMeta {
@@ -202,6 +319,294 @@ pub fn is_explicitly_open_tab(record: &Value) -> bool {
     label_raw(record, TAB_LABEL).is_some_and(|v| v.trim() == TAB_OPEN)
 }
 
+/// Add a `herdr.space` label to a `terminal.run` label object.
+pub fn with_herdr_space_label(mut labels: Value, space_id: &str) -> Value {
+    let space_id = space_id.trim();
+    if !space_id.is_empty()
+        && let Some(map) = labels.as_object_mut()
+    {
+        map.insert(
+            HERDR_SPACE_LABEL.to_owned(),
+            Value::String(space_id.to_owned()),
+        );
+    }
+    labels
+}
+
+fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash = seed;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Stable fallback space id when herdr-app has no existing space for a project.
+pub fn stable_herdr_space_id(host_id: &str, cwd: &str, name: &str) -> String {
+    let key = format!(
+        "{}|{}|{}",
+        host_id.trim(),
+        project_key_for_compare(cwd),
+        name.trim()
+    );
+    let a = fnv1a64(key.as_bytes(), 0xcbf2_9ce4_8422_2325);
+    let b = fnv1a64(key.as_bytes(), 0x8422_2325_cbf2_9ce4);
+    format!("sp{a:016x}{b:016x}")
+}
+
+/// Find an existing herdr-app space matching a project folder or name.
+pub fn herdr_app_space_id_from_doc(doc: &Value, folder: &str, name: &str) -> Option<String> {
+    let spaces = doc.get("spaces")?.as_array()?;
+    let folder_key = project_key_for_compare(folder);
+    if !folder_key.is_empty() {
+        for space in spaces {
+            let Some(space_folder) = space.get("folder").and_then(Value::as_str) else {
+                continue;
+            };
+            if !space_folder.trim().is_empty()
+                && project_key_for_compare(space_folder) == folder_key
+                && let Some(id) = space
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    let name = name.trim();
+    if !name.is_empty() {
+        for space in spaces {
+            if space.get("name").and_then(Value::as_str).map(str::trim) == Some(name)
+                && let Some(id) = space
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn collect_herdr_node_terminals(node: &Value, out: &mut Vec<String>) {
+    if let Some(terminal) = node
+        .pointer("/content/terminal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(terminal.to_owned());
+    }
+    for child in node
+        .get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        collect_herdr_node_terminals(child, out);
+    }
+    for floating in node
+        .get("floating")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(pane) = floating.get("pane") {
+            collect_herdr_node_terminals(pane, out);
+        }
+    }
+}
+
+fn terminal_record_cwd(record: &Value) -> Option<String> {
+    record
+        .pointer("/foreground/cwd")
+        .and_then(Value::as_str)
+        .or_else(|| record.get("cwd").and_then(Value::as_str))
+        .or_else(|| record.pointer("/status/cwd").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| record_project_cwd(record))
+}
+
+/// Match an existing herdr-app space by the live terminals it contains, even
+/// when the space's stored folder is an ancestor of the project (e.g. a space
+/// created in `D:/Coding` holding terminals in `D:/Coding/neo-yard`).
+pub fn herdr_app_space_id_matching_records(
+    doc: &Value,
+    folder: &str,
+    host: &str,
+    records: &[Value],
+) -> Option<String> {
+    let folder_key = project_key_for_compare(folder);
+    if folder_key.is_empty() {
+        return None;
+    }
+    let spaces = doc.get("spaces")?.as_array()?;
+    for space in spaces {
+        let mut addresses = Vec::new();
+        for tab in space
+            .get("tabs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(root) = tab.get("root") {
+                collect_herdr_node_terminals(root, &mut addresses);
+            }
+            for floating in tab
+                .get("floating")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(pane) = floating.get("pane") {
+                    collect_herdr_node_terminals(pane, &mut addresses);
+                }
+            }
+        }
+        for doc_addr in &addresses {
+            let local = split_hc_address(doc_addr).1;
+            for record in records {
+                let Some(rec_addr) = record.get("address").and_then(Value::as_str) else {
+                    continue;
+                };
+                let (rec_host, rec_local) = split_hc_address(rec_addr);
+                if rec_local != local {
+                    continue;
+                }
+                if host != "local"
+                    && rec_host != "local"
+                    && !rec_host.eq_ignore_ascii_case(host)
+                {
+                    continue;
+                }
+                if let Some(cwd) = terminal_record_cwd(record)
+                    && project_key_for_compare(&cwd) == folder_key
+                    && let Some(id) = space
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                {
+                    return Some(id.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decode herdr-app's local `view.json` into `(machine, space_id, pane_id)`
+/// for the currently shown space/tab/pane. IDs are stripped of machine prefixes.
+pub fn herdr_view_active_pane(view: &Value) -> Option<(Option<String>, String, String)> {
+    let active_space = view
+        .get("active")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let tab = view
+        .get("spaces")
+        .and_then(|spaces| spaces.get(active_space))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let pane = view
+        .get("tabs")
+        .and_then(|tabs| tabs.get(tab))
+        .and_then(|tab| tab.get("focused"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let (space_machine, space_local) = split_hc_address(active_space);
+    let (tab_machine, _) = split_hc_address(tab);
+    let (pane_machine, pane_local) = split_hc_address(pane);
+    let machine = [space_machine, tab_machine, pane_machine]
+        .into_iter()
+        .find(|m| *m != "local")
+        .map(str::to_owned);
+    Some((machine, space_local.to_owned(), pane_local.to_owned()))
+}
+
+fn herdr_node_terminal(node: &Value, pane_id: &str) -> Option<String> {
+    if node.get("id").and_then(Value::as_str) == Some(pane_id) {
+        if let Some(terminal) = node
+            .pointer("/content/terminal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(terminal.to_owned());
+        }
+    }
+    for child in node
+        .get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(found) = herdr_node_terminal(child, pane_id) {
+            return Some(found);
+        }
+    }
+    for floating in node
+        .get("floating")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(pane) = floating.get("pane")
+            && let Some(found) = herdr_node_terminal(pane, pane_id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Find the terminal address shown by a pane in herdr-app's `herdr-app` doc.
+pub fn herdr_doc_active_terminal(doc: &Value, space_local_id: &str, pane_local_id: &str) -> Option<String> {
+    let spaces = doc.get("spaces")?.as_array()?;
+    for space in spaces {
+        let Some(id) = space.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if split_hc_address(id).1 != space_local_id {
+            continue;
+        }
+        for tab in space
+            .get("tabs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(root) = tab.get("root")
+                && let Some(terminal) = herdr_node_terminal(root, pane_local_id)
+            {
+                return Some(terminal);
+            }
+            for floating in tab
+                .get("floating")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(pane) = floating.get("pane")
+                    && let Some(terminal) = herdr_node_terminal(pane, pane_local_id)
+                {
+                    return Some(terminal);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Whether a terminal record should appear in the mobile session/tab list.
 ///
 /// Precedence:
@@ -320,4 +725,108 @@ mod tests {
         assert_eq!(accent_to_hex("violet"), Some("#a78bfa"));
         assert_eq!(accent_to_hex("unknown"), None);
     }
+    #[test]
+    fn active_stamp_roundtrips_and_picks_latest_deterministically() {
+        let stamp = ActiveStamp::new(7, "desktop");
+        assert_eq!(stamp.encode(), "7:desktop");
+        assert_eq!(ActiveStamp::parse(" 7:desktop "), Some(stamp.clone()));
+        assert_eq!(ActiveStamp::parse("bad"), None);
+        assert_eq!(ActiveStamp::parse("7:"), Some(ActiveStamp::new(7, "")));
+
+        let records = vec![
+            json!({ "address": "t1", "state": "live", "labels": { ACTIVE_LABEL: "4:mobile" } }),
+            json!({ "address": "t2", "state": "live", "labels": { ACTIVE_LABEL: "9:desktop" } }),
+            json!({ "address": "t3", "state": "live", "labels": { ACTIVE_LABEL: "9:desktop" } }),
+            json!({ "address": "t4", "state": "live", "labels": { ACTIVE_LABEL: "12:mobile" } }),
+            json!({ "address": "t5", "state": "finished", "labels": { ACTIVE_LABEL: "99:desktop" } }),
+        ];
+        assert_eq!(max_active_seq(&records), 99);
+        let picked = pick_active_terminal(&records, is_live_terminal_record).unwrap();
+        // t4 is live and has the highest live sequence (99 is on a dead terminal).
+        assert_eq!(picked.0, "t4");
+        assert_eq!(picked.1, ActiveStamp::new(12, "mobile"));
+        let tie = pick_active_terminal(&records[1..3], is_live_terminal_record).unwrap();
+        assert_eq!(tie.0, "t3");
+    }
+
+    #[test]
+    fn maps_herdr_app_view_and_doc_to_active_terminal() {
+        let view = json!({
+            "active": "gatewayvm/sp1",
+            "spaces": { "gatewayvm/sp1": "gatewayvm/tb1" },
+            "tabs": { "gatewayvm/tb1": { "focused": "gatewayvm/p2" } }
+        });
+        assert_eq!(
+            herdr_view_active_pane(&view),
+            Some((Some("gatewayvm".to_owned()), "sp1".to_owned(), "p2".to_owned()))
+        );
+        let doc = json!({
+            "spaces": [{
+                "id": "sp1",
+                "folder": "/home",
+                "tabs": [{
+                    "id": "tb1",
+                    "root": {
+                        "id": "tb1", "type": "row",
+                        "children": [
+                            { "id": "p1", "type": "block", "content": { "terminal": "t16" } },
+                            { "id": "p2", "type": "block", "content": { "terminal": "t17" } }
+                        ]
+                    }
+                }]
+            }]
+        });
+        assert_eq!(
+            herdr_doc_active_terminal(&doc, "sp1", "p2").as_deref(),
+            Some("t17")
+        );
+        assert_eq!(herdr_doc_active_terminal(&doc, "sp1", "missing"), None);
+    }
+
+    #[test]
+    fn reuses_existing_herdr_space_or_builds_stable_id() {
+        let doc = json!({
+            "spaces": [
+                { "id": "spa", "name": "other", "folder": "/other" },
+                { "id": "spb", "name": "neo-yard", "folder": "D:/Coding/neo-yard" }
+            ]
+        });
+        assert_eq!(
+            herdr_app_space_id_from_doc(&doc, "d:/coding/neo-yard", "neo-yard").as_deref(),
+            Some("spb")
+        );
+        assert_eq!(
+            herdr_app_space_id_from_doc(&doc, "/nope", "neo-yard").as_deref(),
+            Some("spb")
+        );
+        assert_eq!(herdr_app_space_id_from_doc(&doc, "/nope", "missing"), None);
+        let ancestor_doc = json!({
+            "spaces": [{
+                "id": "sp-ancestor", "name": "", "folder": "D:/Coding",
+                "tabs": [{ "id": "tb1", "root": {
+                    "id": "tb1", "type": "row",
+                    "children": [{ "id": "p1", "type": "block", "content": { "terminal": "t56" } }]
+                }}]
+            }]
+        });
+        let records = vec![json!({
+            "address": "t56", "state": "live",
+            "foreground": { "cwd": "D:/Coding/neo-yard" }
+        })];
+        assert_eq!(
+            herdr_app_space_id_matching_records(&ancestor_doc, "D:/Coding/neo-yard", "local", &records)
+                .as_deref(),
+            Some("sp-ancestor")
+        );
+        assert_eq!(
+            herdr_app_space_id_matching_records(&ancestor_doc, "D:/Coding/other", "local", &records),
+            None
+        );
+        let id1 = stable_herdr_space_id("local", "D:/Coding/neo-yard", "neo-yard");
+        let id2 = stable_herdr_space_id("local", "d:/coding/neo-yard", "neo-yard");
+        assert_eq!(id1, id2);
+        assert!(id1.starts_with("sp") && id1.len() == 34);
+        assert_ne!(id1, stable_herdr_space_id("gatewayvm", "/home", "neo-yard"));
+    }
+
 }

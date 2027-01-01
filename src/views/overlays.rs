@@ -478,27 +478,14 @@ fn command_palette(state: AppState) -> impl IntoElement {
             Cmd {
                 label: state.t("palette.cycleAgentAnim").to_owned(),
                 hint: Some(
-                    match state.agent_anim.get_untracked() {
-                        AgentAnim::Arc => state.t("settings.agentAnimArc"),
-                        AgentAnim::Dots => state.t("settings.agentAnimDots"),
-                        AgentAnim::Pulse => state.t("settings.agentAnimPulse"),
-                    }
-                    .to_owned(),
+                    state.t(state.agent_anim.get_untracked().label_key()).to_owned(),
                 ),
                 shortcut: None,
                 ico: IconName::Sparkles,
                 run: Box::new(move || {
-                    let next = match state.agent_anim.get_untracked() {
-                        AgentAnim::Arc => AgentAnim::Dots,
-                        AgentAnim::Dots => AgentAnim::Pulse,
-                        AgentAnim::Pulse => AgentAnim::Arc,
-                    };
+                    let next = state.agent_anim.get_untracked().next();
                     state.agent_anim.set(next);
-                    let m = match next {
-                        AgentAnim::Arc => state.t("settings.agentAnimArc"),
-                        AgentAnim::Dots => state.t("settings.agentAnimDots"),
-                        AgentAnim::Pulse => state.t("settings.agentAnimPulse"),
-                    };
+                    let m = state.t(next.label_key());
                     state.flash_status(state.tf("msg.agentAnimChanged", &[("style", m)]));
                 }),
             },
@@ -1264,6 +1251,118 @@ fn settings_row(
                 ),
         )
         .child(control)
+}
+
+fn agent_anim_picker(state: AppState) -> impl IntoElement {
+    let mut grid = view().flex_row().flex_wrap().gap(px(6.0));
+    for anim in AgentAnim::ALL {
+        let st_press = state.clone();
+        let st_style = state.clone();
+        let st_text = state.clone();
+        let st_motion = state.clone();
+        grid = grid.child(
+            view()
+                .role(AccessibilityRole::Button)
+                .label(state.t(anim.label_key()))
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded_full()
+                .border_1()
+                .items_center()
+                .justify_center()
+                .transition()
+                .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+                .active(|s| s.scale(0.94))
+                .on_press(move || st_press.agent_anim.set(anim))
+                .style_with(move |s| {
+                    let app = st_style.appearance.get();
+                    let selected = st_style.agent_anim.get() == anim;
+                    if selected {
+                        s.bg(color_alpha(
+                            tok(app, "primary"),
+                            if app == AppearanceMode::Dark { 0.18 } else { 0.12 },
+                        ))
+                        .border_color(color_alpha(
+                            tok(app, "primary"),
+                            if app == AppearanceMode::Dark { 0.55 } else { 0.45 },
+                        ))
+                    } else {
+                        s.bg(if app == AppearanceMode::Dark {
+                            white_a(0.04)
+                        } else {
+                            slate_a(0.04)
+                        })
+                        .border_color(if app == AppearanceMode::Dark {
+                            white_a(0.10)
+                        } else {
+                            slate_a(0.10)
+                        })
+                    }
+                })
+                .child(
+                    text(move || st_text.t(anim.label_key()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(move || px(st_text.ui_small_px()))
+                        .text_color(move || {
+                            let app = st_text.appearance.get();
+                            if st_text.agent_anim.get() == anim {
+                                tok(app, "foreground")
+                            } else {
+                                tok(app, "fg-muted")
+                            }
+                        }),
+                ),
+        );
+    }
+    let st_title = state.clone();
+    let st_desc = state.clone();
+    let st_preview = state.clone();
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text(move || st_title.t("settings.agentAnim"))
+                                .text_size(move || px(st_title.ui_text_px()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || tok(st_title.appearance.get(), "foreground")),
+                        )
+                        .child(
+                            text(move || st_desc.t("settings.agentAnimDesc"))
+                                .text_size(move || px(st_desc.ui_small_px()))
+                                .text_color(move || tok(st_desc.appearance.get(), "fg-muted")),
+                        ),
+                )
+                .child(
+                    view()
+                        .tooltip(glass_tooltip(state.clone()).child(
+                            text(move || state.t("settings.agentAnimPreview"))
+                                .text_size(move || px(state.ui_small_px()))
+                                .text_color(move || tok(state.appearance.get(), "foreground"))
+                                .number_of_lines(1),
+                        ))
+                        .child(status_dot_active(
+                            AgentStatus::Working,
+                            7.0,
+                            st_preview.agent_anim,
+                            st_preview.appearance,
+                            st_preview.motion_mode,
+                            st_preview.window_minimized,
+                            || true,
+                        )),
+                ),
+        )
+        .child(grid)
 }
 
 fn theme_swatch_card(state: AppState, spec: &'static ThemeSpec) -> impl IntoElement {
@@ -3411,58 +3510,7 @@ fn settings_entries(
         Some("settings.agentAnimDesc"),
         &["agent", "状态", "动画", "animation", "弧线", "三点", "呼吸", "arc", "dots", "pulse"],
         false,
-        move || {
-            settings_row(
-                state,
-                "settings.agentAnim",
-                "settings.agentAnimDesc",
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        view()
-                            .tooltip(glass_tooltip(state).child(
-                                text(move || state.t("settings.agentAnimPreview"))
-                                    .text_size(move || px(state.ui_small_px()))
-                                    .text_color(move || tok(state.appearance.get(), "foreground"))
-                                    .number_of_lines(1),
-                            ))
-                            .child(status_dot_active(
-                                AgentStatus::Working,
-                                7.0,
-                                state.agent_anim,
-                                state.appearance,
-                                state.motion_mode,
-                                state.window_minimized,
-                                || true,
-                            )),
-                    )
-                    .child(sliding_seg_group(
-                        state,
-                        move || match state.agent_anim.get() {
-                            AgentAnim::Arc => 0,
-                            AgentAnim::Dots => 1,
-                            AgentAnim::Pulse => 2,
-                        },
-                        vec![
-                            (
-                                SharedString::from(state.t("settings.agentAnimArc")),
-                                Box::new(move || state.agent_anim.set(AgentAnim::Arc)),
-                            ),
-                            (
-                                SharedString::from(state.t("settings.agentAnimDots")),
-                                Box::new(move || state.agent_anim.set(AgentAnim::Dots)),
-                            ),
-                            (
-                                SharedString::from(state.t("settings.agentAnimPulse")),
-                                Box::new(move || state.agent_anim.set(AgentAnim::Pulse)),
-                            ),
-                        ],
-                    )),
-            )
-            .into_element()
-        },
+        move || agent_anim_picker(state.clone()).into_element(),
     ));
 
     // ---- 工作区 ----

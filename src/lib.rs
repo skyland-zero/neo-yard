@@ -203,6 +203,7 @@ pub fn App() -> impl IntoElement {
     state.start_file_sync_watcher();
     state.start_ports_monitor();
     state.start_terminal_sync();
+    state.start_shared_active_sync();
 
     let sb_slot_ref = element_ref();
             let sb_initial_open = state.sidebar_open.get_untracked();

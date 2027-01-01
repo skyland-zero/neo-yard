@@ -70,7 +70,7 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
     })
     .font_family(FONT_MONO)
     .text_size(px(11.5))
-    .number_of_lines(1)
+    .truncate()
     .text_color(move || st_desc.palette.get().fg_muted);
 
     let rename_actions = view()
@@ -187,9 +187,28 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
             .child(kill_row),
     );
 
+    let st_copy = state.clone();
     let content = view()
         .gap(px(12.0))
-        .child(target_desc)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(target_desc.flex_1().min_w(px(0.0)))
+                .child(action_pill(
+                    state,
+                    "复制地址",
+                    PillTone::Neutral,
+                    true,
+                    false,
+                    move || {
+                        let id = st_copy.tab_action_agent_id.get_untracked();
+                        st_copy.copy_agent_address(&id);
+                    },
+                )),
+        )
         .child(
             view()
                 .gap(px(8.0))

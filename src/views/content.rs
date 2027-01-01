@@ -500,7 +500,11 @@ fn live_terminal_pane(state: AppState, group_id: String, tab: TabItem) -> impl I
                             || false,
                             move || {
                                 if term_state() == "live" {
-                                    hc_hub().close_session(&st_tgl_btn);
+                                    if attached {
+                                        hc_hub().close_session(&st_tgl_btn);
+                                    } else {
+                                        hc_hub().kill_session(&st_tgl_btn);
+                                    }
                                 } else {
                                     hc_hub().session(&st_tgl_btn).start(
                                         100,

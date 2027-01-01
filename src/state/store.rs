@@ -61,13 +61,27 @@ fn project_sync_meta(proj: &Project) -> yard_core::tab_sync::TabProjectMeta {
     )
 }
 
+fn terminal_record_cwd(term: &serde_json::Value) -> Option<String> {
+    term.pointer("/foreground/cwd")
+        .and_then(|v| v.as_str())
+        .or_else(|| term.get("cwd").and_then(|v| v.as_str()))
+        .or_else(|| term.pointer("/status/cwd").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn find_matching_project_for_terminal(
     projects: &[Project],
     address: &str,
     term: &serde_json::Value,
 ) -> Option<Project> {
     let (host_id, _) = yard_core::tab_sync::split_hc_address(address);
-    let cwd = yard_core::tab_sync::record_project_cwd(term)?;
+    let mut cwd = yard_core::tab_sync::record_project_cwd(term);
+    if cwd.is_none() {
+        cwd = terminal_record_cwd(term);
+    }
+    let cwd = cwd?;
     let key = yard_core::tab_sync::project_key_for_compare(&cwd);
     if key.is_empty() {
         return None;
@@ -78,6 +92,197 @@ fn find_matching_project_for_terminal(
             p.host_id == host_id && yard_core::tab_sync::project_key_for_compare(&p.cwd) == key
         })
         .cloned()
+        .or_else(|| {
+            // Remote projects are often saved with cwd "." (the host's home).
+            // Fall back to that host project when the terminal's live cwd differs.
+            (host_id != "local").then(|| {
+                projects.iter().find(|p| {
+                    p.host_id == host_id
+                        && matches!(p.cwd.trim(), "" | ".")
+                })
+            })?
+            .cloned()
+        })
+}
+
+/// Shared active-session synchronization state for desktop ↔ mobile ↔ herdr-app.
+#[derive(Default)]
+struct DesktopActiveSync {
+    initialized: bool,
+    last_tab: Option<(String, Option<String>)>,
+    pending: Option<(String, yard_core::tab_sync::ActiveStamp, std::time::Instant)>,
+    applying_remote: Option<(String, yard_core::tab_sync::ActiveStamp)>,
+    last_remote: Option<(String, yard_core::tab_sync::ActiveStamp)>,
+    last_known_seq: u64,
+    last_herdr_view: Option<String>,
+}
+
+fn desktop_eligible_active(term: &serde_json::Value) -> bool {
+    yard_core::tab_sync::is_live_terminal_record(term)
+        && yard_core::tab_sync::terminal_is_tab_visible(term)
+}
+
+fn herdr_app_home() -> Option<std::path::PathBuf> {
+    if let Some(home) = std::env::var_os("HERDR_APP_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(home));
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?;
+    Some(base.join("herdr-app"))
+}
+
+/// Ask the running herdr-app window to focus `addr` via its local control
+/// socket (same protocol as `herdr-app do agent.focus --terminal ...`).
+fn herdr_app_focus_once(home: &std::path::Path, addr: &str) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+    #[cfg(windows)]
+    use uds_windows::UnixStream;
+
+    use std::io::{BufRead, BufReader, Write};
+
+    let socket = home.join("herdr-app.sock");
+    if !socket.exists() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(&socket) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = serde_json::json!({
+        "do": "agent.focus",
+        "args": { "terminal": addr },
+    });
+    if stream
+        .write_all(format!("{req}\n").as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let mut line = String::new();
+    if BufReader::new(&stream).read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&line)
+        .map(|v| v.get("error").is_none())
+        .unwrap_or(false)
+}
+
+static HERDR_FOCUS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Best-effort outbound bridge: ask the running herdr-app window to focus the
+/// terminal (works once herdr-app has adopted the terminal via `herdr.space`).
+fn focus_herdr_app_terminal(addr: &str) {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return;
+    }
+    let Some(home) = herdr_app_home() else {
+        return;
+    };
+    if !home.join("herdr-app.sock").exists() {
+        return;
+    }
+    let focus_gen = HERDR_FOCUS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let addr = addr.to_owned();
+    std::thread::spawn(move || {
+        for attempt in 0..2 {
+            if HERDR_FOCUS_GEN.load(std::sync::atomic::Ordering::SeqCst) != focus_gen {
+                break;
+            }
+            let _ = herdr_app_focus_once(&home, &addr);
+            if attempt == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    });
+}
+
+fn publish_desktop_active(
+    addr: String,
+    client: &'static str,
+    sync: Rc<std::cell::RefCell<DesktopActiveSync>>,
+) {
+    let Some(hc_client) = hc_hub().client() else {
+        return;
+    };
+    let max_seq = yard_core::tab_sync::max_active_seq(
+        &hc_hub().state.get_untracked().terminals,
+    );
+    let (pending_seq, known_seq) = {
+        let guard = sync.borrow();
+        (
+            guard.pending.as_ref().map(|(_, s, _)| s.seq).unwrap_or(0),
+            guard.last_known_seq,
+        )
+    };
+    let seq = max_seq.max(pending_seq).max(known_seq).saturating_add(1);
+    let stamp = yard_core::tab_sync::ActiveStamp::new(seq, client);
+    {
+        let mut guard = sync.borrow_mut();
+        guard.last_known_seq = seq;
+        guard.pending = Some((addr.clone(), stamp.clone(), std::time::Instant::now()));
+    }
+    let patch = yard_core::tab_sync::active_label_patch(seq, client);
+    let addr_work = addr.clone();
+    let addr_check = addr.clone();
+    let sync_work = Rc::clone(&sync);
+    if client != yard_core::tab_sync::ACTIVE_CLIENT_HERDR {
+        focus_herdr_app_terminal(&addr);
+    }
+    hc_hub().spawn_bg(async move {
+        let res = blocking(move || hc_client.terminal_label(&addr_work, patch)).await;
+        let ok = matches!(res, Ok(Ok(_)));
+        if !ok {
+            let mut guard = sync_work.borrow_mut();
+            if guard
+                .pending
+                .as_ref()
+                .is_some_and(|(a, s, _)| a == &addr_check && s == &stamp)
+            {
+                guard.pending = None;
+            }
+        }
+    });
+}
+
+/// Stamp project/tab labels and (once) a herdr-app `herdr.space` label onto an
+/// existing live terminal so herdr-app adopts it into the matching space.
+fn spawn_terminal_label_backfill(
+    meta: yard_core::tab_sync::TabProjectMeta,
+    addr: String,
+    mut patch: serde_json::Value,
+    resolve_herdr_space: bool,
+) {
+    let Some(client) = hc_hub().client() else {
+        return;
+    };
+    hc_hub().spawn_bg(async move {
+        let _ = blocking(move || {
+            if resolve_herdr_space {
+                let (host, _) = yard_core::tab_sync::split_hc_address(&addr);
+                let on = (host != "local").then_some(host);
+                let space = client.herdr_app_space_id(on, &meta.cwd, &meta.name, host);
+                if let Some(map) = patch.as_object_mut() {
+                    map.insert(
+                        yard_core::tab_sync::HERDR_SPACE_LABEL.to_owned(),
+                        serde_json::Value::String(space),
+                    );
+                }
+            }
+            let _ = client.terminal_label(&addr, patch);
+        })
+        .await;
+    });
 }
 
 fn build_session_snapshot(
@@ -2618,6 +2823,282 @@ impl AppState {
         });
     }
 
+    pub fn start_shared_active_sync(&self) {
+        let st = *self;
+        let hc_state = hc_hub().state;
+        let sync = Rc::new(std::cell::RefCell::new(DesktopActiveSync::default()));
+
+        // Local tab selection publishes `neo-yard.active`; a newer active label
+        // from desktop/mobile/herdr-app switches the desktop to that session.
+        let sync_effect = Rc::clone(&sync);
+        effect(move || {
+            let snap = hc_state.get();
+            let active = st.active_tab.get();
+            if !snap.connected {
+                return;
+            }
+            let active_key = active.as_ref().map(|t| {
+                let addr = if t.kind == TabKind::Terminal {
+                    t.hc_address
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                (t.id.clone(), addr)
+            });
+            let local_addr = active_key.as_ref().and_then(|(_, a)| a.clone());
+            let max_seq = yard_core::tab_sync::max_active_seq(&snap.terminals);
+            let remote = yard_core::tab_sync::pick_active_terminal(
+                &snap.terminals,
+                desktop_eligible_active,
+            );
+            let mut publish: Option<String> = None;
+            let mut follow: Option<(
+                String,
+                yard_core::tab_sync::ActiveStamp,
+                Option<serde_json::Value>,
+            )> = None;
+            {
+                let mut state = sync_effect.borrow_mut();
+                state.last_known_seq = state.last_known_seq.max(max_seq);
+                if let Some((_, _, at)) = &state.pending
+                    && at.elapsed() > Duration::from_secs(8)
+                {
+                    state.pending = None;
+                }
+                if let Some((p_addr, p_stamp, _)) = state.pending.clone()
+                    && let Some((r_addr, r_stamp)) = &remote
+                {
+                    if r_addr == &p_addr
+                        && (r_stamp.seq, r_stamp.client.as_str())
+                            >= (p_stamp.seq, p_stamp.client.as_str())
+                    {
+                        state.pending = None;
+                    } else if (r_stamp.seq, r_stamp.client.as_str())
+                        > (p_stamp.seq, p_stamp.client.as_str())
+                    {
+                        // Another client won the race with a newer stamp.
+                        state.pending = None;
+                    }
+                }
+                let active_changed = state.last_tab != active_key;
+                let target_for = |addr: &str| -> Option<serde_json::Value> {
+                    let term = snap
+                        .terminals
+                        .iter()
+                        .find(|t| t["address"].as_str() == Some(addr))
+                        .cloned()?;
+                    let has_tab = st.tabs.get_untracked().iter().any(|t| {
+                        t.kind == TabKind::Terminal && t.hc_address.as_deref() == Some(addr)
+                    });
+                    if has_tab
+                        || find_matching_project_for_terminal(
+                            &st.projects.get_untracked(),
+                            addr,
+                            &term,
+                        )
+                        .is_some()
+                    {
+                        Some(term)
+                    } else {
+                        None
+                    }
+                };
+                if !state.initialized {
+                    state.initialized = true;
+                    state.last_tab = active_key.clone();
+                    if let Some((r_addr, r_stamp)) = remote.clone() {
+                        state.last_remote = Some((r_addr.clone(), r_stamp.clone()));
+                        if local_addr.as_deref() != Some(r_addr.as_str())
+                            && let Some(term) = target_for(&r_addr)
+                        {
+                            state.applying_remote = Some((r_addr.clone(), r_stamp.clone()));
+                            follow = Some((r_addr, r_stamp, Some(term)));
+                        }
+                    } else if let Some(addr) = local_addr.clone() {
+                        publish = Some(addr);
+                    }
+                } else if active_changed {
+                    state.last_tab = active_key.clone();
+                    let applied = state
+                        .applying_remote
+                        .as_ref()
+                        .is_some_and(|(a, _)| local_addr.as_deref() == Some(a.as_str()));
+                    if applied {
+                        state.applying_remote = None;
+                    } else if let Some(addr) = local_addr.clone() {
+                        publish = Some(addr);
+                    }
+                } else if state.pending.is_none() {
+                    if let Some((r_addr, r_stamp)) = remote.clone() {
+                        let changed = state.last_remote.as_ref()
+                            != Some(&(r_addr.clone(), r_stamp.clone()));
+                        if changed {
+                            let newer = state.last_remote.as_ref().is_none_or(|(_, prev)| {
+                                (r_stamp.seq, r_stamp.client.as_str())
+                                    > (prev.seq, prev.client.as_str())
+                            });
+                            state.last_remote = Some((r_addr.clone(), r_stamp.clone()));
+                            if newer
+                                && local_addr.as_deref() != Some(r_addr.as_str())
+                                && state.applying_remote.as_ref()
+                                    != Some(&(r_addr.clone(), r_stamp.clone()))
+                                && let Some(term) = target_for(&r_addr)
+                            {
+                                state.applying_remote = Some((r_addr.clone(), r_stamp.clone()));
+                                follow = Some((r_addr, r_stamp, Some(term)));
+                            }
+                        }
+                    } else {
+                        state.last_remote = None;
+                    }
+                }
+            }
+            if let Some(addr) = publish {
+                publish_desktop_active(
+                    addr,
+                    yard_core::tab_sync::ACTIVE_CLIENT_DESKTOP,
+                    Rc::clone(&sync_effect),
+                );
+            }
+            if let Some((addr, stamp, term)) = follow {
+                if stamp.client != yard_core::tab_sync::ACTIVE_CLIENT_HERDR {
+                    focus_herdr_app_terminal(&addr);
+                }
+                let st_follow = st;
+                let sync_follow = Rc::clone(&sync_effect);
+                spawn(async move {
+                    let existing = st_follow
+                        .tabs
+                        .get_untracked()
+                        .into_iter()
+                        .find(|t| {
+                            t.kind == TabKind::Terminal
+                                && t.hc_address.as_deref() == Some(addr.as_str())
+                        })
+                        .map(|t| t.id);
+                    let target = if let Some(tid) = existing {
+                        Some(tid)
+                    } else if let Some(term) = term {
+                        find_matching_project_for_terminal(
+                            &st_follow.projects.get_untracked(),
+                            &addr,
+                            &term,
+                        )
+                        .and_then(|proj| st_follow.adopt_live_terminal_tab(&proj, &addr, &term))
+                    } else {
+                        None
+                    };
+                    if let Some(tid) = target {
+                        st_follow.focus_or_attach_tab(&tid);
+                    } else {
+                        let mut state = sync_follow.borrow_mut();
+                        if state.applying_remote.as_ref() == Some(&(addr.clone(), stamp.clone())) {
+                            state.applying_remote = None;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Best-effort herdr-app bridge: when the official Herdr window changes
+        // its shown terminal, publish that as the shared active session.
+        let sync_bridge = Rc::clone(&sync);
+        hc_hub().spawn_bg(async move {
+            let last_view = herdr_app_home()
+                .and_then(|home| std::fs::read_to_string(home.join("view.json")).ok());
+            sync_bridge.borrow_mut().last_herdr_view = last_view;
+            loop {
+                timer(Duration::from_millis(500)).await;
+                let Some(home) = herdr_app_home() else {
+                    continue;
+                };
+                let Ok(view_text) = std::fs::read_to_string(home.join("view.json")) else {
+                    continue;
+                };
+                if sync_bridge.borrow().last_herdr_view.as_deref() == Some(view_text.as_str()) {
+                    continue;
+                }
+                sync_bridge.borrow_mut().last_herdr_view = Some(view_text.clone());
+                let Ok(view) = serde_json::from_str::<serde_json::Value>(&view_text) else {
+                    continue;
+                };
+                let Some(client) = hc_hub().client() else {
+                    continue;
+                };
+                let active_addr = blocking(move || -> Option<String> {
+                    let (machine, space, pane) =
+                        yard_core::tab_sync::herdr_view_active_pane(&view)?;
+                    let result = client
+                        .doc_get_on(yard_core::tab_sync::HERDR_APP_DOC, machine.as_deref())
+                        .ok()?;
+                    let doc = result.get("value")?;
+                    let local =
+                        yard_core::tab_sync::herdr_doc_active_terminal(doc, &space, &pane)?;
+                    Some(match machine {
+                        Some(m) => format!("{m}/{local}"),
+                        None => local,
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(addr) = active_addr else {
+                    continue;
+                };
+                let snap = hc_hub().state.get_untracked();
+                let shared = yard_core::tab_sync::pick_active_terminal(
+                    &snap.terminals,
+                    desktop_eligible_active,
+                );
+                if shared.as_ref().is_some_and(|(a, _)| a == &addr) {
+                    continue;
+                }
+                if sync_bridge
+                    .borrow()
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(a, _, _)| a == &addr)
+                {
+                    continue;
+                }
+                if let Some(rec) = snap
+                    .terminals
+                    .iter()
+                    .find(|t| t["address"].as_str() == Some(addr.as_str()))
+                    && yard_core::tab_sync::label_raw(
+                        rec,
+                        yard_core::tab_sync::TAB_LABEL,
+                    )
+                    .map(str::trim)
+                        == Some(yard_core::tab_sync::TAB_CLOSED)
+                    && let Some(client) = hc_hub().client()
+                {
+                    let addr_patch = addr.clone();
+                    hc_hub().spawn_bg(async move {
+                        let _ = blocking(move || {
+                            client.terminal_label(
+                                &addr_patch,
+                                serde_json::json!({
+                                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_OPEN
+                                }),
+                            )
+                        })
+                        .await;
+                    });
+                }
+                publish_desktop_active(
+                    addr,
+                    yard_core::tab_sync::ACTIVE_CLIENT_HERDR,
+                    Rc::clone(&sync_bridge),
+                );
+            }
+        });
+    }
+
     pub fn start_terminal_sync(&self) {
         let st = *self;
         let bound_sig = hc_hub().bound_address_event;
@@ -2769,7 +3250,12 @@ impl AppState {
                 .collect();
 
             let mut to_close: Vec<(String, String, String)> = Vec::new();
-            let mut to_backfill: Vec<(String, serde_json::Value)> = Vec::new();
+            let mut to_backfill: Vec<(
+                String,
+                serde_json::Value,
+                bool,
+                yard_core::tab_sync::TabProjectMeta,
+            )> = Vec::new();
             let mut to_adopt: Vec<(Project, String, serde_json::Value)> = Vec::new();
             let mut to_rename: Vec<(String, Option<String>)> = Vec::new();
             let mut clear_closed: Vec<String> = Vec::new();
@@ -2830,15 +3316,23 @@ impl AppState {
                     let missing_project =
                         yard_core::tab_sync::label_str(term, yard_core::tab_sync::PROJECT_CWD_LABEL)
                             .is_none();
-                    if (missing_tab || missing_project)
+                    let missing_herdr_space =
+                        yard_core::tab_sync::label_raw(term, yard_core::tab_sync::HERDR_SPACE_LABEL)
+                            .is_none();
+                    if (missing_tab || missing_project || missing_herdr_space)
                         && !hc_hub().is_tab_locally_closed(addr)
                         && let Some(proj) =
                             cur_projects.iter().find(|p| p.id == tab.project_id)
                         && hc_hub().mark_backfilled(addr)
                     {
-                        let patch = project_sync_meta(proj)
-                            .backfill_patch(tab.named.then_some(tab.title.as_str()));
-                        to_backfill.push((addr.to_owned(), patch));
+                        let meta = project_sync_meta(proj);
+                        let patch = meta.backfill_patch(tab.named.then_some(tab.title.as_str()));
+                        to_backfill.push((
+                            addr.to_owned(),
+                            patch,
+                            missing_herdr_space,
+                            meta,
+                        ));
                     }
 
                     let remote_title =
@@ -2998,12 +3492,9 @@ impl AppState {
                         st.flash_status(format!("已同步 {adopted_count} 个终端 Tab · {last_name}"));
                     }
                 }
-                if let Some(client) = hc_hub().client() {
-                    for (addr, patch) in to_backfill {
-                        let c = std::sync::Arc::clone(&client);
-                        hc_hub().spawn_bg(async move {
-                            let _ = blocking(move || c.terminal_label(&addr, patch)).await;
-                        });
+                if hc_hub().client().is_some() {
+                    for (addr, patch, need_space, meta) in to_backfill {
+                        spawn_terminal_label_backfill(meta, addr, patch, need_space);
                     }
                 }
             });
@@ -3327,6 +3818,7 @@ impl AppState {
                 && let Some(addr) = tab.hc_address.clone()
                 && sync_label
             {
+                self.flash_status(self.t("tab.msgDetached"));
                 hc_hub().mark_tab_locally_closed(&addr);
                 if let Some(client) = hc_hub().client() {
                     hc_hub().spawn_bg(async move {
@@ -3334,7 +3826,8 @@ impl AppState {
                             client.terminal_label(
                                 &addr,
                                 serde_json::json!({
-                                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_CLOSED
+                                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_CLOSED,
+                                    yard_core::tab_sync::ACTIVE_LABEL: ""
                                 }),
                             )
                         })
@@ -3343,7 +3836,8 @@ impl AppState {
                 }
             }
             if let Some(sid) = tab.live_session_id {
-                // Strictly detaches attached external hc sessions; kills only owned shells.
+                // Detach only: the terminal stays alive in herdr-core (`keep: true`)
+                // so closing a Yard tab never stops a running agent or build.
                 hc_hub().close_session(&sid);
             }
         }
@@ -3614,6 +4108,80 @@ impl AppState {
         self.flash_status(self.tf("msg.createdSplit", &[("dir", dir_label)]));
     }
 
+    /// Adopt a live herdr-core terminal (e.g. one started in herdr-app) as a
+    /// Yard terminal tab for the matching project. Returns the new tab id.
+    fn adopt_live_terminal_tab(
+        &self,
+        proj: &Project,
+        addr: &str,
+        term: &serde_json::Value,
+    ) -> Option<String> {
+        if let Some(existing) = self
+            .tabs
+            .get_untracked()
+            .into_iter()
+            .find(|t| {
+                t.kind == TabKind::Terminal && t.hc_address.as_deref() == Some(addr)
+            })
+        {
+            return Some(existing.id);
+        }
+        if hc_hub().is_tab_locally_closed(addr) {
+            return None;
+        }
+        let (host_id, local_addr) = yard_core::tab_sync::split_hc_address(addr);
+        let custom_title =
+            yard_core::tab_sync::label_str(term, yard_core::tab_sync::TAB_TITLE_LABEL)
+                .map(str::to_owned);
+        let fallback_title = yard_hc::status_str(term, "title")
+            .or_else(|| yard_hc::status_str(term, "app"))
+            .or_else(|| {
+                term.get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(local_addr)
+            .to_owned();
+        let seq = self.next_seq();
+        let mut tab = TabItem::new_terminal(
+            format!("t-{seq}"),
+            proj.id.clone(),
+            custom_title.clone().unwrap_or(fallback_title),
+            "hc",
+            format!("attach:{addr}"),
+            (host_id != "local").then(|| host_id.to_owned()),
+        );
+        tab.hc_address = Some(addr.to_owned());
+        tab.named = custom_title.is_some();
+        hc_hub().set_synced_title(
+            addr,
+            yard_core::tab_sync::label_raw(term, yard_core::tab_sync::TAB_TITLE_LABEL)
+                .map(|s| s.trim().to_owned()),
+        );
+        let tid = tab.id.clone();
+        self.tabs.update(|list| list.push(tab));
+        let target_gid = self.active_group_id.get_untracked();
+        self.groups.update(|gs| {
+            if let Some(g) = gs.iter_mut().find(|g| g.id == target_gid) {
+                g.tab_ids.push(tid.clone());
+            } else if let Some(g) = gs.first_mut() {
+                g.tab_ids.push(tid.clone());
+            }
+        });
+        self.active_project_id.set(proj.id.clone());
+        self.save_session_now();
+        let need_space = yard_core::tab_sync::label_raw(
+            term,
+            yard_core::tab_sync::HERDR_SPACE_LABEL,
+        )
+        .is_none();
+        let meta = project_sync_meta(proj);
+        let patch = meta.backfill_patch(custom_title.as_deref());
+        spawn_terminal_label_backfill(meta, addr.to_owned(), patch, need_space);
+        Some(tid)
+    }
+
     pub fn attach_hc_terminal(&self, address: &str) {
         if let Some(existing) = self
             .tabs
@@ -3696,12 +4264,20 @@ impl AppState {
             }
         });
         hc_hub().clear_tab_locally_closed(address);
-        if let (Some(proj), Some(client)) = (proj_for_label, hc_hub().client()) {
-            let addr_owned = address.to_owned();
-            let patch = project_sync_meta(&proj).backfill_patch(None);
-            hc_hub().spawn_bg(async move {
-                let _ = blocking(move || client.terminal_label(&addr_owned, patch)).await;
-            });
+        if let Some(proj) = proj_for_label {
+            let need_space = hc_hub()
+                .state
+                .get_untracked()
+                .terminals
+                .iter()
+                .find(|t| t["address"].as_str() == Some(address))
+                .is_some_and(|t| {
+                    yard_core::tab_sync::label_raw(t, yard_core::tab_sync::HERDR_SPACE_LABEL)
+                        .is_none()
+                });
+            let meta = project_sync_meta(&proj);
+            let patch = meta.backfill_patch(None);
+            spawn_terminal_label_backfill(meta, address.to_owned(), patch, need_space);
         }
         self.flash_status(self.tf("msg.attached", &[("addr", address)]));
     }

@@ -83,11 +83,13 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .h(px(28.0))
                 .px(px(10.0))
                 .max_w(px(140.0))
+                .overflow_hidden()
                 .rounded_full()
                 .border_1()
                 .flex_shrink_0()
                 .on_press(move || st_press.switch_project_tab(&id_press))
                 .on_long_press(move || st_long.open_tab_actions(&id_long))
+                .long_press_delay(360.0)
                 .style_with(move |s| {
                     let p = st_style.palette.get();
                     if selected {
@@ -117,7 +119,8 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
                             FontWeight::MEDIUM
                         })
                         .text_size(px(11.5))
-                        .number_of_lines(1)
+                        .truncate()
+                        .flex_shrink_1()
                         .min_w(px(0.0))
                         .text_color(move || {
                             let p = st_text.palette.get();
@@ -276,6 +279,7 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> View {
                 | SessionDisplayState::TranscriptError { .. }
                 | SessionDisplayState::Reconnecting { .. }
         );
+        let warn_is_error = matches!(display, SessionDisplayState::TranscriptError { .. });
         let display_for_txt = display.clone();
         let marker = display_indicator(&st_slot, display.clone(), 7.0, move || {
             st_gate.panel_mode.get() == mode
@@ -287,36 +291,47 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> View {
             .items_center()
             .gap(px(7.0))
             .h(px(30.0))
-            .px(px(10.0))
-            .rounded_full()
-            .border_1()
-            .style_with(move |s| {
-                let p = st_bg.palette.get();
-                let accent = if is_warn { p.blocked } else { p.working };
-                s.bg(p.solid_card)
-                    .border_color(with_alpha(accent, if p.dark { 0.36 } else { 0.28 }))
-            })
-            .child(marker)
-            .child(
-                text(move || {
-                    st_sum
-                        .active_agent
-                        .with(|opt| match opt.as_ref() {
-                            Some(agent) => single_line_session_status_text(
-                                &display_for_txt,
-                                &agent.chat,
-                                Some(&agent.summary),
-                            ),
-                            None => single_line_session_status_text(&display_for_txt, &[], None),
-                        })
+            .px(px(10.0));
+        if is_warn {
+            // Only actionable alert states keep a compact tinted capsule;
+            // normal activity states are a quiet borderless status line.
+            row = row
+                .rounded_full()
+                .border_1()
+                .style_with(move |s| {
+                    let p = st_bg.palette.get();
+                    let accent = if warn_is_error { p.error } else { p.blocked };
+                    s.bg(with_alpha(accent, if p.dark { 0.10 } else { 0.06 }))
+                        .border_color(with_alpha(accent, if p.dark { 0.22 } else { 0.18 }))
+                });
+        } else {
+            row = row.w(relative(1.0));
+        }
+        row = row.child(marker);
+        let mut status_text = text(move || {
+            st_sum
+                .active_agent
+                .with(|opt| match opt.as_ref() {
+                    Some(agent) => single_line_session_status_text(
+                        &display_for_txt,
+                        &agent.chat,
+                        Some(&agent.summary),
+                    ),
+                    None => single_line_session_status_text(&display_for_txt, &[], None),
                 })
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(11.5))
-                .line_height(px(15.0))
-                .number_of_lines(1)
-                .text_color(move || st_fg.palette.get().foreground),
-            );
+        })
+        .min_w(px(0.0))
+        .text_size(px(11.5))
+        .line_height(px(15.0))
+        .number_of_lines(1)
+        .text_color(move || {
+            let p = st_fg.palette.get();
+            if is_warn { p.fg_secondary } else { p.fg_muted }
+        });
+        if !is_warn {
+            status_text = status_text.flex_1();
+        }
+        row = row.child(status_text);
 
         if let SessionDisplayState::OfflineCached { machine_id, .. } = display {
             let st_act = st_slot.clone();
@@ -363,13 +378,14 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> View {
             ));
         }
 
-        Some(
-            view()
-                .w(relative(1.0))
-                .bind_opacity(&progress_view)
-                .bind_translate_y(&progress_view.interpolate(&[0.0, 1.0], &[6.0, 0.0]))
-                .child(row),
-        )
+        let mut wrap = view()
+            .w(relative(1.0))
+            .bind_opacity(&progress_view)
+            .bind_translate_y(&progress_view.interpolate(&[0.0, 1.0], &[6.0, 0.0]));
+        if is_warn {
+            wrap = wrap.items_start();
+        }
+        Some(wrap.child(row))
     });
 
     view().w(relative(1.0)).child(slot)
@@ -409,6 +425,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     let st_back = state.clone();
     let st_back_text = state.clone();
     let st_pill_press = state.clone();
+    let st_pill_long = state.clone();
     let st_drawer_glyph = state.clone();
     let st_detail = state.clone();
     let st_ctx_press = state.clone();
@@ -449,6 +466,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .gap(px(8.0))
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .child(project_badge(&badge, badge_color))
                 .child(
                     text(title)
@@ -456,7 +474,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(12.5))
-                        .number_of_lines(1)
+                        .truncate()
                         .text_color(move || st_arrow.palette.get().foreground),
                 );
             if !has_ctx {
@@ -588,6 +606,13 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             .flex_1()
             .min_w(px(0.0))
             .on_press(move || st_pill_press.drawer_open.set(true))
+            .on_long_press(move || {
+                let id = st_pill_long.active_agent_id.get_untracked();
+                if !id.is_empty() {
+                    st_pill_long.open_tab_actions(&id);
+                }
+            })
+            .long_press_delay(360.0)
             .child(drawer_glyph)
             .child(agent_details),
         state,

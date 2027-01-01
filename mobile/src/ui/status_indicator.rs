@@ -21,10 +21,21 @@ pub const PULSE_MS: f32 = 700.0;
 pub const BLOCKED_PING_MS: f32 = 1100.0;
 pub const DOTS_PERIOD_MS: f32 = 780.0;
 pub const DOTS_STAGGER_MS: f32 = 130.0;
+pub const HALO_MS: f32 = 900.0;
+pub const ORBIT_MS: f32 = 620.0;
+pub const ORBIT_PULSE_MS: f32 = 520.0;
+pub const LIQUID_MS: f32 = 900.0;
+pub const CHASE_MS: f32 = 720.0;
+pub const BEAT_MS: f32 = 720.0;
+pub const RIPPLE_MS: f32 = 1100.0;
+pub const TURBO_OUTER_MS: f32 = 650.0;
+pub const TURBO_INNER_MS: f32 = 950.0;
+pub const SCAN_MS: f32 = 620.0;
 pub const CARD_GLOW_MS: f32 = 1700.0;
 pub const SHIMMER_MS: f32 = 1400.0;
 pub const INDICATOR_FPS: f32 = 30.0;
 pub const PULSE_EASE: [f32; 4] = [0.4, 0.0, 0.6, 1.0];
+pub const SCAN_EASE: [f32; 4] = [0.55, 0.0, 0.35, 1.0];
 
 fn dot(size: f32, col: Hsla, opacity: f32) -> View {
     view()
@@ -183,6 +194,325 @@ pub fn display_indicator(
                             );
                         }
                         root.child(pulse).into_element()
+                    }
+                    AgentAnim::Halo => {
+                        if !animate {
+                            return root.child(dot(size * 0.6, col, 1.0)).into_element();
+                        }
+                        let halo = (size * 0.78).max(2.5);
+                        let core = (size * 0.56).max(2.0);
+                        root.child(centered_overlay(
+                            view()
+                                .w(px(halo))
+                                .h(px(halo))
+                                .rounded_full()
+                                .bg(col)
+                                .opacity(0.45)
+                                .pointer_events(PointerEvents::None)
+                                .animation(
+                                    KeyframeAnimation::new(Keyframes::Ping)
+                                        .duration(scaled_ms(mode, HALO_MS))
+                                        .easing(PULSE_EASE)
+                                        .frame_rate(INDICATOR_FPS),
+                                ),
+                        ))
+                        .child(
+                            dot(core, col, 1.0).animation(
+                                KeyframeAnimation::new(Keyframes::Pulse)
+                                    .duration(scaled_ms(mode, PULSE_MS))
+                                    .easing(PULSE_EASE)
+                                    .frame_rate(INDICATOR_FPS),
+                            ),
+                        )
+                        .into_element()
+                    }
+                    AgentAnim::Orbit => {
+                        let stroke_o = (size * 0.18).max(1.25);
+                        let core = (size * 0.46).max(2.0);
+                        let mut ring = view()
+                            .w(px(cell))
+                            .h(px(cell))
+                            .rounded_full()
+                            .pointer_events(PointerEvents::None)
+                            .border(px(stroke_o))
+                            .border_color(with_alpha(col, 0.16))
+                            .border_t_color(col)
+                            .border_r_color(col)
+                            .border_b_color(col);
+                        if animate {
+                            ring = ring.animation(
+                                KeyframeAnimation::new(Keyframes::Spin)
+                                    .duration(scaled_ms(mode, ORBIT_MS))
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        let mut core_dot = dot(core, col, 1.0);
+                        if animate {
+                            core_dot = core_dot.animation(
+                                KeyframeAnimation::new(Keyframes::Pulse)
+                                    .duration(scaled_ms(mode, ORBIT_PULSE_MS))
+                                    .easing(PULSE_EASE)
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        root.child(centered_overlay(ring))
+                            .child(centered_overlay(core_dot))
+                            .into_element()
+                    }
+                    AgentAnim::Liquid => {
+                        if !animate {
+                            return root.child(dot(size * 0.6, col, 1.0)).into_element();
+                        }
+                        let d = (size * 0.52).max(2.5);
+                        let reach = (size * 0.34).max(1.8);
+                        let dur = scaled_ms(mode, LIQUID_MS);
+                        let timing = KeyframeTiming::new(dur)
+                            .infinite()
+                            .frame_rate(INDICATOR_FPS);
+                        let left_x = animated_value(-reach);
+                        let _ = left_x.keyframes(
+                            [
+                                Keyframe::at(0.0, -reach).ease(Easing::EaseInOut),
+                                Keyframe::at(0.45, -reach * 0.16).ease(Easing::EaseInOut),
+                                Keyframe::at(0.55, -reach * 0.16).ease(Easing::EaseInOut),
+                                Keyframe::at(1.0, -reach),
+                            ],
+                            timing,
+                        );
+                        let right_x = animated_value(reach);
+                        let _ = right_x.keyframes(
+                            [
+                                Keyframe::at(0.0, reach).ease(Easing::EaseInOut),
+                                Keyframe::at(0.45, reach * 0.16).ease(Easing::EaseInOut),
+                                Keyframe::at(0.55, reach * 0.16).ease(Easing::EaseInOut),
+                                Keyframe::at(1.0, reach),
+                            ],
+                            timing,
+                        );
+                        let scale = animated_value(1.0);
+                        let _ = scale.keyframes(
+                            [
+                                Keyframe::at(0.0, 1.0).ease(Easing::EaseInOut),
+                                Keyframe::at(0.45, 1.14).ease(Easing::EaseInOut),
+                                Keyframe::at(0.55, 1.14).ease(Easing::EaseInOut),
+                                Keyframe::at(1.0, 1.0),
+                            ],
+                            timing,
+                        );
+                        root.child(centered_overlay(
+                            dot(d, col, 1.0)
+                                .bind_translate_x(&left_x)
+                                .bind_scale(&scale),
+                        ))
+                        .child(centered_overlay(
+                            dot(d, col, 1.0)
+                                .bind_translate_x(&right_x)
+                                .bind_scale(&scale),
+                        ))
+                        .into_element()
+                    }
+                    AgentAnim::Chase => {
+                        let d = (size * 0.44).max(2.0);
+                        let mut chase = view()
+                            .w(px(cell))
+                            .h(px(cell))
+                            .flex_col()
+                            .items_center()
+                            .justify_between()
+                            .pointer_events(PointerEvents::None)
+                            .child(dot(d, col, 1.0))
+                            .child(dot(d, col, 0.45));
+                        if animate {
+                            chase = chase.animation(
+                                KeyframeAnimation::new(Keyframes::Spin)
+                                    .duration(scaled_ms(mode, CHASE_MS))
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        root.child(centered_overlay(chase))
+                            .child(centered_overlay(dot(
+                                (size * 0.22).max(1.5),
+                                col,
+                                0.32,
+                            )))
+                            .into_element()
+                    }
+                    AgentAnim::Beat => {
+                        if !animate {
+                            return root.child(dot(size * 0.6, col, 1.0)).into_element();
+                        }
+                        let d = (size * 0.56).max(2.2);
+                        let dur = scaled_ms(mode, BEAT_MS);
+                        let timing = KeyframeTiming::new(dur)
+                            .infinite()
+                            .frame_rate(INDICATOR_FPS);
+                        let scale = animated_value(0.9);
+                        let _ = scale.keyframes(
+                            [
+                                Keyframe::at(0.0, 0.9).ease(Easing::EaseIn),
+                                Keyframe::at(0.14, 1.26).ease(Easing::EaseOut),
+                                Keyframe::at(0.28, 1.0).ease(Easing::EaseIn),
+                                Keyframe::at(0.42, 1.16).ease(Easing::EaseOut),
+                                Keyframe::at(0.6, 0.9).ease(Easing::EaseInOut),
+                                Keyframe::at(1.0, 0.9),
+                            ],
+                            timing,
+                        );
+                        let opacity = animated_value(0.72);
+                        let _ = opacity.keyframes(
+                            [
+                                Keyframe::at(0.0, 0.72).ease(Easing::EaseIn),
+                                Keyframe::at(0.14, 1.0).ease(Easing::EaseOut),
+                                Keyframe::at(0.28, 0.86).ease(Easing::EaseIn),
+                                Keyframe::at(0.42, 1.0).ease(Easing::EaseOut),
+                                Keyframe::at(0.6, 0.72).ease(Easing::EaseInOut),
+                                Keyframe::at(1.0, 0.72),
+                            ],
+                            timing,
+                        );
+                        root.child(centered_overlay(
+                            view()
+                                .w(px((size * 0.82).max(3.0)))
+                                .h(px((size * 0.82).max(3.0)))
+                                .rounded_full()
+                                .border(px((size * 0.16).max(1.1)))
+                                .border_color(with_alpha(col, 0.50))
+                                .pointer_events(PointerEvents::None)
+                                .animation(
+                                    KeyframeAnimation::new(Keyframes::Ping)
+                                        .duration(dur)
+                                        .easing(PULSE_EASE)
+                                        .frame_rate(INDICATOR_FPS),
+                                ),
+                        ))
+                        .child(
+                            dot(d, col, 1.0)
+                                .bind_scale(&scale)
+                                .bind_opacity(&opacity),
+                        )
+                        .into_element()
+                    }
+                    AgentAnim::Ripple => {
+                        let d = (size * 0.46).max(2.0);
+                        let ring = (size * 0.8).max(3.0);
+                        let stroke_r = (size * 0.16).max(1.1);
+                        let period = scaled_ms(mode, RIPPLE_MS);
+                        let make_ring = |delay: f32| {
+                            let mut r = view()
+                                .w(px(ring))
+                                .h(px(ring))
+                                .rounded_full()
+                                .border(px(stroke_r))
+                                .border_color(with_alpha(col, 0.55))
+                                .pointer_events(PointerEvents::None);
+                            if animate {
+                                r = r.animation(
+                                    KeyframeAnimation::new(Keyframes::Ping)
+                                        .duration(period)
+                                        .delay(delay)
+                                        .easing(PULSE_EASE)
+                                        .frame_rate(INDICATOR_FPS),
+                                );
+                            }
+                            r
+                        };
+                        root.child(centered_overlay(make_ring(0.0)))
+                            .child(centered_overlay(make_ring(period * 0.5)))
+                            .child({
+                                let mut core = dot(d, col, 1.0);
+                                if animate {
+                                    core = core.animation(
+                                        KeyframeAnimation::new(Keyframes::Pulse)
+                                            .duration(scaled_ms(mode, PULSE_MS))
+                                            .easing(PULSE_EASE)
+                                            .frame_rate(INDICATOR_FPS),
+                                    );
+                                }
+                                core
+                            })
+                            .into_element()
+                    }
+                    AgentAnim::Turbo => {
+                        let stroke_t = (size * 0.17).max(1.15);
+                        let inner = cell * 0.68;
+                        let mut outer = view()
+                            .w(px(cell))
+                            .h(px(cell))
+                            .rounded_full()
+                            .pointer_events(PointerEvents::None)
+                            .border(px(stroke_t))
+                            .border_color(with_alpha(col, 0.12))
+                            .border_t_color(col)
+                            .border_r_color(col);
+                        if animate {
+                            outer = outer.animation(
+                                KeyframeAnimation::new(Keyframes::Spin)
+                                    .duration(scaled_ms(mode, TURBO_OUTER_MS))
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        let mut inner_ring = view()
+                            .w(px(inner))
+                            .h(px(inner))
+                            .rounded_full()
+                            .pointer_events(PointerEvents::None)
+                            .border(px(stroke_t * 0.9))
+                            .border_color(with_alpha(col, 0.10))
+                            .border_b_color(col)
+                            .border_l_color(col)
+                            .scale_x(-1.0);
+                        if animate {
+                            inner_ring = inner_ring.animation(
+                                KeyframeAnimation::new(Keyframes::Spin)
+                                    .duration(scaled_ms(mode, TURBO_INNER_MS))
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        let mut core = dot((size * 0.36).max(2.0), col, 1.0);
+                        if animate {
+                            core = core.animation(
+                                KeyframeAnimation::new(Keyframes::Pulse)
+                                    .duration(scaled_ms(mode, PULSE_MS))
+                                    .easing(PULSE_EASE)
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        root.child(centered_overlay(outer))
+                            .child(centered_overlay(inner_ring))
+                            .child(centered_overlay(core))
+                            .into_element()
+                    }
+                    AgentAnim::Scan => {
+                        let stroke_s = (size * 0.17).max(1.15);
+                        let mut ring = view()
+                            .w(px(cell))
+                            .h(px(cell))
+                            .rounded_full()
+                            .pointer_events(PointerEvents::None)
+                            .border(px(stroke_s))
+                            .border_color(with_alpha(col, 0.12))
+                            .border_t_color(col)
+                            .border_r_color(with_alpha(col, 0.35));
+                        if animate {
+                            ring = ring.animation(
+                                KeyframeAnimation::new(Keyframes::Spin)
+                                    .duration(scaled_ms(mode, SCAN_MS))
+                                    .easing(SCAN_EASE)
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        let mut core = dot((size * 0.4).max(2.0), col, 1.0);
+                        if animate {
+                            core = core.animation(
+                                KeyframeAnimation::new(Keyframes::Pulse)
+                                    .duration(scaled_ms(mode, PULSE_MS * 0.8))
+                                    .easing(PULSE_EASE)
+                                    .frame_rate(INDICATOR_FPS),
+                            );
+                        }
+                        root.child(centered_overlay(ring))
+                            .child(centered_overlay(core))
+                            .into_element()
                     }
                 }
             }

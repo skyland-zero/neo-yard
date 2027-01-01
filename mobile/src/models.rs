@@ -122,6 +122,46 @@ pub enum AgentAnim {
     Arc,
     Dots,
     Pulse,
+    Halo,
+    Orbit,
+    Liquid,
+    Chase,
+    Beat,
+    Ripple,
+    Turbo,
+    Scan,
+}
+
+impl AgentAnim {
+    pub const ALL: [Self; 11] = [
+        Self::Arc,
+        Self::Orbit,
+        Self::Halo,
+        Self::Liquid,
+        Self::Chase,
+        Self::Beat,
+        Self::Ripple,
+        Self::Turbo,
+        Self::Scan,
+        Self::Dots,
+        Self::Pulse,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Arc => "弧线",
+            Self::Orbit => "流光",
+            Self::Halo => "光晕",
+            Self::Liquid => "液态",
+            Self::Chase => "追逐",
+            Self::Beat => "心跳",
+            Self::Ripple => "涟漪",
+            Self::Turbo => "涡轮",
+            Self::Scan => "扫描",
+            Self::Dots => "三点",
+            Self::Pulse => "呼吸",
+        }
+    }
 }
 
 /// Single source of truth for what the session UI should show: connection /
@@ -963,6 +1003,16 @@ pub struct AgentSession {
     pub terminal: Vec<TermLine>,
     pub turn: u32,
     pub seen_turn: u32,
+    /// Shared active-session lamport clock parsed from `neo-yard.active`.
+    #[serde(default)]
+    pub active_seq: u64,
+    #[serde(default)]
+    pub active_client: String,
+    /// True when this terminal is an explicitly open desktop/mobile Tab
+    /// (`neo-yard.tab = "1"`). Only these stay in the active Inbox/session
+    /// strip; other live sessions go to the archive section.
+    #[serde(default)]
+    pub is_synced_tab: bool,
     /// Origin fields. Demo preview sessions leave these empty / `is_live = false`.
     pub machine_id: Option<String>,
     pub terminal_address: Option<String>,
@@ -1019,6 +1069,9 @@ impl AgentSession {
             terminal: Vec::new(),
             turn: self.turn,
             seen_turn: self.seen_turn,
+            active_seq: self.active_seq,
+            active_client: self.active_client.clone(),
+            is_synced_tab: self.is_synced_tab,
             machine_id: self.machine_id.clone(),
             terminal_address: self.terminal_address.clone(),
             is_live: self.is_live,
@@ -1082,7 +1135,9 @@ pub fn project_tabs_for_session(
             } else {
                 !a.is_live && a.machine_name == active.machine_name
             };
-            same_host && project_group_key(a).as_deref() == Some(active_key.as_str())
+            same_host
+                && a.is_synced_tab
+                && project_group_key(a).as_deref() == Some(active_key.as_str())
         })
         .map(AgentSession::runtime_clone)
         .collect();
@@ -1239,11 +1294,12 @@ pub fn sort_agent_sessions(mut list: Vec<AgentSession>) -> Vec<AgentSession> {
 }
 
 pub fn is_archived_session(session: &AgentSession, now_ms: u64) -> bool {
-    now_ms.saturating_sub(session.last_activity_ms) > SESSION_ARCHIVE_AFTER_MS
+    !session.is_synced_tab
+        || now_ms.saturating_sub(session.last_activity_ms) > SESSION_ARCHIVE_AFTER_MS
 }
 
-/// Split sessions into the recent list and the >7-day archive, both sorted
-/// newest-activity first.
+/// Split sessions into the active synced-tab list and the archive (non-tab
+/// sessions plus synced tabs inactive for >7 days), both sorted newest first.
 pub fn split_sessions_active_archived(
     list: Vec<AgentSession>,
     now_ms: u64,
@@ -1458,6 +1514,9 @@ pub fn initial_agents() -> Vec<AgentSession> {
             ],
             turn: 5,
             seen_turn: 4,
+            active_seq: 0,
+            active_client: String::new(),
+            is_synced_tab: true,
             machine_id: None,
             terminal_address: None,
             is_live: false,
@@ -1519,6 +1578,9 @@ pub fn initial_agents() -> Vec<AgentSession> {
             ],
             turn: 3,
             seen_turn: 2,
+            active_seq: 0,
+            active_client: String::new(),
+            is_synced_tab: true,
             machine_id: None,
             terminal_address: None,
             is_live: false,
@@ -1582,6 +1644,9 @@ pub fn initial_agents() -> Vec<AgentSession> {
             ],
             turn: 2,
             seen_turn: 2,
+            active_seq: 0,
+            active_client: String::new(),
+            is_synced_tab: true,
             machine_id: None,
             terminal_address: None,
             is_live: false,
@@ -1639,6 +1704,9 @@ pub fn initial_agents() -> Vec<AgentSession> {
             ],
             turn: 1,
             seen_turn: 1,
+            active_seq: 0,
+            active_client: String::new(),
+            is_synced_tab: true,
             machine_id: None,
             terminal_address: None,
             is_live: false,
@@ -1682,6 +1750,9 @@ pub fn initial_agents() -> Vec<AgentSession> {
             ],
             turn: 0,
             seen_turn: 0,
+            active_seq: 0,
+            active_client: String::new(),
+            is_synced_tab: true,
             machine_id: None,
             terminal_address: None,
             is_live: false,
@@ -1925,6 +1996,25 @@ mod tests {
         assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "/").iter().any(|s| s.command == "/compact"));
         assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "/").iter().any(|s| s.command == "/model"));
         assert!(AgentCliKind::Antigravity.compact_command().is_none());
+    }
+
+    #[test]
+    fn synced_tabs_drive_quick_strip_and_other_sessions_archive() {
+        let mut list = initial_agents();
+        // a1/a3/a5 are synced neo-yard tabs; a2/a4 are other synced tabs.
+        list[0].created_at_ms = 200;
+        list[2].created_at_ms = 100;
+        list[4].created_at_ms = 300;
+        list[1].is_synced_tab = false;
+        list[4].is_synced_tab = false;
+        list[4].last_activity_ms = now_epoch_ms();
+        let tabs = project_tabs_for_session(&list, &list[0]);
+        let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a3", "a1"]);
+        let now = now_epoch_ms();
+        assert!(is_archived_session(&list[1], now));
+        assert!(is_archived_session(&list[4], now));
+        assert!(!is_archived_session(&list[0], now));
     }
 
     #[test]

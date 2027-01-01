@@ -272,7 +272,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     .gap(px(6.0))
                     .child(action_pill(
                         state,
-                        "改名",
+                        "编辑",
                         PillTone::Neutral,
                         true,
                         false,
@@ -438,7 +438,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     .gap(px(6.0))
                     .child(action_pill(
                         state,
-                        "改名",
+                        "编辑",
                         PillTone::Neutral,
                         true,
                         false,
@@ -508,7 +508,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
             actions = actions
                 .child(action_pill(
                     state,
-                    "改名",
+                    "编辑",
                     PillTone::Neutral,
                     true,
                     false,

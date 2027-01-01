@@ -71,6 +71,7 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     });
 
     let st_press = state.clone();
+    let st_long = state.clone();
     let st_style = state.clone();
     let st_title = state.clone();
     let st_machine = state.clone();
@@ -86,6 +87,7 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     let selected_closure2 = selected_closure.clone();
     let selected_closure3 = selected_closure.clone();
 
+    let id_long = id.clone();
     let card = view()
         .role(AccessibilityRole::Button)
         .px(px(12.0))
@@ -98,6 +100,10 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
             st_press.open_agent(&id, crate::models::PanelMode::Chat);
             st_press.drawer_open.set(false);
         })
+        .on_long_press(move || {
+            st_long.open_tab_actions(&id_long);
+        })
+        .long_press_delay(360.0)
         .style_with(move |s| {
             let p = st_style.palette.get();
             let on = selected_closure();
@@ -160,8 +166,9 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
                     text(title)
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(13.0))
-                        .number_of_lines(1)
+                        .truncate()
                         .text_color(move || st_title.palette.get().foreground),
                 )
                 .child(
@@ -174,7 +181,7 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
         .child(
             text(summary)
                 .text_size(px(11.5))
-                .number_of_lines(1)
+                .truncate()
                 .text_color(move || {
                     let p = st_summary.palette.get();
                     match status {
@@ -468,7 +475,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                             .child(action_pill(
                                 &st_list,
                                 format!(
-                                    "更多 · {} 个已归档（超过 7 天）",
+                                    "归档 · {} 个会话",
                                     archived.len()
                                 ),
                                 PillTone::Neutral,

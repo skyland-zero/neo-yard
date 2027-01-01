@@ -161,6 +161,60 @@ pub enum AgentAnim {
     Dots,
     /// Fast breathing pulse.
     Pulse,
+    /// Soft breathing dot with an expanding halo.
+    Halo,
+    /// Fast orbiting arc with a pulsing center dot.
+    Orbit,
+    /// Two liquid dots that merge and separate.
+    Liquid,
+    /// Two fast chasing dots orbiting the center.
+    Chase,
+    /// High-frequency double-beat pulse.
+    Beat,
+    /// Radar-style expanding ripple rings.
+    Ripple,
+    /// Two counter-rotating arcs forming a turbo.
+    Turbo,
+    /// Fast scanning arc sweep.
+    Scan,
+}
+
+impl AgentAnim {
+    pub const ALL: [Self; 11] = [
+        Self::Arc,
+        Self::Orbit,
+        Self::Halo,
+        Self::Liquid,
+        Self::Chase,
+        Self::Beat,
+        Self::Ripple,
+        Self::Turbo,
+        Self::Scan,
+        Self::Dots,
+        Self::Pulse,
+    ];
+
+    pub fn next(self) -> Self {
+        let all = Self::ALL;
+        let idx = all.iter().position(|item| *item == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Arc => "settings.agentAnimArc",
+            Self::Dots => "settings.agentAnimDots",
+            Self::Pulse => "settings.agentAnimPulse",
+            Self::Halo => "settings.agentAnimHalo",
+            Self::Orbit => "settings.agentAnimOrbit",
+            Self::Liquid => "settings.agentAnimLiquid",
+            Self::Chase => "settings.agentAnimChase",
+            Self::Beat => "settings.agentAnimBeat",
+            Self::Ripple => "settings.agentAnimRipple",
+            Self::Turbo => "settings.agentAnimTurbo",
+            Self::Scan => "settings.agentAnimScan",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

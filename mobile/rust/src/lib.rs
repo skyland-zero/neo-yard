@@ -443,6 +443,21 @@ impl MobileCore {
         }
     }
 
+    /// Resolve the herdr-app space id for a project on `host_id` (reusing an
+    /// existing herdr-app space, or a deterministic fallback id).
+    pub fn herdr_space_id(&self, host_id: Option<&str>, folder: &str, name: &str) -> String {
+        let fallback_host = host_id.unwrap_or("local");
+        let Ok(id) = self.resolve_host_id(host_id) else {
+            return yard_core::tab_sync::stable_herdr_space_id(fallback_host, folder, name);
+        };
+        match self.hc_client_for(Some(&id)) {
+            Ok(client) => client
+                .inner()
+                .herdr_app_space_id(None, folder, name, fallback_host),
+            Err(_) => yard_core::tab_sync::stable_herdr_space_id(fallback_host, folder, name),
+        }
+    }
+
     /// Attach (or reuse) the `hc connect` client for a connected host.
     ///
     /// A cached client whose framed connection or SSH channel has closed is

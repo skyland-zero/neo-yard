@@ -100,6 +100,17 @@ pub struct ToolDetailItem {
     pub tab: ToolDetailTab,
 }
 
+/// Shared active-session synchronization state (desktop / mobile / herdr-app).
+#[derive(Default)]
+pub struct ActiveSyncState {
+    /// Local write waiting for the herdr-core label event echo.
+    pub pending: Option<(String, yard_core::tab_sync::ActiveStamp, Instant)>,
+    /// Last remote active stamp we already reconciled.
+    pub last_remote: Option<(String, yard_core::tab_sync::ActiveStamp)>,
+    /// True while `open_agent` is being driven by a remote active change.
+    pub suppress_publish: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub active_tab: Signal<MobileTab>,
@@ -114,6 +125,8 @@ pub struct AppState {
     pub machines: Signal<Vec<Machine>>,
     pub agents: Signal<Vec<AgentSession>>,
     pub active_agent_id: Signal<String>,
+    /// Shared active-session sync state across clients.
+    pub active_sync: Rc<RefCell<ActiveSyncState>>,
 
     pub changed_files: Signal<Vec<ChangedFile>>,
     pub active_diff_file_id: Signal<String>,
@@ -156,6 +169,9 @@ pub struct AppState {
     pub rename_host_open: Signal<bool>,
     pub rename_host_id: Signal<String>,
     pub rename_host_name: Signal<String>,
+    pub rename_host_host: Signal<String>,
+    pub rename_host_port: Signal<String>,
+    pub rename_host_user: Signal<String>,
     pub tab_action_open: Signal<bool>,
     pub tab_action_agent_id: Signal<String>,
     pub tab_action_title: Signal<String>,
@@ -164,6 +180,8 @@ pub struct AppState {
     pub new_session_cwd: Signal<String>,
     pub new_session_project: Signal<Option<yard_core::tab_sync::TabProjectMeta>>,
     pub agent_dock_h: Signal<f32>,
+    /// Incremented whenever the active chat view should scroll to the newest message (e.g. on send).
+    pub chat_scroll_to_end_seq: Signal<u64>,
     /// Whether the New Session sheet is showing its remote directory picker.
     pub new_session_dir_picker_open: Signal<bool>,
     pub detected_agents_by_host:
@@ -1447,6 +1465,7 @@ impl AppState {
             machines,
             agents,
             active_agent_id,
+            active_sync: Rc::new(RefCell::new(ActiveSyncState::default())),
             changed_files,
             active_diff_file_id,
             thought_overrides: signal(HashMap::new()),
@@ -1473,6 +1492,9 @@ impl AppState {
             rename_host_open: signal(false),
             rename_host_id: signal(String::new()),
             rename_host_name: signal(String::new()),
+            rename_host_host: signal(String::new()),
+            rename_host_port: signal("22".to_owned()),
+            rename_host_user: signal("root".to_owned()),
             tab_action_open: signal(false),
             tab_action_agent_id: signal(String::new()),
             tab_action_title: signal(String::new()),
@@ -1481,6 +1503,7 @@ impl AppState {
             new_session_cwd: signal(String::new()),
             new_session_project: signal(None),
             agent_dock_h: signal(88.0),
+            chat_scroll_to_end_seq: signal(0),
             new_session_dir_picker_open: signal(false),
             detected_agents_by_host: signal(HashMap::new()),
             agents_probing_host: signal(None),
@@ -2089,6 +2112,7 @@ impl AppState {
                         .insert(host_id.to_owned(), Instant::now());
                     self.mark_cache_dirty();
                     self.dispatch_queued_prompts(host_id);
+                    self.reconcile_shared_active();
                 } else {
                     self.last_sync
                         .borrow_mut()
@@ -3212,10 +3236,181 @@ impl AppState {
             if mode == PanelMode::Terminal {
                 self.request_terminal_sync();
             }
+            self.publish_shared_active(id);
         } else {
             self.stop_live_poll();
             self.stop_transcript_watch();
         }
+    }
+
+    /// Pick the live session carrying the highest shared `neo-yard.active` stamp.
+    fn shared_active_candidate(
+        &self,
+    ) -> Option<(String, String, yard_core::tab_sync::ActiveStamp)> {
+        let list = self.agents.with_untracked(|agents| {
+            agents
+                .iter()
+                .filter(|a| a.is_live && !a.stale && a.active_seq > 0)
+                .filter_map(|a| {
+                    let address = a
+                        .terminal_address
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some((
+                        a.id.clone(),
+                        address.to_owned(),
+                        yard_core::tab_sync::ActiveStamp::new(a.active_seq, a.active_client.clone()),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        });
+        list.into_iter().max_by(|a, b| {
+            (
+                a.2.seq,
+                a.2.client.as_str(),
+                a.1.as_str(),
+                a.0.as_str(),
+            )
+                .cmp(&(
+                    b.2.seq,
+                    b.2.client.as_str(),
+                    b.1.as_str(),
+                    b.0.as_str(),
+                ))
+        })
+    }
+
+    /// Publish a local session switch to herdr-core (`neo-yard.active`).
+    fn publish_shared_active(&self, agent_id: &str) {
+        if self.active_sync.borrow().suppress_publish {
+            return;
+        }
+        let Some(agent) = self.agents.with_untracked(|list| {
+            list.iter()
+                .find(|a| a.id == agent_id)
+                .map(AgentSession::runtime_clone)
+        }) else {
+            return;
+        };
+        if !agent.is_live || agent.stale {
+            return;
+        }
+        let Some((host_id, address)) = live_target(&agent) else {
+            return;
+        };
+        let Some(core) = core_io::core() else {
+            return;
+        };
+        let max_seq = self.agents.with_untracked(|list| {
+            list.iter().map(|a| a.active_seq).max().unwrap_or(0)
+        });
+        let pending_seq = self
+            .active_sync
+            .borrow()
+            .pending
+            .as_ref()
+            .map(|(_, stamp, _)| stamp.seq)
+            .unwrap_or(0);
+        let seq = max_seq.max(pending_seq).saturating_add(1);
+        let stamp = yard_core::tab_sync::ActiveStamp::new(
+            seq,
+            yard_core::tab_sync::ACTIVE_CLIENT_MOBILE,
+        );
+        self.active_sync.borrow_mut().pending =
+            Some((address.clone(), stamp.clone(), Instant::now()));
+        let active_client = stamp.client.clone();
+        self.agents.update(|list| {
+            for a in list.iter_mut() {
+                if a.id == agent_id {
+                    a.active_seq = seq;
+                    a.active_client = active_client.clone();
+                }
+            }
+        });
+        let host_work = host_id;
+        let addr_work = address.clone();
+        let stamp_value = stamp.encode();
+        let st = self.clone();
+        self.spawn_app(async move {
+            let res = blocking(move || -> Result<(), String> {
+                let client = core.hc_client_for(Some(&host_work))?;
+                client.set_label(
+                    &addr_work,
+                    yard_core::tab_sync::ACTIVE_LABEL,
+                    &stamp_value,
+                )?;
+                Ok(())
+            })
+            .await;
+            if !matches!(res, Ok(Ok(()))) {
+                let mut sync = st.active_sync.borrow_mut();
+                if sync
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(a, s, _)| a == &address && s == &stamp)
+                {
+                    sync.pending = None;
+                }
+            }
+        });
+    }
+
+    /// Follow a newer shared active session from another client (desktop or
+    /// herdr-app) when the phone's session panel is visible.
+    fn reconcile_shared_active(&self) {
+        let Some((agent_id, address, stamp)) = self.shared_active_candidate() else {
+            return;
+        };
+        {
+            let mut sync = self.active_sync.borrow_mut();
+            if let Some((pending_addr, pending_stamp, at)) = sync.pending.clone() {
+                let candidate_rank = (stamp.seq, stamp.client.as_str());
+                let pending_rank = (pending_stamp.seq, pending_stamp.client.as_str());
+                if pending_addr == address && candidate_rank >= pending_rank {
+                    sync.pending = None;
+                    sync.last_remote = Some((address.clone(), stamp.clone()));
+                    return;
+                }
+                if candidate_rank > pending_rank {
+                    // Another client's newer write won the race.
+                    sync.pending = None;
+                } else if at.elapsed() < Duration::from_secs(8) {
+                    return;
+                } else {
+                    sync.pending = None;
+                }
+            }
+            if !self.agent_panel_active() {
+                return;
+            }
+            if sync
+                .last_remote
+                .as_ref()
+                .is_some_and(|(a, s)| a == &address && s == &stamp)
+            {
+                return;
+            }
+            if let Some((_, prev)) = &sync.last_remote {
+                let prev_rank = (prev.seq, prev.client.as_str());
+                let candidate_rank = (stamp.seq, stamp.client.as_str());
+                if candidate_rank <= prev_rank {
+                    // Ignore fallback to an older label after the newer session closed.
+                    sync.last_remote = Some((address.clone(), stamp.clone()));
+                    return;
+                }
+            }
+            sync.last_remote = Some((address.clone(), stamp.clone()));
+        }
+        if self.active_agent_id.get_untracked() == agent_id
+            && self.active_tab.get_untracked() == MobileTab::Agent
+        {
+            return;
+        }
+        let mode = self.panel_mode.get_untracked();
+        self.active_sync.borrow_mut().suppress_publish = true;
+        self.open_agent(&agent_id, mode);
+        self.active_sync.borrow_mut().suppress_publish = false;
     }
 
     pub fn exit_agent(&self) {
@@ -4596,6 +4791,9 @@ impl AppState {
         if clear_draft {
             self.clear_compose_draft_for(&target_id);
         }
+        if self.active_agent_id.get_untracked() == target_id {
+            self.chat_scroll_to_end_seq.update(|n| *n = n.wrapping_add(1));
+        }
 
         if let Some((host_id, address)) = live_target(&target) {
             let Some(core) = core_io::core() else {
@@ -5234,11 +5432,14 @@ impl AppState {
         };
         self.rename_host_id.set(m.id);
         self.rename_host_name.set(m.name);
+        self.rename_host_host.set(m.host);
+        self.rename_host_port.set(m.port.to_string());
+        self.rename_host_user.set(m.user);
         self.rename_host_open.set(true);
     }
 
-    /// Persists the edited host display name to `hosts.json` and refreshes
-    /// in-memory machine / agent labels. Empty input restores the default name.
+    /// Persists edited host info (name, SSH host, port, user) to `hosts.json`.
+    /// Changing the endpoint drops the old connection/sessions and reconnects.
     pub fn save_host_rename(&self) {
         let id = self.rename_host_id.get_untracked();
         if id.trim().is_empty() {
@@ -5254,32 +5455,112 @@ impl AppState {
             self.rename_host_open.set(false);
             return;
         };
-        let raw = self.rename_host_name.get_untracked();
-        let trimmed = raw.trim();
-        let new_name = if trimmed.is_empty() {
-            default_host_name(&m.host)
-        } else {
-            trimmed.to_owned()
+        let raw_name = self.rename_host_name.get_untracked();
+        let raw_host = self.rename_host_host.get_untracked();
+        let raw_port = self.rename_host_port.get_untracked();
+        let raw_user = self.rename_host_user.get_untracked();
+        let host = raw_host.trim().to_owned();
+        if host.is_empty() || host.chars().any(char::is_whitespace) {
+            self.show_toast("请输入有效的 SSH 地址");
+            return;
+        }
+        let port = match raw_port.trim() {
+            "" => 22,
+            value => match value.parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => {
+                    self.show_toast("端口必须是 1 到 65535 的整数");
+                    return;
+                }
+            },
         };
-        if new_name.is_empty() || new_name == m.name {
+        let user = {
+            let trimmed = raw_user.trim();
+            if trimmed.is_empty() {
+                "root".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let trimmed_name = raw_name.trim();
+        let new_name = if trimmed_name.is_empty() {
+            default_host_name(&host)
+        } else {
+            trimmed_name.to_owned()
+        };
+        let endpoint_changed = host != m.host || port != m.port || user != m.user;
+        let name_changed = new_name != m.name;
+        if !endpoint_changed && !name_changed {
             self.rename_host_open.set(false);
             return;
         }
         let old_name = m.name.clone();
+        let host_port_changed = host != m.host || port != m.port;
+        let fingerprint = if host_port_changed {
+            String::new()
+        } else {
+            m.fingerprint.clone()
+        };
+
         if self.core_status.core_available
             && let Some(core) = core_io::core()
             && let Some(mut cfg) = core.hosts().get(&id)
         {
             cfg.name = new_name.clone();
+            cfg.host = host.clone();
+            cfg.port = port;
+            cfg.user = user.clone();
+            if host_port_changed {
+                cfg.fingerprint.clear();
+            }
             if let Err(err) = core.hosts().update(cfg) {
-                self.show_toast(format!("保存主机名称失败：{err}"));
+                self.show_toast(format!("保存主机信息失败：{err}"));
                 return;
             }
         }
+
+        let can_reconnect = endpoint_changed
+            && m.saved
+            && self.core_status.core_available;
+        if endpoint_changed {
+            self.bump_host_epoch(&id);
+            self.event_versions.borrow_mut().remove(&id);
+            self.event_loss_handled.borrow_mut().remove(&id);
+            self.event_retry_at.borrow_mut().remove(&id);
+            self.event_attach_attempts.borrow_mut().remove(&id);
+            self.auto_paused.borrow_mut().remove(&id);
+            self.remove_live_sessions_for_host(&id);
+            if !can_reconnect
+                && let Some(core) = core_io::core()
+            {
+                let id_bg = id.clone();
+                if self.runtime_available {
+                    self.spawn_app(async move {
+                        let _ = blocking(move || core.disconnect_host(Some(&id_bg))).await;
+                    });
+                } else {
+                    let _ = core.disconnect_host(Some(&id_bg));
+                }
+            }
+        }
+
         self.machines.update(|list| {
             for m in list.iter_mut() {
                 if m.id == id {
                     m.name = new_name.clone();
+                    m.host = host.clone();
+                    m.port = port;
+                    m.user = user.clone();
+                    if endpoint_changed {
+                        m.online = false;
+                        m.connecting = false;
+                        m.active_agents = 0;
+                        m.latency_ms = None;
+                        m.tofu_mismatch = None;
+                        m.fingerprint = fingerprint.clone();
+                        m.last_error = Some("主机信息已修改".to_owned());
+                        m.last_seen = "已修改".to_owned();
+                    }
                 }
             }
         });
@@ -5290,8 +5571,16 @@ impl AppState {
                 }
             }
         });
+        self.mark_cache_dirty();
         self.rename_host_open.set(false);
-        self.show_toast(format!("已保存主机名称：{new_name}"));
+        if can_reconnect {
+            self.show_toast(format!("已保存主机信息，正在重连 {new_name}…"));
+            self.connect_and_sync_host(&id);
+        } else if endpoint_changed {
+            self.show_toast(format!("已保存主机信息：{new_name}"));
+        } else {
+            self.show_toast(format!("已保存主机信息：{new_name}"));
+        }
     }
 
     pub fn delete_host(&self, id: &str) {
@@ -5938,6 +6227,7 @@ impl AppState {
             self.terminal_status
                 .set(TerminalStatus::Ended("ended".to_owned()));
         }
+        self.reconcile_shared_active();
     }
 
     fn poll_event_streams(&self) {
@@ -6316,6 +6606,7 @@ impl AppState {
                     st.mark_cache_dirty();
                     st.dispatch_queued_prompts(&host_for_apply);
                     st.start_event_stream(&host_for_apply, epoch);
+                    st.reconcile_shared_active();
                     if announce {
                         st.show_toast(format!(
                             "已刷新 {name_for_apply} · {count} 个会话"
@@ -6363,6 +6654,22 @@ impl AppState {
         }
         let mode = self.panel_mode.get_untracked();
         self.open_agent(id, mode);
+    }
+
+    /// Copy a live session's herdr-core terminal address to the clipboard.
+    pub fn copy_agent_address(&self, id: &str) {
+        let Some(agent) = self
+            .agents
+            .with_untracked(|list| list.iter().find(|a| a.id == id).map(AgentSession::runtime_clone))
+        else {
+            return;
+        };
+        let Some((_, address)) = live_target(&agent) else {
+            self.show_toast("当前会话没有终端地址");
+            return;
+        };
+        let _ = set_clipboard_text(address);
+        self.show_toast("已复制会话地址");
     }
 
     /// Open the Tab Actions sheet (rename / detach / close+kill) for `id`.
@@ -6530,10 +6837,12 @@ impl AppState {
         let host_for_sync = host_id.clone();
         let work = move || -> Result<(), String> {
             let client = core.hc_client_for(Some(&host_id))?;
-            let label_res = client.set_label(
+            let label_res = client.label(
                 &address,
-                yard_core::tab_sync::TAB_LABEL,
-                yard_core::tab_sync::TAB_CLOSED,
+                serde_json::json!({
+                    yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_CLOSED,
+                    yard_core::tab_sync::ACTIVE_LABEL: "",
+                }),
             );
             if kill_process {
                 client.kill(&address)?;
@@ -6863,7 +7172,13 @@ impl AppState {
                 raw_argv
             };
             let labels = match project_meta {
-                Some(meta) => meta.build_labels("mobile", None, name_spec.as_deref(), false),
+                Some(meta) => {
+                    let space = core.herdr_space_id(Some(&host_work), &meta.cwd, &meta.name);
+                    yard_core::tab_sync::with_herdr_space_label(
+                        meta.build_labels("mobile", None, name_spec.as_deref(), false),
+                        &space,
+                    )
+                }
                 None => serde_json::json!({
                     yard_core::tab_sync::TAB_LABEL: yard_core::tab_sync::TAB_OPEN,
                     yard_core::tab_sync::SOURCE_LABEL: "mobile",
@@ -7208,6 +7523,125 @@ mod tests {
                 .find(|m| m.id == id)
                 .unwrap();
             assert_eq!(restored.name, default_host_name(&machine.host));
+        });
+    }
+
+    #[test]
+    fn tab_actions_open_prefills_and_renames_demo_tab() {
+        with_state(|s| {
+            let id = s.agents.get_untracked()[0].id.clone();
+            s.open_tab_actions(&id);
+            assert!(s.tab_action_open.get_untracked());
+            assert_eq!(s.tab_action_agent_id.get_untracked(), id);
+            s.tab_action_title.set("我的标签".to_owned());
+            s.save_tab_rename();
+            assert!(!s.tab_action_open.get_untracked());
+            let renamed = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap();
+            assert_eq!(renamed.custom_tab_title.as_deref(), Some("我的标签"));
+            assert_eq!(renamed.title, "我的标签");
+        });
+    }
+
+    #[test]
+    fn edit_host_updates_endpoint_and_validates_port() {
+        with_state(|s| {
+            let machine = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.id == "workpc")
+                .expect("workpc");
+            s.open_rename_host(&machine.id);
+            assert_eq!(s.rename_host_host.get_untracked(), machine.host);
+            assert_eq!(s.rename_host_port.get_untracked(), machine.port.to_string());
+            assert_eq!(s.rename_host_user.get_untracked(), machine.user);
+
+            s.rename_host_name.set("新开发机".to_owned());
+            s.rename_host_host.set("new.example.com".to_owned());
+            s.rename_host_port.set("2222".to_owned());
+            s.rename_host_user.set("alice".to_owned());
+            s.save_host_rename();
+            assert!(!s.rename_host_open.get_untracked());
+            let updated = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.id == "workpc")
+                .unwrap();
+            assert_eq!(updated.name, "新开发机");
+            assert_eq!(updated.host, "new.example.com");
+            assert_eq!(updated.port, 2222);
+            assert_eq!(updated.user, "alice");
+
+            s.open_rename_host(&machine.id);
+            s.rename_host_port.set("0".to_owned());
+            s.save_host_rename();
+            assert!(s.rename_host_open.get_untracked());
+            let unchanged = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.id == "workpc")
+                .unwrap();
+            assert_eq!(unchanged.port, 2222);
+            s.rename_host_open.set(false);
+        });
+    }
+
+    #[test]
+    fn shared_active_candidate_uses_highest_stamp_and_ignores_demos() {
+        with_state(|s| {
+            let mut a = s.agents.get_untracked().into_iter().next().unwrap();
+            a.id = "live:a".into();
+            a.is_live = true;
+            a.machine_id = Some("h1".into());
+            a.terminal_address = Some("t1".into());
+            a.active_seq = 3;
+            a.active_client = "desktop".into();
+            let mut b = a.clone();
+            b.id = "live:b".into();
+            b.terminal_address = Some("t2".into());
+            b.active_seq = 7;
+            b.active_client = "mobile".into();
+            let mut demo = a.clone();
+            demo.id = "demo".into();
+            demo.is_live = false;
+            demo.active_seq = 99;
+            s.agents.set(vec![a, b, demo]);
+            let (id, addr, stamp) = s.shared_active_candidate().unwrap();
+            assert_eq!(id, "live:b");
+            assert_eq!(addr, "t2");
+            assert_eq!(stamp.seq, 7);
+            assert_eq!(stamp.client, "mobile");
+        });
+    }
+
+    #[test]
+    fn shared_active_follows_remote_session_only_when_agent_panel_visible() {
+        with_state(|s| {
+            let mut a = s.agents.get_untracked().into_iter().next().unwrap();
+            a.id = "live:a".into();
+            a.is_live = true;
+            a.machine_id = Some("h1".into());
+            a.terminal_address = Some("t1".into());
+            a.active_seq = 4;
+            a.active_client = "desktop".into();
+            s.agents.set(vec![a]);
+            // Inbox is visible: do not yank the user into the agent panel.
+            s.active_tab.set(MobileTab::Inbox);
+            s.reconcile_shared_active();
+            assert_eq!(s.active_agent_id.get_untracked(), "a1");
+
+            // Agent panel is visible: follow the shared active session.
+            s.active_tab.set(MobileTab::Agent);
+            s.reconcile_shared_active();
+            assert_eq!(s.active_agent_id.get_untracked(), "live:a");
+            assert_eq!(s.active_tab.get_untracked(), MobileTab::Agent);
         });
     }
 

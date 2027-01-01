@@ -402,6 +402,11 @@ pub fn map_hc_terminal_record(
     .max()
     .unwrap_or_else(crate::models::now_epoch_ms);
     let updated_at = format_epoch_age(Some(last_activity_ms));
+    let active = yard_core::tab_sync::active_stamp(record);
+    let is_synced_tab =
+        yard_core::tab_sync::label_raw(record, yard_core::tab_sync::TAB_LABEL)
+            .map(str::trim)
+            == Some(yard_core::tab_sync::TAB_OPEN);
 
     Some(AgentSession {
         id: live_session_id(host_id, &address),
@@ -429,6 +434,9 @@ pub fn map_hc_terminal_record(
         }],
         turn,
         seen_turn: seen_turn_value,
+        active_seq: active.as_ref().map(|stamp| stamp.seq).unwrap_or(0),
+        active_client: active.map(|stamp| stamp.client).unwrap_or_default(),
+        is_synced_tab,
         machine_id: Some(host_id.to_owned()),
         terminal_address: Some(address),
         is_live: true,
@@ -854,7 +862,12 @@ mod tests {
                     "cwd": "/home/u/neo-yard",
                     "pid": 4242,
                     "turn": 5,
-                    "labels": { "herdr.pinned": "1", "herdr.seen": "4" },
+                    "labels": {
+                        "herdr.pinned": "1",
+                        "herdr.seen": "4",
+                        "neo-yard.active": "12:desktop",
+                        "neo-yard.tab": "1"
+                    },
                     "status": {
                         "state": "blocked",
                         "app": "claude-code",
@@ -891,6 +904,9 @@ mod tests {
         assert!(first.pinned);
         assert_eq!(first.seen_turn, 4);
         assert_eq!(first.turn, 5);
+        assert_eq!(first.active_seq, 12);
+        assert_eq!(first.active_client, "desktop");
+        assert!(first.is_synced_tab);
         assert_eq!(first.project_badge, "NY");
         assert_eq!(first.blocked_prompt.as_deref(), Some("Allow git push origin main"));
         assert_eq!(first.progress, Some(0.65));
@@ -904,6 +920,9 @@ mod tests {
         assert_eq!(second.status, AgentStatus::Working);
         assert!(!second.pinned);
         assert_eq!(second.seen_turn, 0);
+        assert_eq!(second.active_seq, 0);
+        assert!(second.active_client.is_empty());
+        assert!(!second.is_synced_tab);
         assert_eq!(second.project_badge, "AG");
         assert!(second.blocked_prompt.is_none());
 

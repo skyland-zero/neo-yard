@@ -243,6 +243,16 @@ pub const AGENT_DOTS_PERIOD_MS: f32 = 780.0;
 pub const AGENT_DOTS_STAGGER_MS: f32 = 130.0;
 pub const AGENT_PULSE_MS: f32 = 700.0;
 pub const AGENT_BLOCKED_PING_MS: f32 = 1100.0;
+pub const AGENT_HALO_MS: f32 = 900.0;
+pub const AGENT_ORBIT_MS: f32 = 620.0;
+pub const AGENT_ORBIT_PULSE_MS: f32 = 520.0;
+pub const AGENT_LIQUID_MS: f32 = 900.0;
+pub const AGENT_CHASE_MS: f32 = 720.0;
+pub const AGENT_BEAT_MS: f32 = 720.0;
+pub const AGENT_RIPPLE_MS: f32 = 1100.0;
+pub const AGENT_TURBO_OUTER_MS: f32 = 650.0;
+pub const AGENT_TURBO_INNER_MS: f32 = 950.0;
+pub const AGENT_SCAN_MS: f32 = 620.0;
 
 /// Wheel scroll distance per reported line (100 px per 3-line notch on Windows,
 /// matching Chromium's `kScrollbarPixelsPerLine` and Argus's scroll feel).
