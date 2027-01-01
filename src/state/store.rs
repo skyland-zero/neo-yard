@@ -3704,44 +3704,56 @@ impl AppState {
         self.expanded_dirs.get().contains(&key)
     }
 
+    fn dir_is_loaded(&self, project_id: &str, path: &str) -> bool {
+        let key = dir_key(path);
+        let Some(proj) = self.project_by_id(project_id) else {
+            return true;
+        };
+        dir_key(&proj.cwd) == key || has_loaded_children(&proj.files, path)
+    }
+
     pub fn set_dir_expanded(&self, path: &str, expanded: bool) {
         let key = dir_key(path);
         if key.is_empty() {
             return;
         }
-        self.expanded_dirs.update(|s| {
-            if expanded {
-                s.insert(key);
-            } else {
+        if !expanded {
+            self.expanded_dirs.update(|s| {
                 s.remove(&key);
-            }
-        });
-    }
-
-    pub fn toggle_dir(&self, path: &str) {
-        self.toggle_dir_with_anim(path, true);
+            });
+            return;
+        }
+        let pid = self.active_project_id.get_untracked();
+        if self.dir_is_loaded(&pid, path) {
+            self.expanded_dirs.update(|s| {
+                s.insert(key);
+            });
+        } else {
+            self.refresh_dir_after_load(&pid, path, Some(key));
+        }
     }
 
     pub fn toggle_dir_scoped(&self, path: &str) {
-        self.toggle_dir_with_anim(path, false);
-    }
-
-    fn toggle_dir_with_anim(&self, path: &str, global_anim: bool) {
         let key = dir_key(path);
-        let mut expanded = self.expanded_dirs.get_untracked();
-        if global_anim {
-            crate::ui::tokens::animate_tree_layout(self.motion_mode.get_untracked());
+        if key.is_empty() {
+            return;
         }
+        let mut expanded = self.expanded_dirs.get_untracked();
         if expanded.contains(&key) {
             expanded.remove(&key);
             self.expanded_dirs.set(expanded);
             return;
         }
-        expanded.insert(key.clone());
-        self.expanded_dirs.set(expanded);
-
         let pid = self.active_project_id.get_untracked();
-        self.refresh_project_dir(&pid, path);
+        if self.dir_is_loaded(&pid, path) {
+            expanded.insert(key);
+            self.expanded_dirs.set(expanded);
+            self.refresh_project_dir(&pid, path);
+        } else {
+            // Lazy-loaded dir: wait for its children so the first open commit
+            // already carries the rows the reveal springs around.
+            self.refresh_dir_after_load(&pid, path, Some(key));
+        }
     }
 
     pub fn hydrate_expanded_dirs(&self, project_id: &str) {
@@ -3878,13 +3890,24 @@ impl AppState {
     }
 
     pub fn refresh_project_dir(&self, project_id: &str, dir_path: &str) {
+        self.refresh_dir_after_load(project_id, dir_path, None);
+    }
+
+    /// Lists `dir_path` and updates the project tree; `expand_key` is added to
+    /// `expanded_dirs` after the children land, so the reveal animates with
+    /// the content already present on the first open.
+    fn refresh_dir_after_load(
+        &self,
+        project_id: &str,
+        dir_path: &str,
+        expand_key: Option<String>,
+    ) {
         let Some(proj) = self.project_by_id(project_id) else {
             return;
         };
         let pid = project_id.to_owned();
         let target_dir = dir_path.to_owned();
         let is_root = dir_key(&target_dir) == dir_key(&proj.cwd);
-        let was_unloaded = !is_root && !has_loaded_children(&proj.files, &target_dir);
         let host_id = proj.host_id.clone();
         let ssh_target = self.ssh_target_for_host(&host_id);
         let st = *self;
@@ -3900,7 +3923,6 @@ impl AppState {
             .await;
             if let Ok(Ok(entries)) = res {
                 let nodes = entries_to_nodes(entries);
-                let _ = was_unloaded;
                 st.projects.update(|list| {
                     if let Some(p) = list.iter_mut().find(|p| p.id == pid) {
                         let gm = git_map_for(&p.git_changes);
@@ -3911,6 +3933,11 @@ impl AppState {
                             set_node_children(&mut p.files, &target_dir, badged);
                         }
                     }
+                });
+            }
+            if let Some(key) = expand_key {
+                st.expanded_dirs.update(|s| {
+                    s.insert(key);
                 });
             }
         });

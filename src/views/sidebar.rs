@@ -1,7 +1,7 @@
 //! Left glass sidebar (single 36px header + Files/Outline, Projects & SSH hosts, Agents, Search, Git)
 //! and optional ultrawide right Agents dock (mirrors `src/workspace/Sidebar.tsx` 1:1).
 
-use nsh_base::input;
+use nsh_base::{collapsible, input};
 use nsh_core::prelude::*;
 
 use crate::native::ports::{rule_bind_label, rule_url, ssh_command_line};
@@ -26,8 +26,8 @@ use crate::ui::sliding_pill::SlidingPillTrack;
 use crate::ui::splitter::splitter;
 use crate::ui::status_dot::status_dot;
 use crate::ui::tokens::{
-    HOVER_MS, TOP_BAR_H, agent_color_name, animate_tree_layout, animate_tree_scoped, black_a,
-    color_alpha, rgba_u8, scaled_ms, slate_a, tok, white_a,
+    HOVER_MS, TOP_BAR_H, agent_color_name, animate_tree_layout, black_a, color_alpha,
+    motion_enabled, rgba_u8, scaled_ms, slate_a, spring_for, tok, white_a,
 };
 use crate::ui::window_controls::window_controls;
 
@@ -233,67 +233,6 @@ fn badge_color(app: AppearanceMode, badge: GitBadge) -> Hsla {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum TreeRowKind {
-    Node(FileNode),
-    CreateInput { parent_dir: String, is_dir: bool },
-    DeleteConfirm(FileNode),
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct TreeListRow {
-    key: String,
-    depth: usize,
-    kind: TreeRowKind,
-}
-
-fn flatten_tree_nodes(
-    nodes: &[FileNode],
-    depth: usize,
-    expanded: &std::collections::HashSet<String>,
-    project_id: &str,
-    create: Option<&TreeCreateState>,
-    confirm_del_id: Option<&str>,
-    out: &mut Vec<TreeListRow>,
-) {
-    for n in nodes {
-        let k = dir_key(&n.path);
-        let mut flat = n.clone();
-        let children_ref = n.children.as_deref();
-        flat.children = None;
-        out.push(TreeListRow {
-            key: format!("n:{k}"),
-            depth,
-            kind: TreeRowKind::Node(flat),
-        });
-        if confirm_del_id.is_some_and(|id| id == n.id) {
-            out.push(TreeListRow {
-                key: format!("d:{k}"),
-                depth,
-                kind: TreeRowKind::DeleteConfirm(n.clone()),
-            });
-        }
-        if n.kind == FileKind::Dir && expanded.contains(&k) {
-            if let Some(c) = create
-                && c.project_id == project_id
-                && dir_key(&c.parent_dir) == k
-            {
-                out.push(TreeListRow {
-                    key: format!("c:{k}"),
-                    depth: depth + 1,
-                    kind: TreeRowKind::CreateInput {
-                        parent_dir: n.path.clone(),
-                        is_dir: c.is_dir,
-                    },
-                });
-            }
-            if let Some(ch) = children_ref {
-                flatten_tree_nodes(ch, depth + 1, expanded, project_id, create, confirm_del_id, out);
-            }
-        }
-    }
-}
-
 fn delete_confirm_row(state: AppState, target: FileNode, depth: usize) -> AnyElement {
     let name = target.name.clone();
     view()
@@ -366,15 +305,365 @@ fn delete_confirm_row(state: AppState, target: FileNode, depth: usize) -> AnyEle
         .into_element()
 }
 
-fn flat_tree_row(
+fn tree_row(state: AppState, node_sig: ReadSignal<FileNode>, depth: usize) -> AnyElement {
+    let initial = node_sig.get_untracked();
+    let hovered = signal(false);
+    let row_el = element_ref();
+    let label_el = element_ref();
+    let is_dir = initial.kind == FileKind::Dir;
+    let node_path = initial.path.clone();
+    let node_id = initial.id.clone();
+    let node_name = initial.name.clone();
+
+    let node_for_rename_check = node_id.clone();
+    let node_for_exp = node_path.clone();
+    let node_for_menu = initial.clone();
+    let node_for_press = node_path.clone();
+    let node_for_hover_enter = node_path.clone();
+    let node_for_hover_leave = node_path.clone();
+    let label_for_hover = node_name.clone();
+    let node_for_rename = initial;
+    let badge_sig = computed(move || node_sig.get().git_badge);
+    let name_sig = computed(move || node_sig.get().name);
+
+    dynamic(move || {
+        if state
+            .tree_rename
+            .get()
+            .is_some_and(|r| r.node.id == node_for_rename_check)
+        {
+            let target = node_for_rename.clone();
+            return inline_tree_input(
+                state,
+                target.name.clone(),
+                if is_dir {
+                    IconName::Folder
+                } else {
+                    IconName::File
+                },
+                depth.min(12),
+                move |v| state.rename_tree_entry(&target, &v),
+                move || state.tree_rename.set(None),
+            )
+            .into_element();
+        }
+
+        let np_exp = node_for_exp.clone();
+        let np_menu = node_for_menu.clone();
+        let np_press = node_for_press.clone();
+        let np_drag = node_for_press.clone();
+        let drag_name = label_for_hover.clone();
+        let np_enter = node_for_hover_enter.clone();
+        let np_leave = node_for_hover_leave.clone();
+        let lbl_hover = label_for_hover.clone();
+        let row_ref = row_el;
+        let lbl_ref = label_el;
+
+        let mut r = view()
+            .element_ref(&row_ref)
+            .role(AccessibilityRole::Button)
+            .h(move || px(state.tree_row_px()))
+            .pr(px(8.0))
+            .pl(px(8.0 + depth.min(12) as f32 * 14.0))
+            .rounded(px(7.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .bg(move || {
+                if hovered.get() {
+                    hover_surface_bg(state.appearance.get(), state.glass_on.get())
+                } else {
+                    black_a(0.0)
+                }
+            })
+            .transition_colors()
+            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                hovered.set(true);
+                let np = np_enter.clone();
+                let lbl = lbl_hover.clone();
+                let dark = state.appearance.get_untracked() == AppearanceMode::Dark;
+                let badge_now = badge_sig.get_untracked();
+                spawn(async move {
+                    if let (Some(rm), Some(lm)) =
+                        (row_ref.measure().await, lbl_ref.measure().await)
+                    {
+                        if !hovered.get_untracked() {
+                            return;
+                        }
+                        let ui = state.ui_font_size.get_untracked();
+                        let font_css =
+                            format!("{ui}px {}", untracked(|| state.ui_font_stack()));
+                        let measured_w = text_metrics(&font_css, &lbl).width.0;
+                        if measured_w > lm.frame.size.width.0 + 1.5 {
+                            state.file_hover.set(Some(FileHoverState {
+                                path: np,
+                                label: lbl,
+                                x: lm.page.x.0 - 6.0,
+                                y: rm.page.y.0,
+                                w: measured_w + 16.0,
+                                h: rm.frame.size.height.0,
+                                bg: if dark {
+                                    "#242a36".to_owned()
+                                } else {
+                                    "#edf1f6".to_owned()
+                                },
+                                pad_right: 10.0,
+                                badge: badge_now,
+                            }));
+                        }
+                    }
+                });
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                hovered.set(false);
+                if state
+                    .file_hover
+                    .get_untracked()
+                    .is_some_and(|h| h.path == np_leave)
+                {
+                    state.file_hover.set(None);
+                }
+            })
+            .on_press_down(move |e: &PressEvent| {
+                let host_id = state
+                    .active_project
+                    .get_untracked()
+                    .map(|p| p.host_id)
+                    .unwrap_or_else(|| "local".to_owned());
+                crate::state::file_drag::begin_file_drag(
+                    np_drag.clone(),
+                    drag_name.clone(),
+                    is_dir,
+                    host_id,
+                    e.page_position.x.0,
+                    e.page_position.y.0,
+                );
+            })
+            .on_press(move || {
+                if crate::state::file_drag::consume_drag_press(&np_press) {
+                    return;
+                }
+                state.file_hover.set(None);
+                if is_dir {
+                    state.toggle_dir_scoped(&np_press);
+                } else {
+                    state.open_file(&np_press, None, None, true);
+                }
+            });
+
+        if is_dir {
+            let np1 = np_exp.clone();
+            r = r.child(
+                view()
+                    .w(px(11.0))
+                    .h(px(11.0))
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .rotate(move || deg(if state.is_dir_expanded(&np1) { 90.0 } else { 0.0 }))
+                    .transition_transform()
+                    .duration(move || scaled_ms(state.motion_mode.get(), 180.0))
+                    .child(icon(
+                        IconName::ChevronRight,
+                        11.0,
+                        state.appearance,
+                        "fg-dim",
+                    )),
+            );
+        } else {
+            r = r.child(view().w(px(11.0)).flex_shrink_0());
+        }
+
+        let np2 = np_exp;
+        let np_icon = np2.clone();
+        r = r
+            .child(dynamic(move || {
+                let exp = state.is_dir_expanded(&np2);
+                if is_dir {
+                    crate::ui::file_icons::folder_type_icon(
+                        np_icon.clone(),
+                        exp,
+                        14.0,
+                        state.appearance,
+                        state.file_icon_style,
+                    )
+                    .into_element()
+                } else {
+                    crate::ui::file_icons::file_type_icon(
+                        np_icon.clone(),
+                        14.0,
+                        state.appearance,
+                        state.file_icon_style,
+                        crate::ui::icons::file_icon_for_path(&np_icon).1,
+                        1.0,
+                    )
+                    .into_element()
+                }
+            }))
+            .child(
+                view()
+                    .element_ref(&lbl_ref)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(move || name_sig.get())
+                            .text_size(move || px(state.ui_text_px()))
+                            .text_color(move || tok(state.appearance.get(), "foreground"))
+                            .number_of_lines(1),
+                    ),
+            )
+            .child(dynamic(move || match badge_sig.get() {
+                Some(badge) => text(badge.as_str())
+                    .text_size(move || px(state.ui_caption_px()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_shrink_0()
+                    .text_color(move || badge_color(state.appearance.get(), badge))
+                    .into_element(),
+                None => view().into_element(),
+            }));
+
+        glass_context_menu(
+            state,
+            196.0,
+            r,
+            Some(move || state.file_hover.set(None)),
+            move || {
+                let pid = state.active_project_id.get_untracked();
+                let target = np_menu.clone();
+                let mut col = view().flex_col().gap(px(1.0));
+                if is_dir {
+                    let tp = target.path.clone();
+                    let pid1 = pid.clone();
+                    let tp2 = target.path.clone();
+                    let pid2 = pid.clone();
+                    col = col
+                        .child(glass_menu_item(
+                            state,
+                            Some(IconName::FilePlus),
+                            state.t("files.newFile").to_owned(),
+                            false,
+                            false,
+                            move || {
+                                state.set_dir_expanded(&tp, true);
+                                state.tree_create.set(Some(TreeCreateState {
+                                    project_id: pid1.clone(),
+                                    parent_dir: tp.clone(),
+                                    is_dir: false,
+                                }));
+                            },
+                        ))
+                        .child(glass_menu_item(
+                            state,
+                            Some(IconName::FolderPlus),
+                            state.t("files.newFolder").to_owned(),
+                            false,
+                            false,
+                            move || {
+                                state.set_dir_expanded(&tp2, true);
+                                state.tree_create.set(Some(TreeCreateState {
+                                    project_id: pid2.clone(),
+                                    parent_dir: tp2.clone(),
+                                    is_dir: true,
+                                }));
+                            },
+                        ))
+                        .child(glass_menu_separator(state));
+                }
+                let tr_target = target.clone();
+                let pid_r = pid.clone();
+                let cp = target.path.clone();
+                let td_target = target.clone();
+                let pid_d = pid;
+                col.child(glass_menu_item(
+                    state,
+                    Some(IconName::Edit),
+                    state.t("files.rename").to_owned(),
+                    false,
+                    false,
+                    move || {
+                        state.tree_rename.set(Some(TreeRenameState {
+                            project_id: pid_r.clone(),
+                            node: tr_target.clone(),
+                        }));
+                    },
+                ))
+                .child(glass_menu_item(
+                    state,
+                    Some(IconName::Copy),
+                    state.t("files.copyPath").to_owned(),
+                    false,
+                    false,
+                    move || {
+                        let cp_clip = cp.clone();
+                        spawn(async move {
+                            let _ = set_clipboard_text(cp_clip).await;
+                        });
+                        state.flash_status(state.tf("msg.copiedPath", &[("path", &cp)]));
+                    },
+                ))
+                .child(glass_menu_separator(state))
+                .child(glass_menu_item(
+                    state,
+                    Some(IconName::Trash),
+                    state.t("files.delete").to_owned(),
+                    false,
+                    true,
+                    move || {
+                        state.tree_confirm_delete.set(Some(TreeDeleteState {
+                            project_id: pid_d.clone(),
+                            node: td_target.clone(),
+                        }));
+                    },
+                ))
+                .into_element()
+            },
+        )
+        .into_element()
+    })
+}
+
+fn tree_node(
     state: AppState,
-    row_sig: ReadSignal<TreeListRow>,
-    tree_col_ref: ElementRef,
+    node_sig: ReadSignal<FileNode>,
+    depth: usize,
 ) -> AnyElement {
-    let initial = row_sig.get_untracked();
-    let depth = initial.depth;
-    match initial.kind {
-        TreeRowKind::CreateInput { parent_dir, is_dir } => inline_tree_input(
+    let initial = node_sig.get_untracked();
+    let is_dir = initial.kind == FileKind::Dir;
+    let node_path = initial.path.clone();
+    let node_id = initial.id.clone();
+    let row = tree_row(state, node_sig, depth);
+    let node_id_for_confirm = node_id.clone();
+    let confirm = dynamic(move || {
+        if !state
+            .tree_confirm_delete
+            .get()
+            .is_some_and(|d| d.node.id == node_id_for_confirm)
+        {
+            return view().into_element();
+        }
+        delete_confirm_row(state, node_sig.get(), depth)
+    });
+    let row_and_confirm = view().flex_col().child(row).child(confirm);
+    if !is_dir {
+        return row_and_confirm.into_element();
+    }
+
+    let children_sig = computed(move || node_sig.get().children.unwrap_or_default());
+    let create_path = node_path.clone();
+    let create_row = dynamic(move || {
+        let Some(c) = state.tree_create.get() else {
+            return view().into_element();
+        };
+        if c.project_id != state.active_project_id.get()
+            || dir_key(&c.parent_dir) != dir_key(&create_path)
+        {
+            return view().into_element();
+        }
+        let parent_dir = create_path.clone();
+        let is_dir = c.is_dir;
+        inline_tree_input(
             state,
             String::new(),
             if is_dir {
@@ -382,345 +671,25 @@ fn flat_tree_row(
             } else {
                 IconName::FilePlus
             },
-            depth.min(12),
+            (depth + 1).min(12),
             move |v| state.create_tree_entry(&parent_dir, &v, is_dir),
             move || state.tree_create.set(None),
         )
-        .into_element(),
-        TreeRowKind::DeleteConfirm(target) => delete_confirm_row(state, target, depth),
-        TreeRowKind::Node(node) => {
-            let hovered = signal(false);
-            let row_el = element_ref();
-            let label_el = element_ref();
-            let is_dir = node.kind == FileKind::Dir;
-            let node_path = node.path.clone();
-            let node_id = node.id.clone();
-            let node_name = node.name.clone();
-
-            let node_for_rename_check = node_id.clone();
-            let node_for_exp = node_path.clone();
-            let node_for_menu = node.clone();
-            let node_for_press = node_path.clone();
-            let node_for_hover_enter = node_path.clone();
-            let node_for_hover_leave = node_path.clone();
-            let label_for_hover = node_name.clone();
-            let node_for_rename = node.clone();
-            let badge_sig = computed(move || match row_sig.get().kind {
-                TreeRowKind::Node(n) => n.git_badge,
-                _ => None,
-            });
-            let name_sig = computed(move || match row_sig.get().kind {
-                TreeRowKind::Node(n) => n.name,
-                _ => String::new(),
-            });
-
-            dynamic(move || {
-                if state
-                    .tree_rename
-                    .get()
-                    .is_some_and(|r| r.node.id == node_for_rename_check)
-                {
-                    let target = node_for_rename.clone();
-                    return inline_tree_input(
-                        state,
-                        target.name.clone(),
-                        if is_dir {
-                            IconName::Folder
-                        } else {
-                            IconName::File
-                        },
-                        depth.min(12),
-                        move |v| state.rename_tree_entry(&target, &v),
-                        move || state.tree_rename.set(None),
-                    )
-                    .into_element();
-                }
-
-                let np_exp = node_for_exp.clone();
-                let np_menu = node_for_menu.clone();
-                let np_press = node_for_press.clone();
-                let np_drag = node_for_press.clone();
-                let drag_name = label_for_hover.clone();
-                let np_enter = node_for_hover_enter.clone();
-                let np_leave = node_for_hover_leave.clone();
-                let lbl_hover = label_for_hover.clone();
-                let row_ref = row_el;
-                let lbl_ref = label_el;
-
-                let mut r = view()
-                    .element_ref(&row_ref)
-                    .role(AccessibilityRole::Button)
-                    .h(move || px(state.tree_row_px()))
-                    .pr(px(8.0))
-                    .pl(px(8.0 + depth.min(12) as f32 * 14.0))
-                    .rounded(px(7.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .bg(move || {
-                        if hovered.get() {
-                            hover_surface_bg(state.appearance.get(), state.glass_on.get())
-                        } else {
-                            black_a(0.0)
-                        }
-                    })
-                    .transition_colors()
-                    .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
-                    .on_mouse_enter(move |_: &MouseEvent| {
-                        hovered.set(true);
-                        let np = np_enter.clone();
-                        let lbl = lbl_hover.clone();
-                        let dark = state.appearance.get_untracked() == AppearanceMode::Dark;
-                        let badge_now = badge_sig.get_untracked();
-                        spawn(async move {
-                            if let (Some(rm), Some(lm)) =
-                                (row_ref.measure().await, lbl_ref.measure().await)
-                            {
-                                if !hovered.get_untracked() {
-                                    return;
-                                }
-                                let ui = state.ui_font_size.get_untracked();
-                                let font_css =
-                                    format!("{ui}px {}", untracked(|| state.ui_font_stack()));
-                                let measured_w = text_metrics(&font_css, &lbl).width.0;
-                                if measured_w > lm.frame.size.width.0 + 1.5 {
-                                    state.file_hover.set(Some(FileHoverState {
-                                        path: np,
-                                        label: lbl,
-                                        x: lm.page.x.0 - 6.0,
-                                        y: rm.page.y.0,
-                                        w: measured_w + 16.0,
-                                        h: rm.frame.size.height.0,
-                                        bg: if dark {
-                                            "#242a36".to_owned()
-                                        } else {
-                                            "#edf1f6".to_owned()
-                                        },
-                                        pad_right: 10.0,
-                                        badge: badge_now,
-                                    }));
-                                }
-                            }
-                        });
-                    })
-                    .on_mouse_leave(move |_: &MouseEvent| {
-                        hovered.set(false);
-                        if state
-                            .file_hover
-                            .get_untracked()
-                            .is_some_and(|h| h.path == np_leave)
-                        {
-                            state.file_hover.set(None);
-                        }
-                    })
-                    .on_press_down(move |e: &PressEvent| {
-                        let host_id = state
-                            .active_project
-                            .get_untracked()
-                            .map(|p| p.host_id)
-                            .unwrap_or_else(|| "local".to_owned());
-                        crate::state::file_drag::begin_file_drag(
-                            np_drag.clone(),
-                            drag_name.clone(),
-                            is_dir,
-                            host_id,
-                            e.page_position.x.0,
-                            e.page_position.y.0,
-                        );
-                    })
-                    .on_press(move || {
-                        if crate::state::file_drag::consume_drag_press(&np_press) {
-                            return;
-                        }
-                        state.file_hover.set(None);
-                        if is_dir {
-                            animate_tree_scoped(&tree_col_ref, state.motion_mode.get_untracked());
-                            state.toggle_dir_scoped(&np_press);
-                        } else {
-                            state.open_file(&np_press, None, None, true);
-                        }
-                    });
-
-                if is_dir {
-                    let np1 = np_exp.clone();
-                    r = r.child(
-                        view()
-                            .w(px(11.0))
-                            .h(px(11.0))
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .rotate(move || deg(if state.is_dir_expanded(&np1) { 90.0 } else { 0.0 }))
-                            .transition_transform()
-                            .duration(move || scaled_ms(state.motion_mode.get(), 180.0))
-                            .child(icon(
-                                IconName::ChevronRight,
-                                11.0,
-                                state.appearance,
-                                "fg-dim",
-                            )),
-                    );
-                } else {
-                    r = r.child(view().w(px(11.0)).flex_shrink_0());
-                }
-
-                let np2 = np_exp;
-                let np_icon = np2.clone();
-                r = r
-                    .child(dynamic(move || {
-                        let exp = state.is_dir_expanded(&np2);
-                        if is_dir {
-                            crate::ui::file_icons::folder_type_icon(
-                                np_icon.clone(),
-                                exp,
-                                14.0,
-                                state.appearance,
-                                state.file_icon_style,
-                            )
-                            .into_element()
-                        } else {
-                            crate::ui::file_icons::file_type_icon(
-                                np_icon.clone(),
-                                14.0,
-                                state.appearance,
-                                state.file_icon_style,
-                                crate::ui::icons::file_icon_for_path(&np_icon).1,
-                                1.0,
-                            )
-                            .into_element()
-                        }
-                    }))
-                    .child(
-                        view()
-                            .element_ref(&lbl_ref)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                text(move || name_sig.get())
-                                    .text_size(move || px(state.ui_text_px()))
-                                    .text_color(move || tok(state.appearance.get(), "foreground"))
-                                    .number_of_lines(1),
-                            ),
-                    )
-                    .child(dynamic(move || match badge_sig.get() {
-                        Some(badge) => text(badge.as_str())
-                            .text_size(move || px(state.ui_caption_px()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_shrink_0()
-                            .text_color(move || badge_color(state.appearance.get(), badge))
-                            .into_element(),
-                        None => view().into_element(),
-                    }));
-
-                glass_context_menu(
-                    state,
-                    196.0,
-                    r,
-                    Some(move || state.file_hover.set(None)),
-                    move || {
-                        let pid = state.active_project_id.get_untracked();
-                        let target = np_menu.clone();
-                        let mut col = view().flex_col().gap(px(1.0));
-                        if is_dir {
-                            let tp = target.path.clone();
-                            let pid1 = pid.clone();
-                            let tp2 = target.path.clone();
-                            let pid2 = pid.clone();
-                            col = col
-                                .child(glass_menu_item(
-                                    state,
-                                    Some(IconName::FilePlus),
-                                    state.t("files.newFile").to_owned(),
-                                    false,
-                                    false,
-                                    move || {
-                                        animate_tree_scoped(
-                                            &tree_col_ref,
-                                            state.motion_mode.get_untracked(),
-                                        );
-                                        state.set_dir_expanded(&tp, true);
-                                        state.tree_create.set(Some(TreeCreateState {
-                                            project_id: pid1.clone(),
-                                            parent_dir: tp.clone(),
-                                            is_dir: false,
-                                        }));
-                                    },
-                                ))
-                                .child(glass_menu_item(
-                                    state,
-                                    Some(IconName::FolderPlus),
-                                    state.t("files.newFolder").to_owned(),
-                                    false,
-                                    false,
-                                    move || {
-                                        animate_tree_scoped(
-                                            &tree_col_ref,
-                                            state.motion_mode.get_untracked(),
-                                        );
-                                        state.set_dir_expanded(&tp2, true);
-                                        state.tree_create.set(Some(TreeCreateState {
-                                            project_id: pid2.clone(),
-                                            parent_dir: tp2.clone(),
-                                            is_dir: true,
-                                        }));
-                                    },
-                                ))
-                                .child(glass_menu_separator(state));
-                        }
-                        let tr_target = target.clone();
-                        let pid_r = pid.clone();
-                        let cp = target.path.clone();
-                        let td_target = target.clone();
-                        let pid_d = pid;
-                        col.child(glass_menu_item(
-                            state,
-                            Some(IconName::Edit),
-                            state.t("files.rename").to_owned(),
-                            false,
-                            false,
-                            move || {
-                                state.tree_rename.set(Some(TreeRenameState {
-                                    project_id: pid_r.clone(),
-                                    node: tr_target.clone(),
-                                }));
-                            },
-                        ))
-                        .child(glass_menu_item(
-                            state,
-                            Some(IconName::Copy),
-                            state.t("files.copyPath").to_owned(),
-                            false,
-                            false,
-                            move || {
-                                let cp_clip = cp.clone();
-                                spawn(async move {
-                                    let _ = set_clipboard_text(cp_clip).await;
-                                });
-                                state.flash_status(state.tf("msg.copiedPath", &[("path", &cp)]));
-                            },
-                        ))
-                        .child(glass_menu_separator(state))
-                        .child(glass_menu_item(
-                            state,
-                            Some(IconName::Trash),
-                            state.t("files.delete").to_owned(),
-                            false,
-                            true,
-                            move || {
-                                state.tree_confirm_delete.set(Some(TreeDeleteState {
-                                    project_id: pid_d.clone(),
-                                    node: td_target.clone(),
-                                }));
-                            },
-                        ))
-                        .into_element()
-                    },
-                )
-                .into_element()
-            })
-        }
-    }
+        .into_element()
+    });
+    let content = view().flex_col().child(create_row).child(each(
+        children_sig,
+        |n| dir_key(&n.path),
+        move |child_sig, _| tree_node(state, child_sig, depth + 1),
+    ));
+    let open_path = node_path;
+    collapsible()
+        .open(move || state.is_dir_expanded(&open_path))
+        .reveal(move || motion_enabled(state.motion_mode.get()))
+        .reveal_spring(move || Some(spring_for(state.motion_mode.get(), "gentle")))
+        .content(content)
+        .child(row_and_confirm)
+        .into_element()
 }
 
 fn files_view(state: AppState) -> impl IntoElement {
@@ -852,39 +821,11 @@ fn files_view(state: AppState) -> impl IntoElement {
                 )
                 .into_element()
         }))
-        // Scrollable flat keyed file tree (depth=1 container for reliable deep nesting + smooth list motion)
+        // Scrollable keyed file tree; each directory's children sit inside an
+        // NSH-native clipped reveal region so open/close springs without overlap.
         .child({
-            let flat_rows = computed(move || {
-                let Some(proj) = state.active_project.get() else {
-                    return Vec::new();
-                };
-                let expanded = state.expanded_dirs.get();
-                let create = state.tree_create.get();
-                let confirm_del = state.tree_confirm_delete.get().map(|d| d.node.id);
-                let mut out = Vec::new();
-                if let Some(c) = create.as_ref()
-                    && c.project_id == proj.id
-                    && dir_key(&c.parent_dir) == dir_key(&proj.cwd)
-                {
-                    out.push(TreeListRow {
-                        key: format!("c:{}", dir_key(&proj.cwd)),
-                        depth: 0,
-                        kind: TreeRowKind::CreateInput {
-                            parent_dir: proj.cwd.clone(),
-                            is_dir: c.is_dir,
-                        },
-                    });
-                }
-                flatten_tree_nodes(
-                    &proj.files,
-                    0,
-                    &expanded,
-                    &proj.id,
-                    create.as_ref(),
-                    confirm_del.as_deref(),
-                    &mut out,
-                );
-                out
+            let root_files = computed(move || {
+                state.active_project.get().map(|p| p.files).unwrap_or_default()
             });
             let empty_remote = computed(move || {
                 let Some(proj) = state.active_project.get() else {
@@ -903,7 +844,6 @@ fn files_view(state: AppState) -> impl IntoElement {
                     None
                 }
             });
-            let tree_col_ref = element_ref();
             scroll()
                 .flex_1()
                 .min_h(px(0.0))
@@ -945,11 +885,43 @@ fn files_view(state: AppState) -> impl IntoElement {
                         })
                         .into_element()
                 }))
-                .child(view().element_ref(&tree_col_ref).flex_col().child(each(
-                    flat_rows,
-                    |r| r.key.clone(),
-                    move |row_sig, _| flat_tree_row(state, row_sig, tree_col_ref),
-                )))
+                .child(
+                    view()
+                        .flex_col()
+                        .child(dynamic(move || {
+                            let Some(proj) = state.active_project.get() else {
+                                return view().into_element();
+                            };
+                            let Some(c) = state.tree_create.get() else {
+                                return view().into_element();
+                            };
+                            if c.project_id != proj.id
+                                || dir_key(&c.parent_dir) != dir_key(&proj.cwd)
+                            {
+                                return view().into_element();
+                            }
+                            let parent_dir = proj.cwd.clone();
+                            let is_dir = c.is_dir;
+                            inline_tree_input(
+                                state,
+                                String::new(),
+                                if is_dir {
+                                    IconName::FolderPlus
+                                } else {
+                                    IconName::FilePlus
+                                },
+                                0,
+                                move |v| state.create_tree_entry(&parent_dir, &v, is_dir),
+                                move || state.tree_create.set(None),
+                            )
+                            .into_element()
+                        }))
+                        .child(each(
+                            root_files,
+                            |n| dir_key(&n.path),
+                            move |node_sig, _| tree_node(state, node_sig, 0),
+                        )),
+                )
         })
         // Collapsible & vertically resizable Outline (default collapsed!)
         .child(dynamic(move || {
@@ -3279,89 +3251,3 @@ pub fn right_agents_dock(state: AppState) -> impl IntoElement {
         )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dir(path: &str, children: Option<Vec<FileNode>>) -> FileNode {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
-        FileNode {
-            id: path.to_owned(),
-            name,
-            path: path.to_owned(),
-            kind: FileKind::Dir,
-            git_badge: None,
-            children,
-            language: None,
-        }
-    }
-
-    fn file(path: &str) -> FileNode {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
-        FileNode {
-            id: path.to_owned(),
-            name: name.clone(),
-            path: path.to_owned(),
-            kind: FileKind::File,
-            git_badge: None,
-            children: None,
-            language: Some(name),
-        }
-    }
-
-    #[test]
-    fn flatten_tree_renders_five_levels_and_strips_children_for_row_diffing() {
-        let tree = vec![dir(
-            r"D:\repo\crates",
-            Some(vec![dir(
-                r"D:\repo\crates\vendor",
-                Some(vec![dir(
-                    r"D:\repo\crates\vendor\ghostty-vt",
-                    Some(vec![
-                        dir(
-                            r"D:\repo\crates\vendor\ghostty-vt\examples",
-                            Some(vec![file(r"D:\repo\crates\vendor\ghostty-vt\examples\demo.rs")]),
-                        ),
-                        dir(
-                            r"D:\repo\crates\vendor\ghostty-vt\tests",
-                            Some(vec![file(r"D:\repo\crates\vendor\ghostty-vt\tests\smoke.rs")]),
-                        ),
-                    ]),
-                )]),
-            )]),
-        )];
-        let expanded: std::collections::HashSet<String> = [
-            "D:/repo/crates",
-            "D:/repo/crates/vendor",
-            "D:/repo/crates/vendor/ghostty-vt",
-            "D:/repo/crates/vendor/ghostty-vt/examples",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        let mut out = Vec::new();
-        flatten_tree_nodes(&tree, 0, &expanded, "p1", None, None, &mut out);
-        let summary: Vec<(&str, usize)> = out
-            .iter()
-            .map(|r| match &r.kind {
-                TreeRowKind::Node(n) => {
-                    assert!(n.children.is_none(), "children must be stripped for row diffing");
-                    (n.name.as_str(), r.depth)
-                }
-                _ => ("?", r.depth),
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("crates", 0),
-                ("vendor", 1),
-                ("ghostty-vt", 2),
-                ("examples", 3),
-                ("demo.rs", 4),
-                ("tests", 3),
-            ]
-        );
-    }
-}

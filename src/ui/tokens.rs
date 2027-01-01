@@ -328,17 +328,6 @@ pub fn animate_tree_layout(mode: MotionMode) {
     });
 }
 
-/// Scopes expand / collapse layout animation strictly to `target` and its siblings,
-/// preventing unrelated overlays (like the truncated filename hover pill) from
-/// animating toward `(0, 0)` during the same commit.
-pub fn animate_tree_scoped(target: &ElementRef, mode: MotionMode) {
-    if !motion_enabled(mode) {
-        return;
-    }
-    let spring = spring_for(mode, "gentle");
-    target.animate_layout(LayoutTransition::spring(spring));
-}
-
 /// Scopes panel open / close layout animation (sidebar, dock) strictly to `target`
 /// and its row siblings using `gentle_spring()`, keeping overlays untouched and
 /// avoiding spring lag during manual resize drags.
