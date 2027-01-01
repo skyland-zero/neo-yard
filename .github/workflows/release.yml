@@ -422,7 +422,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: |
+            aarch64-linux-android
+            x86_64-linux-android
 
       - id: meta
         run: echo "deps=$(python3 dev/cache_key.py --mobile)" >> "$GITHUB_OUTPUT"
