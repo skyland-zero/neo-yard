@@ -153,7 +153,7 @@ fn seg_pill_btn(
                 Vec::new()
             }
         }))
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.95))
         .on_press(move || {
@@ -196,7 +196,7 @@ fn sliding_seg_item(
         .rounded_full()
         .items_center()
         .justify_center()
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.95))
         .on_press(on_press)
@@ -345,7 +345,7 @@ fn toolbar_icon_btn(
         .rounded_full()
         .items_center()
         .justify_center()
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .hover(move |s| {
             s.bg(hover_surface_bg(
@@ -762,7 +762,7 @@ pub fn image_preview_pane(state: AppState, tab: TabItem, is_svg: bool) -> impl I
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(

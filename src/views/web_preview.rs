@@ -85,7 +85,7 @@ pub fn html_open_pill(state: AppState, tab: &TabItem) -> impl IntoElement {
                         nsh_core::prelude::Hsla::transparent_black()
                     }
                 })
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS)),
         )
         .active(|s| s.scale(0.95))
@@ -208,6 +208,8 @@ pub fn pdf_preview_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                 .items_center()
                                 .gap(px(6.0))
                                 .bg(move || tok(state.appearance.get(), "primary"))
+                                .transition()
+                                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .active(|s| s.scale(0.95))
                                 .on_press(move || state.open_tab_externally(&tab_id_ext))
                                 .child(icon(
@@ -242,7 +244,7 @@ pub fn pdf_preview_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                         slate_a(0.12)
                                     }
                                 })
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(

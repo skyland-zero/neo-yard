@@ -26,7 +26,7 @@ use crate::ui::sliding_pill::SlidingPillTrack;
 use crate::ui::splitter::splitter;
 use crate::ui::status_dot::status_dot;
 use crate::ui::tokens::{
-    HOVER_MS, TOP_BAR_H, agent_color_name, animate_tree_layout, black_a, color_alpha,
+    HOVER_MS, POP_MS, TOP_BAR_H, agent_color_name, animate_tree_layout, black_a, color_alpha,
     motion_enabled, rgba_u8, scaled_ms, slate_a, spring_for, tok, white_a,
 };
 use crate::ui::window_controls::window_controls;
@@ -103,7 +103,7 @@ fn view_tab(
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.92))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -149,7 +149,7 @@ fn mini_icon_btn(
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.90))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -376,7 +376,7 @@ fn tree_row(state: AppState, node_sig: ReadSignal<FileNode>, depth: usize) -> An
                     black_a(0.0)
                 }
             })
-            .transition_colors()
+            .transition()
             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
             .on_mouse_enter(move |_: &MouseEvent| {
                 hovered.set(true);
@@ -463,7 +463,7 @@ fn tree_row(state: AppState, node_sig: ReadSignal<FileNode>, depth: usize) -> An
                     .flex_shrink_0()
                     .rotate(move || deg(if state.is_dir_expanded(&np1) { 90.0 } else { 0.0 }))
                     .transition_transform()
-                    .duration(move || scaled_ms(state.motion_mode.get(), 180.0))
+                    .duration(move || scaled_ms(state.motion_mode.get(), POP_MS))
                     .child(icon(
                         IconName::ChevronRight,
                         11.0,
@@ -989,7 +989,7 @@ fn files_view(state: AppState) -> impl IntoElement {
                                     .justify_center()
                                     .rotate(move || deg(if expanded { 90.0 } else { 0.0 }))
                                     .transition_transform()
-                                    .duration(move || scaled_ms(state.motion_mode.get(), 180.0))
+                                    .duration(move || scaled_ms(state.motion_mode.get(), POP_MS))
                                     .child(icon(
                                         IconName::ChevronRight,
                                         11.0,
@@ -1027,7 +1027,7 @@ fn files_view(state: AppState) -> impl IntoElement {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -1113,6 +1113,8 @@ fn project_library_card(state: AppState, proj: Project, can_remove: bool) -> imp
                 glass_hairline(state)
             }
         })
+        .transition()
+        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .child(
             view()
                 .role(AccessibilityRole::Button)
@@ -1120,6 +1122,8 @@ fn project_library_card(state: AppState, proj: Project, can_remove: bool) -> imp
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
+                .transition()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.97))
                 .on_press(move || state.select_project(&pid_sel))
                 .child(
@@ -1218,7 +1222,7 @@ fn project_library_card(state: AppState, proj: Project, can_remove: bool) -> imp
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .hover(move |s| {
                             s.bg(hover_surface_bg(
@@ -1422,6 +1426,8 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                                                     if app == AppearanceMode::Dark { 0.14 } else { 0.10 },
                                                                 )
                                                             })
+                                                            .transition()
+                                                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                             .active(|s| s.scale(0.92))
                                                             .on_press(move || state.add_ssh_project(&m_open, "."))
                                                             .child(
@@ -1439,6 +1445,8 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                                             .items_center()
                                                             .justify_center()
                                                             .bg(move || rgba_u8(245, 158, 11, 0.16))
+                                                            .transition()
+                                                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                             .active(|s| s.scale(0.92))
                                                             .on_press(move || state.reconnect_machine(&m_retry))
                                                             .child(
@@ -1526,6 +1534,8 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                                             .px(px(6.0))
                                                             .py(px(2.0))
                                                             .rounded(px(4.0))
+                                                            .transition()
+                                                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                             .active(|s| s.scale(0.94))
                                                             .on_press(move || {
                                                                 state.hc_host_confirm_remove.set(None);
@@ -1551,6 +1561,8 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                                                     rgba_u8(207, 34, 46, 0.22)
                                                                 }
                                                             })
+                                                            .transition()
+                                                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                             .active(|s| s.scale(0.94))
                                                             .on_press(move || {
                                                                 state.hc_host_confirm_remove.set(None);
@@ -1612,7 +1624,7 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                 if app == AppearanceMode::Dark { 0.34 } else { 0.26 },
                             )
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .active(|s| s.scale(0.96))
                         .on_mouse_enter(move |_: &MouseEvent| add_hover.set(true))
@@ -1667,7 +1679,7 @@ pub fn agent_card_row(state: AppState, ag: AgentItem) -> impl IntoElement {
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
@@ -1726,7 +1738,7 @@ pub fn agent_card_row(state: AppState, ag: AgentItem) -> impl IntoElement {
                                     .rounded(px(5.0))
                                     .items_center()
                                     .justify_center()
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -1904,7 +1916,7 @@ fn port_rule_row(state: AppState, rule: PortRule) -> impl IntoElement {
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
@@ -2264,7 +2276,7 @@ fn ports_view(state: AppState) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(
@@ -2390,6 +2402,8 @@ fn search_toggle_chip(
                 color_alpha(tok(app, "primary"), if app == AppearanceMode::Dark { 0.45 } else { 0.35 })
             }
         })
+        .transition()
+        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.92))
         .on_press(move || on_press())
         .child(
@@ -2599,7 +2613,7 @@ fn search_view(state: AppState) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -2956,6 +2970,8 @@ fn git_view(state: AppState) -> impl IntoElement {
                             let app = state.appearance.get();
                             color_alpha(tok(app, "primary"), if app == AppearanceMode::Dark { 0.40 } else { 0.30 })
                         })
+                        .transition()
+                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .active(|s| s.scale(0.95))
                         .on_press(move || do_commit())
                         .child(
@@ -3099,7 +3115,7 @@ pub fn sidebar(state: AppState) -> impl IntoElement {
                                 black_a(0.0)
                             }
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .active(|s| s.scale(0.92))
                         .on_mouse_enter(move |_: &MouseEvent| toggle_hover.set(true))

@@ -90,7 +90,7 @@ pub fn splitter(
             .min_h(px(24.0))
             .bg(pill_color)
             .pointer_events(PointerEvents::None)
-            .transition_colors()
+            .transition()
             .duration(move || scaled_ms(motion_mode.get(), HOVER_MS))
     } else {
         view()
@@ -107,7 +107,7 @@ pub fn splitter(
             .min_w(px(24.0))
             .bg(pill_color)
             .pointer_events(PointerEvents::None)
-            .transition_colors()
+            .transition()
             .duration(move || scaled_ms(motion_mode.get(), HOVER_MS))
     };
 

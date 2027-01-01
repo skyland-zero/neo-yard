@@ -206,7 +206,7 @@ fn tb_button(
         .border_1()
         .border_color(move || hairline(state))
         .opacity(move || if enabled() { 1.0_f32 } else { 0.4_f32 })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .hover(move |s| {
             s.bg(hover_surface_bg(
@@ -295,7 +295,7 @@ pub fn dir_browser_view(state: AppState, browser: DirBrowser, dest: Signal<Strin
                                         .rounded(px(5.0))
                                         .items_center()
                                         .justify_center()
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || {
                                             scaled_ms(state.motion_mode.get(), HOVER_MS)
                                         })
@@ -418,7 +418,7 @@ pub fn dir_browser_view(state: AppState, browser: DirBrowser, dest: Signal<Strin
                                     .items_center()
                                     .gap(px(7.0))
                                     .opacity(move || if ready { 1.0_f32 } else { 0.45_f32 })
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -489,7 +489,7 @@ pub fn dir_browser_view(state: AppState, browser: DirBrowser, dest: Signal<Strin
                                 .flex_row()
                                 .items_center()
                                 .gap(px(7.0))
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(
@@ -534,7 +534,7 @@ pub fn dir_browser_view(state: AppState, browser: DirBrowser, dest: Signal<Strin
                         .rounded(px(8.0))
                         .items_center()
                         .justify_center()
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .hover(move |s| {
                             s.bg(hover_surface_bg(
@@ -570,6 +570,8 @@ pub fn dir_browser_view(state: AppState, browser: DirBrowser, dest: Signal<Strin
                             color_alpha(tok(state.appearance.get(), "primary"), if can() { 0.40 } else { 0.14 })
                         })
                         .opacity(move || if can() { 1.0_f32 } else { 0.55_f32 })
+                        .transition()
+                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .active(|s| s.scale(0.96))
                         .on_press(move || {
                             if let Some(p) = b_confirm.selectable_path() {

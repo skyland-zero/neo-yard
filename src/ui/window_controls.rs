@@ -32,6 +32,8 @@ fn control_btn(
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .transition()
+        .duration(move || scaled_ms(motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.94))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
@@ -54,7 +56,7 @@ fn control_btn(
                         glass_hover_pill_bg(appearance.get(), glass_on.get())
                     }
                 })
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(motion_mode.get(), HOVER_MS))
                 .child(shadow_overlay(999.0, move || {
                     if !hovered.get() {

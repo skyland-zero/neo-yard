@@ -131,7 +131,7 @@ fn segment_btn(
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.95))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -165,7 +165,7 @@ fn capsule_icon_btn(
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.90))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -198,7 +198,7 @@ fn quiet_menu_trigger(state: AppState, label: String) -> impl IntoElement {
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.95))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -601,7 +601,7 @@ pub fn status_bar(state: AppState) -> impl IntoElement {
                                 tok(app, "fg-muted")
                             }
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .number_of_lines(1),
                 )

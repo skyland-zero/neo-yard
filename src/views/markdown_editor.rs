@@ -251,7 +251,7 @@ impl NodeView for CodeBlockView {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -1079,7 +1079,7 @@ pub fn markdown_live_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                 black_a(0.0)
                             }
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .hover(move |s| {
                             s.bg(hover_surface_bg(

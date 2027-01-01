@@ -88,7 +88,7 @@ fn mode_btn(
                 Vec::new()
             }
         }))
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.95))
         .on_press(on_press)
@@ -114,7 +114,7 @@ fn nav_btn(state: AppState, label_key: &'static str, on_press: impl Fn() + 'stat
         .rounded_full()
         .items_center()
         .justify_center()
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .hover(move |s| {
             s.bg(hover_surface_bg(

@@ -34,7 +34,7 @@ use crate::ui::themes::{DARK_THEMES, LIGHT_THEMES, ThemeSpec, all_themes};
 use crate::ui::tooltip::glass_tooltip;
 use crate::views::dir_browser::{BrowseTarget, DirBrowser, dir_browser_view};
 use crate::ui::tokens::{
-    HOVER_MS, POP_MS, agent_color_name, black_a, color_alpha, motion_enabled, parse_hex, rgba_u8,
+    HOVER_MS, agent_color_name, black_a, color_alpha, motion_enabled, parse_hex, rgba_u8,
     scaled_ms, slate_a, spring_for, tok, white_a,
 };
 
@@ -124,6 +124,8 @@ fn confirm_close_tabs_modal(
                                 }
                             })
                             .hover(|s| s.opacity(0.88))
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .active(|s| s.scale(0.95))
                             .on_press(move || state.overlay.set(OverlayKind::None))
                             .child(
@@ -144,6 +146,8 @@ fn confirm_close_tabs_modal(
                             .border_color(move || rgba_u8(239, 68, 68, 0.35))
                             .bg(move || rgba_u8(239, 68, 68, 0.14))
                             .hover(|s| s.opacity(0.9))
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .active(|s| s.scale(0.95))
                             .on_press(move || {
                                 state.close_tabs_confirmed(&gid_disc, &ids_disc, false, record_closed)
@@ -165,6 +169,8 @@ fn confirm_close_tabs_modal(
                             .justify_center()
                             .bg(move || tok(state.appearance.get(), "primary"))
                             .hover(|s| s.opacity(0.92))
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .active(|s| s.scale(0.95))
                             .on_press(move || {
                                 state.close_tabs_confirmed(&gid_save, &ids_save, true, record_closed)
@@ -258,7 +264,7 @@ fn seg_option(
                 Vec::new()
             }
         }))
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.94))
         .on_press(move || on_press())
@@ -316,7 +322,7 @@ fn sliding_seg_group(
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.94))
                 .on_press(move || on_press())
@@ -689,7 +695,7 @@ fn command_palette(state: AppState) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -849,7 +855,7 @@ fn quick_open(state: AppState) -> impl IntoElement {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -939,7 +945,7 @@ fn quick_open(state: AppState) -> impl IntoElement {
                                         .items_center()
                                         .justify_between()
                                         .gap(px(8.0))
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || {
                                             scaled_ms(state.motion_mode.get(), HOVER_MS)
                                         })
@@ -1059,6 +1065,8 @@ fn agents_popover(state: AppState) -> impl IntoElement {
                                 state.glass_on.get_untracked(),
                             ))
                         })
+                        .transition()
+                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .on_press(move || {
                             state.overlay.set(OverlayKind::None);
                             state.jump_to_agent(&ac);
@@ -1326,7 +1334,7 @@ fn theme_swatch_card(state: AppState, spec: &'static ThemeSpec) -> impl IntoElem
                 glass_hairline(state)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.96))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -1397,6 +1405,8 @@ fn theme_swatch_card(state: AppState, spec: &'static ThemeSpec) -> impl IntoElem
                             .rounded_full()
                             .flex_shrink_0()
                             .opacity(if is_active_now() { 1.0 } else { 0.6 })
+                            .transition_opacity()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .bg(primary)
                             .into_element()
                     } else {
@@ -1654,7 +1664,7 @@ fn update_action_button(state: AppState) -> impl IntoElement {
         .border_1()
         .bg(move || color_alpha(tok(state.appearance.get(), "primary"), 0.14))
         .border_color(move || color_alpha(tok(state.appearance.get(), "primary"), 0.32))
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.96))
         .on_press(move || match state.update_state.get_untracked() {
@@ -1815,7 +1825,7 @@ fn herdr_core_settings_card(state: AppState) -> impl IntoElement {
                             .border_color(move || {
                                 color_alpha(tok(state.appearance.get(), "primary"), 0.32)
                             })
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .active(|s| s.scale(0.96))
                             .on_press(move || match state.hc_update_state.get_untracked() {
@@ -1973,7 +1983,7 @@ fn herdr_core_settings_card(state: AppState) -> impl IntoElement {
                                         .border_color(move || {
                                             color_alpha(tok(state.appearance.get(), "primary"), 0.30)
                                         })
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || {
                                             scaled_ms(state.motion_mode.get(), HOVER_MS)
                                         })
@@ -2123,7 +2133,7 @@ fn extensions_settings_card(state: AppState) -> impl IntoElement {
                                                         state.glass_on.get_untracked(),
                                                     )
                                                 })
-                                                .transition_colors()
+                                                .transition()
                                                 .duration(move || {
                                                     scaled_ms(state.motion_mode.get(), HOVER_MS)
                                                 })
@@ -2164,7 +2174,7 @@ fn extensions_settings_card(state: AppState) -> impl IntoElement {
                                                 .justify_center()
                                                 .border_1()
                                                 .border_color(move || glass_hairline(state))
-                                                .transition_colors()
+                                                .transition()
                                                 .duration(move || {
                                                     scaled_ms(state.motion_mode.get(), HOVER_MS)
                                                 })
@@ -2200,7 +2210,7 @@ fn extensions_settings_card(state: AppState) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(
@@ -2363,7 +2373,7 @@ fn font_picker_row(
                                         glass_hairline(state)
                                     }
                                 })
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .active(|s| s.scale(0.97))
                                 .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -2435,7 +2445,7 @@ fn font_picker_row(
                                 .rounded_full()
                                 .items_center()
                                 .justify_center()
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(
@@ -2471,7 +2481,6 @@ fn font_picker_row(
                     dg.set(g);
                     let mode = state.motion_mode.get_untracked();
                     let anim = motion_enabled(mode);
-                    let exit_ms = scaled_ms(mode, POP_MS) as u64;
                     let gen_ref = dg.clone();
                     let hp = dp.clone();
                     spawn(async move {
@@ -2487,8 +2496,7 @@ fn font_picker_row(
                                 hp.set(1.0);
                             }
                         } else if anim {
-                            hp.spring(0.0, spring_for(mode, "snappy"));
-                            timer(std::time::Duration::from_millis(exit_ms.max(80))).await;
+                            let _ = hp.spring(0.0, spring_for(mode, "snappy")).await;
                             if gen_ref.get() == g {
                                 dd_mounted.set(false);
                             }
@@ -2581,7 +2589,7 @@ fn font_picker_row(
                                         black_a(0.0)
                                     }
                                 })
-                                .transition_colors()
+                                .transition()
                                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                 .hover(move |s| {
                                     s.bg(hover_surface_bg(
@@ -2649,7 +2657,7 @@ fn font_picker_row(
                                             black_a(0.0)
                                         }
                                     })
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -2974,7 +2982,7 @@ fn settings_search_empty(state: AppState, query: Signal<String>) -> impl IntoEle
                 .border_1()
                 .bg(move || color_alpha(tok(state.appearance.get(), "primary"), 0.12))
                 .border_color(move || color_alpha(tok(state.appearance.get(), "primary"), 0.35))
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.96))
                 .on_press(move || query.set(String::new()))
@@ -4227,7 +4235,7 @@ fn settings_modal(state: AppState) -> impl IntoElement {
                                 },
                             )
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .pointer_events(PointerEvents::None),
                 ),
@@ -4281,7 +4289,7 @@ fn settings_modal(state: AppState) -> impl IntoElement {
                 )
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .child(icon(IconName::Search, 12.0, state.appearance, "fg-muted"))
         .child(
@@ -4310,7 +4318,7 @@ fn settings_modal(state: AppState) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .hover(move |s| {
                     s.bg(hover_surface_bg(
@@ -4334,7 +4342,7 @@ fn settings_modal(state: AppState) -> impl IntoElement {
         .rounded_full()
         .items_center()
         .justify_center()
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .hover(move |s| {
             s.bg(hover_surface_bg(
@@ -4471,7 +4479,7 @@ fn dir_picker_field(
         .border_1()
         .bg(move || input_bg(state.appearance.get()))
         .border_color(move || glass_hairline(state))
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .hover(move |s| {
             s.bg(hover_surface_bg(
@@ -4567,7 +4575,7 @@ fn ssh_host_pill(
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.96))
         .on_press(move || {
@@ -4985,7 +4993,7 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                             .rounded_full()
                             .items_center()
                             .justify_center()
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -5134,7 +5142,7 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                         .rounded(px(8.0))
                                         .items_center()
                                         .justify_center()
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || {
                                             scaled_ms(state.motion_mode.get(), HOVER_MS)
                                         })
@@ -5189,6 +5197,8 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                                 1.0_f32
                                             }
                                         })
+                                        .transition()
+                                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                         .active(|s| s.scale(0.96))
                                         .on_press(move || {
                                             let p = local_path.get_untracked();
@@ -5437,6 +5447,8 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                                 .justify_center()
                                                 .border_1()
                                                 .border_color(move || glass_hairline(state))
+                                                .transition()
+                                                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                 .active(|s| s.scale(0.96))
                                                 .on_press(move || run_probe_btn())
                                                 .child(
@@ -5468,6 +5480,8 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                                 .border_color(move || {
                                                     color_alpha(tok(state.appearance.get(), "primary"), 0.30)
                                                 })
+                                                .transition()
+                                                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                 .active(|s| s.scale(0.96))
                                                 .on_press(move || run_deploy_btn())
                                                 .child(
@@ -5497,7 +5511,7 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                                 .rounded(px(8.0))
                                                 .items_center()
                                                 .justify_center()
-                                                .transition_colors()
+                                                .transition()
                                                 .duration(move || {
                                                     scaled_ms(state.motion_mode.get(), HOVER_MS)
                                                 })
@@ -5536,6 +5550,8 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                                 .border_color(move || {
                                                     color_alpha(tok(state.appearance.get(), "primary"), 0.40)
                                                 })
+                                                .transition()
+                                                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                                 .active(|s| s.scale(0.96))
                                                 .on_press(move || run_open_btn())
                                                 .child(
@@ -5674,7 +5690,7 @@ fn symbols_modal(state: AppState) -> impl IntoElement {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -5913,7 +5929,7 @@ fn symbol_hits_modal(
                                     .rounded(px(8.0))
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -6095,7 +6111,7 @@ fn rename_host_modal(state: AppState, machine: String) -> impl IntoElement {
                             .rounded_full()
                             .items_center()
                             .justify_center()
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -6151,7 +6167,7 @@ fn rename_host_modal(state: AppState, machine: String) -> impl IntoElement {
                             .rounded(px(8.0))
                             .items_center()
                             .justify_center()
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -6181,6 +6197,8 @@ fn rename_host_modal(state: AppState, machine: String) -> impl IntoElement {
                             .border_color(move || {
                                 color_alpha(tok(state.appearance.get(), "primary"), 0.40)
                             })
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .active(|s| s.scale(0.96))
                             .on_press(move || save_click())
                             .child(
@@ -6345,7 +6363,7 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
                             .rounded_full()
                             .items_center()
                             .justify_center()
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -6416,6 +6434,8 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
                                     .gap(px(6.0))
                                     .border_1()
                                     .opacity(if disabled { 0.45_f32 } else { 1.0_f32 })
+                                    .transition()
+                                    .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .bg(move || {
                                         let on = machine.get() == m_active;
                                         let app = state.appearance.get();
@@ -6562,7 +6582,7 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
                             .rounded(px(8.0))
                             .items_center()
                             .justify_center()
-                            .transition_colors()
+                            .transition()
                             .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .hover(move |s| {
                                 s.bg(hover_surface_bg(
@@ -6592,6 +6612,8 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
                             .border_color(move || {
                                 color_alpha(tok(state.appearance.get(), "primary"), 0.40)
                             })
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                             .active(|s| s.scale(0.96))
                             .on_press(move || submit())
                             .child(
@@ -6625,7 +6647,6 @@ pub fn overlays(state: AppState) -> impl IntoElement {
             };
             let mode = state.motion_mode.get_untracked();
             let anim = motion_enabled(mode);
-            let exit_ms = scaled_ms(mode, HOVER_MS);
             let g = hover_gen.get().wrapping_add(1);
             hover_gen.set(g);
             let gen_ref = hover_gen.clone();
@@ -6655,8 +6676,7 @@ pub fn overlays(state: AppState) -> impl IntoElement {
                             return;
                         }
                         if anim {
-                            hp.spring(0.0, spring_for(mode, "snappy"));
-                            timer(std::time::Duration::from_millis((exit_ms.max(80.0)) as u64)).await;
+                            let _ = hp.spring(0.0, spring_for(mode, "snappy")).await;
                             if gen_ref.get() == g {
                                 displayed_hover.set(None);
                             }
@@ -6719,7 +6739,6 @@ pub fn overlays(state: AppState) -> impl IntoElement {
                 was_open.set(false);
                 let mode = state.motion_mode.get_untracked();
                 let anim = motion_enabled(mode);
-                let exit_ms = scaled_ms(mode, POP_MS) as u64;
                 let hp = op.clone();
                 let gen_ref = og.clone();
                 spawn(async move {
@@ -6728,8 +6747,7 @@ pub fn overlays(state: AppState) -> impl IntoElement {
                     }
                     if anim {
                         overlay_closing.set(true);
-                        hp.spring(0.0, spring_for(mode, "snappy"));
-                        timer(std::time::Duration::from_millis(exit_ms.max(80))).await;
+                        let _ = hp.spring(0.0, spring_for(mode, "snappy")).await;
                         if gen_ref.get() == g {
                             overlay_closing.set(false);
                             overlay_snapshot.set(None);
@@ -6930,6 +6948,8 @@ pub fn overlays(state: AppState) -> impl IntoElement {
                 })
                 .shadow(overlay_shadow(app, glass, false))
                 .opacity(if over { 0.96 } else { 0.78 })
+                .transition()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .child(if drag.is_dir {
                     crate::ui::file_icons::folder_type_icon(
                         drag.path.clone(),

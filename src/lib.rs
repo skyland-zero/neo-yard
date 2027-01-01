@@ -229,7 +229,6 @@ pub fn App() -> impl IntoElement {
                         mode,
                         if open { "liquid" } else { "snappy" },
                     );
-                    let unmount_ms = crate::ui::tokens::scaled_ms(mode, 420.0).max(160.0) as u64;
                     let hp = sb_progress.clone();
                     let gen_ref = sb_anim_gen.clone();
                     spawn(async move {
@@ -251,7 +250,7 @@ pub fn App() -> impl IntoElement {
                                 sb_mounted.set(true);
                                 // Wait one frame so the freshly mounted sidebar lays out at full
                                 // width inside the 0px clip slot before animating the slot open.
-                                timer(std::time::Duration::from_millis(16)).await;
+                                next_frame().await;
                                 if gen_ref.get() != g {
                                     return;
                                 }
@@ -263,8 +262,7 @@ pub fn App() -> impl IntoElement {
                             state.file_hover.set(None);
                             crate::ui::tokens::animate_panel_scoped(&sb_slot_ref, mode);
                             sb_slot_open.set(false);
-                            hp.spring(0.0, fade_spring);
-                            timer(std::time::Duration::from_millis(unmount_ms)).await;
+                            let _ = hp.spring(0.0, fade_spring).await;
                             if gen_ref.get() == g {
                                 sb_mounted.set(false);
                             }
@@ -298,7 +296,6 @@ pub fn App() -> impl IntoElement {
                         mode,
                         if open { "liquid" } else { "snappy" },
                     );
-                    let unmount_ms = crate::ui::tokens::scaled_ms(mode, 420.0).max(160.0) as u64;
                     let hp = rd_progress.clone();
                     let gen_ref = rd_anim_gen.clone();
                     spawn(async move {
@@ -315,7 +312,7 @@ pub fn App() -> impl IntoElement {
                             if !rd_mounted.get_untracked() {
                                 hp.set(0.0);
                                 rd_mounted.set(true);
-                                timer(std::time::Duration::from_millis(16)).await;
+                                next_frame().await;
                                 if gen_ref.get() != g {
                                     return;
                                 }
@@ -326,8 +323,7 @@ pub fn App() -> impl IntoElement {
                         } else {
                             crate::ui::tokens::animate_panel_scoped(&rd_slot_ref, mode);
                             rd_slot_open.set(false);
-                            hp.spring(0.0, fade_spring);
-                            timer(std::time::Duration::from_millis(unmount_ms)).await;
+                            let _ = hp.spring(0.0, fade_spring).await;
                             if gen_ref.get() == g {
                                 rd_mounted.set(false);
                             }

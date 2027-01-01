@@ -175,7 +175,7 @@ fn seg_btn(
                 Vec::new()
             }
         }))
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.95))
         .on_press(on_press)
@@ -267,7 +267,7 @@ pub fn csv_mode_pill(state: AppState, tab: &TabItem) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.95))
                 .on_press(move || state.set_file_view_mode(&t1, FileViewMode::Preview))
@@ -299,7 +299,7 @@ pub fn csv_mode_pill(state: AppState, tab: &TabItem) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.95))
                 .on_press(move || state.set_file_view_mode(&t2, FileViewMode::Source))
@@ -483,7 +483,7 @@ pub fn csv_table_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                         .rounded_full()
                                         .items_center()
                                         .justify_center()
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                         .hover(move |s| {
                                             s.bg(hover_surface_bg(
@@ -513,7 +513,7 @@ pub fn csv_table_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                         .rounded_full()
                                         .items_center()
                                         .justify_center()
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                         .hover(move |s| {
                                             s.bg(hover_surface_bg(
@@ -647,7 +647,7 @@ pub fn csv_table_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                                 slate_a(0.07)
                                             }
                                         })
-                                        .transition_colors()
+                                        .transition()
                                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                         .hover(move |s| {
                                             s.bg(hover_surface_bg(

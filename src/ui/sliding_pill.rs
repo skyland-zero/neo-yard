@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 
 use crate::state::store::AppState;
 use crate::ui::glass::{selected_pill_bg, selected_pill_shadow};
-use crate::ui::tokens::{motion_enabled, spring_for};
+use crate::ui::tokens::{HOVER_MS, motion_enabled, scaled_ms, spring_for};
 
 #[derive(Clone)]
 pub struct SlidingPillTrack {
@@ -162,7 +162,9 @@ impl SlidingPillTrack {
                     } else {
                         0.0_f32
                     }
-                });
+                })
+                .transition_opacity()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS));
             let sh_layers = selected_pill_shadow(app, glass);
             if !sh_layers.is_empty() {
                 v = v.shadow(sh_layers);

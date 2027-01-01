@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use nsh_base::input;
 use nsh_core::JsonValue;
+use nsh_core::animation::{Easing, Keyframe, KeyframeTiming, StepPosition};
 use nsh_core::keymap::Modifiers;
 use nsh_core::canvas::{CanvasTextAlign, CanvasTextBaseline};
 use nsh_core::prelude::*;
@@ -870,8 +871,8 @@ fn copy_selection(term: &Rc<LiveTerm>, cx: &Scope<YardTerminalEvent>, clear: boo
 }
 
 const CURSOR_HIDDEN_LIMIT: Duration = Duration::from_millis(250);
-const CURSOR_BLINK_PERIOD: Duration = Duration::from_millis(530);
-const CURSOR_SOLID_AFTER_TYPE: Duration = Duration::from_millis(500);
+const CURSOR_BLINK_PERIOD_MS: f32 = 530.0;
+const CURSOR_SOLID_AFTER_TYPE_MS: f32 = 500.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct CursorCell {
@@ -964,36 +965,45 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
     let pane_cursor = signal(Cursor::Text);
     cleanup(move || clear_active_sb_if(sb_drag_id));
     let typed_seen = Rc::new(Cell::new(false));
-    let last_type = Rc::new(Cell::new(Instant::now() - CURSOR_SOLID_AFTER_TYPE));
-    let blink_on = signal(true);
-    let note_typed: Rc<dyn Fn()> = {
-        let typed_seen = Rc::clone(&typed_seen);
-        let last_type = Rc::clone(&last_type);
+    let blink_opacity = animated_value(1.0);
+    let restart_blink: Rc<dyn Fn()> = {
+        let blink_opacity = blink_opacity.clone();
+        let blink_prop = props.cursor_blink;
         Rc::new(move || {
-            typed_seen.set(true);
-            last_type.set(Instant::now());
-            if !blink_on.get_untracked() {
-                blink_on.set(true);
+            blink_opacity.stop();
+            blink_opacity.set(1.0);
+            if !focused.get_untracked() || !blink_prop.get_untracked() || reduce_motion() {
+                return;
             }
+            // Hard on/off blink runs natively on the platform animation graph:
+            // solid dwell (delay) -> on for half a cycle -> off for half a cycle.
+            let frames = [
+                Keyframe::at(0.0, 1.0).ease(Easing::Steps(1, StepPosition::JumpEnd)),
+                Keyframe::at(0.5, 0.0),
+            ];
+            let timing = KeyframeTiming::new(CURSOR_BLINK_PERIOD_MS * 2.0)
+                .delay(CURSOR_SOLID_AFTER_TYPE_MS)
+                .infinite();
+            blink_opacity.keyframes(frames, timing);
         })
     };
     {
-        let last_type = Rc::clone(&last_type);
+        let restart = Rc::clone(&restart_blink);
         let blink_prop = props.cursor_blink;
-        spawn(async move {
-            loop {
-                timer(CURSOR_BLINK_PERIOD).await;
-                let active = focused.get_untracked() && blink_prop.get_untracked();
-                if !active || last_type.get().elapsed() < CURSOR_SOLID_AFTER_TYPE {
-                    if !blink_on.get_untracked() {
-                        blink_on.set(true);
-                    }
-                    continue;
-                }
-                blink_on.update(|b| *b = !*b);
-            }
+        effect(move || {
+            let _ = focused.get();
+            let _ = blink_prop.get();
+            untracked(|| restart());
         });
     }
+    let note_typed: Rc<dyn Fn()> = {
+        let typed_seen = Rc::clone(&typed_seen);
+        let restart = Rc::clone(&restart_blink);
+        Rc::new(move || {
+            typed_seen.set(true);
+            restart();
+        })
+    };
 
     let metrics = computed(move || {
         let raw_primary = props
@@ -1394,9 +1404,6 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
                     };
                     let (w, h) = (width(), metrics.with(|m| m.line_h));
                     let has_focus = focused.get();
-                    if has_focus && !blink_on.get() {
-                        return Painter::new();
-                    }
                     let color = draw::hsla(
                         c.color
                             .unwrap_or_else(|| theme.get().palette.cursor.into()),
@@ -1466,7 +1473,7 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
                     let Some((c, Some((ch, _, bold)))) = place.get() else {
                         return Painter::new();
                     };
-                    if !focused.get() || !blink_on.get() || c.style != "block" {
+                    if !focused.get() || c.style != "block" {
                         return Painter::new();
                     }
                     let m = metrics.get();
@@ -1491,6 +1498,7 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
                     .overflow_hidden()
                     .bind_translate_x(&glide_outer.x)
                     .bind_translate_y(&glide_outer.y)
+                    .bind_opacity(&blink_opacity)
                     .pointer_events(PointerEvents::None)
                     .child(body)
                     .child(character)
@@ -1650,12 +1658,10 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
             })
             .on_focus(move || {
                 focused.set(true);
-                blink_on.set(true);
                 term_focus.send_focus(true);
             })
             .on_blur(move || {
                 focused.set(false);
-                blink_on.set(true);
                 term_blur.send_focus(false);
             })
     };

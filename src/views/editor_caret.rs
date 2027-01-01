@@ -17,11 +17,9 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
-
 use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection, EditorStyles};
 use nsh_base::text_view::PartStyle;
-use nsh_core::animation::Easing;
+use nsh_core::animation::{Easing, Keyframe, KeyframeTiming};
 use nsh_core::element::{Style, StyleRefinement};
 use nsh_core::prelude::*;
 
@@ -31,11 +29,11 @@ use crate::ui::tokens::{motion_enabled, spring_for, tok};
 const CARET_W: f32 = 2.0;
 const GLIDE_MAX_DX: f32 = 260.0;
 const GLIDE_MAX_DY: f32 = 240.0;
-const BLINK_INITIAL_DWELL_MS: u64 = 500;
+const BLINK_INITIAL_DWELL_MS: f32 = 500.0;
 const BLINK_FADE_OUT_MS: f32 = 200.0;
-const BLINK_OFF_DWELL_MS: u64 = 180;
+const BLINK_OFF_DWELL_MS: f32 = 180.0;
 const BLINK_FADE_IN_MS: f32 = 180.0;
-const BLINK_ON_DWELL_MS: u64 = 420;
+const BLINK_ON_DWELL_MS: f32 = 420.0;
 
 /// Returns whether a caret transition from `prev` to `next` should smoothly glide
 /// instead of snapping immediately.
@@ -87,7 +85,6 @@ pub struct EditorCaretController {
     last_pos: Rc<Cell<Option<(f32, f32)>>>,
     min_text_x: Rc<Cell<f32>>,
     viewport: Rc<Cell<(f32, f32)>>,
-    blink_gen: Rc<Cell<u64>>,
     sync_gen: Rc<Cell<u64>>,
 }
 
@@ -95,15 +92,12 @@ impl EditorCaretController {
     pub fn new(state: AppState, ed_ref: ComponentRef<nsh_base::Editor>) -> Self {
         let alive = Rc::new(Cell::new(true));
         let alive_drop = alive.clone();
-        let blink_gen = Rc::new(Cell::new(0u64));
-        let blink_drop = blink_gen.clone();
         cleanup(move || {
             alive_drop.set(false);
-            blink_drop.set(blink_drop.get().wrapping_add(1));
         });
 
         let initial_h = state.editor_line_height_px_untracked().max(12.0);
-        Self {
+        let ctl = Self {
             state,
             ed_ref,
             x_av: animated_value(0.0),
@@ -118,9 +112,28 @@ impl EditorCaretController {
             last_pos: Rc::new(Cell::new(None)),
             min_text_x: Rc::new(Cell::new(0.0)),
             viewport: Rc::new(Cell::new((800.0, 600.0))),
-            blink_gen,
             sync_gen: Rc::new(Cell::new(0)),
+        };
+        {
+            let ctl = ctl.clone();
+            effect(move || {
+                let mode = ctl.state.motion_mode.get();
+                untracked(|| {
+                    if !ctl.focused.get() || !ctl.in_view.get() {
+                        return;
+                    }
+                    if ctl.multi_cursor.get_untracked() {
+                        return;
+                    }
+                    if motion_enabled(mode) {
+                        ctl.restart_blink();
+                    } else {
+                        ctl.stop_blink(1.0);
+                    }
+                });
+            });
         }
+        ctl
     }
 
     /// Reactive `EditorStyles` that hides the native hard-blinking caret only while
@@ -197,7 +210,6 @@ impl EditorCaretController {
     }
 
     fn stop_blink(&self, target_opacity: f32) {
-        self.blink_gen.set(self.blink_gen.get().wrapping_add(1));
         self.opacity_av.stop();
         self.opacity_av.set(target_opacity);
     }
@@ -292,8 +304,6 @@ impl EditorCaretController {
     }
 
     fn restart_blink(&self) {
-        let g = self.blink_gen.get().wrapping_add(1);
-        self.blink_gen.set(g);
         self.opacity_av.stop();
         self.opacity_av.set(1.0);
 
@@ -303,38 +313,24 @@ impl EditorCaretController {
             return;
         }
 
-        let this = self.clone();
-        spawn(async move {
-            timer(Duration::from_millis(BLINK_INITIAL_DWELL_MS)).await;
-            while this.alive.get()
-                && this.blink_gen.get() == g
-                && this.focused.get()
-                && this.in_view.get()
-                && !this.multi_cursor.get_untracked()
-            {
-                let cur_mode = this.state.motion_mode.get_untracked();
-                if !untracked(|| motion_enabled(cur_mode)) {
-                    this.opacity_av.stop();
-                    this.opacity_av.set(1.0);
-                    return;
-                }
-                this.opacity_av
-                    .timing(0.0, BLINK_FADE_OUT_MS, Easing::EaseInOut);
-                timer(Duration::from_millis(
-                    BLINK_FADE_OUT_MS as u64 + BLINK_OFF_DWELL_MS,
-                ))
-                .await;
-                if !this.alive.get() || this.blink_gen.get() != g {
-                    return;
-                }
-                this.opacity_av
-                    .timing(1.0, BLINK_FADE_IN_MS, Easing::EaseInOut);
-                timer(Duration::from_millis(
-                    BLINK_FADE_IN_MS as u64 + BLINK_ON_DWELL_MS,
-                ))
-                .await;
-            }
-        });
+        // One full native keyframe cycle on the platform animation graph:
+        // solid dwell -> fade out -> dim dwell -> fade in -> solid dwell.
+        let cycle =
+            BLINK_FADE_OUT_MS + BLINK_OFF_DWELL_MS + BLINK_FADE_IN_MS + BLINK_ON_DWELL_MS;
+        let o1 = BLINK_FADE_OUT_MS / cycle;
+        let o2 = (BLINK_FADE_OUT_MS + BLINK_OFF_DWELL_MS) / cycle;
+        let o3 = (BLINK_FADE_OUT_MS + BLINK_OFF_DWELL_MS + BLINK_FADE_IN_MS) / cycle;
+        let frames = [
+            Keyframe::at(0.0, 1.0).ease(Easing::EaseInOut),
+            Keyframe::at(o1, 0.0).ease(Easing::Linear),
+            Keyframe::at(o2, 0.0).ease(Easing::EaseInOut),
+            Keyframe::at(o3, 1.0).ease(Easing::Linear),
+            Keyframe::at(1.0, 1.0),
+        ];
+        let timing = KeyframeTiming::new(cycle)
+            .delay(BLINK_INITIAL_DWELL_MS)
+            .infinite();
+        self.opacity_av.keyframes(frames, timing);
     }
 }
 

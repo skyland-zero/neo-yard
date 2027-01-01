@@ -52,7 +52,7 @@ use crate::ui::glass_menu::{
     glass_menu_item, glass_menu_item_checked, glass_menu_section_label, glass_menu_separator,
 };
 use crate::ui::tokens::{
-    GAP, HOVER_MS, POP_MS, TOP_BAR_H, agent_color_name, animate_panel_scoped, black_a,
+    GAP, HOVER_MS, TOP_BAR_H, agent_color_name, animate_panel_scoped, black_a,
     color_alpha, motion_enabled, rgba_u8, scaled_ms, slate_a, spring_for, tok, tok_hex, white_a,
 };
 use crate::ui::tooltip::glass_tooltip;
@@ -111,7 +111,7 @@ fn action_chip(
                 slate_a(0.10)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.94))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -349,7 +349,9 @@ fn live_terminal_pane(state: AppState, group_id: String, tab: TabItem) -> impl I
                 0.0
             }
         })
-        .cursor_blink(move || state.term_cursor_blink.get())
+        .cursor_blink(move || {
+            state.term_cursor_blink.get() && motion_enabled(state.motion_mode.get())
+        })
         .cursor_rounded(move || state.term_cursor_rounded.get())
         .accessibility_label(Some(SharedString::from(term_title)))
         .on_input(move |s: &String| last_input.set(s.clone()))
@@ -1322,7 +1324,7 @@ fn diff_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                                     .rounded_full()
                                     .items_center()
                                     .justify_center()
-                                    .transition_colors()
+                                    .transition()
                                     .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                                     .hover(move |s| {
                                         s.bg(hover_surface_bg(
@@ -1572,7 +1574,7 @@ fn md_mode_pill(state: AppState, tab: &TabItem) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.95))
                 .on_press(move || state.set_md_mode(&tid_live, MarkdownMode::Live))
@@ -1604,7 +1606,7 @@ fn md_mode_pill(state: AppState, tab: &TabItem) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.95))
                 .on_press(move || state.set_md_mode(&tid_src, MarkdownMode::Source))
@@ -1636,7 +1638,7 @@ fn md_mode_pill(state: AppState, tab: &TabItem) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .active(|s| s.scale(0.95))
                 .on_press(move || state.set_md_mode(&tid_read, MarkdownMode::Reader))
@@ -1992,7 +1994,7 @@ fn find_pill(state: AppState, tab: Option<TabItem>) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .hover(move |s| {
                     s.bg(hover_surface_bg(
@@ -2012,7 +2014,7 @@ fn find_pill(state: AppState, tab: Option<TabItem>) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .hover(move |s| {
                     s.bg(hover_surface_bg(
@@ -2032,7 +2034,7 @@ fn find_pill(state: AppState, tab: Option<TabItem>) -> impl IntoElement {
                 .rounded_full()
                 .items_center()
                 .justify_center()
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                 .hover(move |s| {
                     s.bg(hover_surface_bg(
@@ -3019,7 +3021,7 @@ fn pane_tab_pill(
                                 tok(state.appearance.get(), "fg-secondary")
                             }
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .number_of_lines(1)
                         .pointer_events(PointerEvents::None),
@@ -3170,7 +3172,7 @@ fn top_bar_icon_btn(
                 black_a(0.0)
             }
         })
-        .transition_colors()
+        .transition()
         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
         .active(|s| s.scale(0.90))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -3528,7 +3530,7 @@ fn pane_island(
                                 black_a(0.0)
                             }
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .active(|s| s.scale(0.90))
                         .on_mouse_enter(move |_: &MouseEvent| plus_hover.set(true))
@@ -3802,7 +3804,7 @@ fn pane_island(
                                 black_a(0.0)
                             }
                         })
-                        .transition_colors()
+                        .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
                         .active(|s| s.scale(0.90))
                         .on_mouse_enter(move |_: &MouseEvent| ovf_hover.set(true))
@@ -3956,7 +3958,6 @@ fn pane_island(
             fg.set(g);
             let mode = state.motion_mode.get_untracked();
             let anim = motion_enabled(mode);
-            let exit_ms = scaled_ms(mode, POP_MS) as u64;
             let gen_ref = fg.clone();
             let hp = fp.clone();
             spawn(async move {
@@ -3982,8 +3983,7 @@ fn pane_island(
                             return;
                         }
                         if anim {
-                            hp.spring(0.0, spring_for(mode, "snappy"));
-                            timer(std::time::Duration::from_millis(exit_ms.max(80))).await;
+                            let _ = hp.spring(0.0, spring_for(mode, "snappy")).await;
                             if gen_ref.get() == g {
                                 displayed_find.set(None);
                             }

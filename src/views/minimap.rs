@@ -1104,7 +1104,7 @@ pub fn editor_minimap(
                         slate_a(0.07)
                     }
                 })
-                .transition_colors()
+                .transition()
                 .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS)),
         )
 }
