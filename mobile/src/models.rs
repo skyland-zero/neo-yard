@@ -271,6 +271,8 @@ pub enum ChatItem {
         status: ToolStatus,
         diff_stats: Option<(u32, u32)>,
         file_id: Option<String>,
+        #[serde(default)]
+        diff: Option<String>,
     },
     Assistant {
         id: String,
@@ -1136,6 +1138,55 @@ pub fn short_tab_label(session: &AgentSession) -> String {
 }
 
 /// Single-line status text shown inside the docked pill above ComposeBar.
+/// Derives a concise single-line activity label while the agent is `Working`.
+/// Prefers an active running tool, then a trailing thought block ("思考中"),
+/// then any non-generic session summary, falling back to "回复中…".
+pub fn working_activity_text(chat: &[ChatItem], active_summary: Option<&str>) -> String {
+    if let Some(ChatItem::Tool { name, .. }) = chat
+        .iter()
+        .rev()
+        .find(|item| matches!(item, ChatItem::Tool { status: ToolStatus::Running, .. }))
+    {
+        let tool = name.trim();
+        return if tool.is_empty() {
+            "正在执行工具…".to_owned()
+        } else {
+            format!("正在执行 · {tool}")
+        };
+    }
+    if let Some(ChatItem::Thought { duration, .. }) = chat.last() {
+        let dur = duration.trim();
+        return if dur.is_empty() || dur == "—" {
+            "思考中…".to_owned()
+        } else {
+            format!("思考中 · {dur}")
+        };
+    }
+    let detail = active_summary.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && *s != "运行中"
+            && *s != "正在工作"
+            && *s != "Agent 正在执行任务"
+    });
+    match detail {
+        Some(msg) => msg.to_owned(),
+        None => "回复中…".to_owned(),
+    }
+}
+
+/// Single-line text for the unified session status capsule, including
+/// `Working` sub-states derived from the live transcript (`思考中`, active tool).
+pub fn single_line_session_status_text(
+    display: &SessionDisplayState,
+    chat: &[ChatItem],
+    active_summary: Option<&str>,
+) -> String {
+    match display {
+        SessionDisplayState::Working => working_activity_text(chat, active_summary),
+        _ => single_line_status_text(display, active_summary),
+    }
+}
+
 pub fn single_line_status_text(
     display: &SessionDisplayState,
     active_summary: Option<&str>,
@@ -1368,6 +1419,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
                     status: ToolStatus::Done,
                     diff_stats: None,
                     file_id: None,
+                    diff: None,
                 },
                 ChatItem::Tool {
                     id: "m4".into(),
@@ -1377,6 +1429,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
                     status: ToolStatus::Done,
                     diff_stats: Some((186, 0)),
                     file_id: Some("hc_updater".into()),
+                    diff: None,
                 },
                 ChatItem::Tool {
                     id: "m5".into(),
@@ -1386,6 +1439,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
                     status: ToolStatus::Done,
                     diff_stats: None,
                     file_id: None,
+                    diff: None,
                 },
                 ChatItem::Assistant {
                     id: "m6".into(),
@@ -1451,6 +1505,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
                     status: ToolStatus::Done,
                     diff_stats: Some((42, 11)),
                     file_id: Some("deploy".into()),
+                    diff: None,
                 },
                 ChatItem::Assistant {
                     id: "g3".into(),
@@ -1516,6 +1571,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
                     status: ToolStatus::Running,
                     diff_stats: Some((94, 8)),
                     file_id: Some("overlays".into()),
+                    diff: None,
                 },
             ],
             terminal: vec![
@@ -1573,6 +1629,7 @@ pub fn initial_agents() -> Vec<AgentSession> {
                     status: ToolStatus::Running,
                     diff_stats: None,
                     file_id: None,
+                    diff: None,
                 },
             ],
             terminal: vec![
@@ -1914,6 +1971,65 @@ mod tests {
                 None
             ),
             "vps 离线 · 只读缓存"
+        );
+    }
+
+    #[test]
+    fn working_activity_reports_running_tool_thought_and_fallbacks() {
+        let thought_no_dur = vec![ChatItem::Thought {
+            id: "t1".into(),
+            text: "analyzing".into(),
+            duration: String::new(),
+        }];
+        assert_eq!(working_activity_text(&thought_no_dur, Some("运行中")), "思考中…");
+
+        let thought_with_dur = vec![ChatItem::Thought {
+            id: "t2".into(),
+            text: "analyzing".into(),
+            duration: "2.4s".into(),
+        }];
+        assert_eq!(
+            working_activity_text(&thought_with_dur, Some("运行中")),
+            "思考中 · 2.4s"
+        );
+
+        let running_tool = vec![
+            ChatItem::Tool {
+                id: "c1".into(),
+                name: "Bash".into(),
+                summary: "cargo test".into(),
+                output: None,
+                status: ToolStatus::Running,
+                diff_stats: None,
+                file_id: None,
+                diff: None,
+            },
+            ChatItem::Thought {
+                id: "t3".into(),
+                text: "waiting".into(),
+                duration: String::new(),
+            },
+        ];
+        assert_eq!(
+            working_activity_text(&running_tool, Some("运行中")),
+            "正在执行 · Bash"
+        );
+
+        let assistant_done = vec![ChatItem::Assistant {
+            id: "a1".into(),
+            text: "hi".into(),
+        }];
+        assert_eq!(
+            working_activity_text(&assistant_done, Some("运行 cargo test")),
+            "运行 cargo test"
+        );
+        assert_eq!(
+            working_activity_text(&assistant_done, Some("运行中")),
+            "回复中…"
+        );
+        assert_eq!(
+            single_line_session_status_text(&SessionDisplayState::Working, &thought_no_dur, None),
+            "思考中…"
         );
     }
 }

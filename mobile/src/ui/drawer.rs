@@ -1,27 +1,23 @@
 //! Left slide-out Liquid Glass session drawer: filters, session switching,
 //! footer navigation shortcuts and the add-host CTA.
 
-use nsh_core::element::{ResponderEvent, TouchClaim};
 use nsh_core::prelude::*;
 use nsh_core::{PanActivation, PanDirection};
 
-use crate::anim::Anim;
+use crate::anim::{Anim, DRAWER_W, drawer_should_settle_open, settle_drawer};
 use crate::models::{
     AgentCliKind, AgentSession, AgentStatus, InboxFilter, MainTab, SESSION_PAGE_SIZE,
     now_epoch_ms, sort_agent_sessions, split_sessions_active_archived,
 };
 use crate::state::AppState;
-use crate::theme::{
-    FONT_MONO, allow_box_shadows, motion_enabled, rgba_u8, spring_for, white_a, with_alpha,
-};
+use crate::theme::{FONT_MONO, allow_box_shadows, rgba_u8, white_a, with_alpha};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
     GlassOpts, PillTone, action_pill, box_shadow, glass_surface, press_fx, project_badge,
 };
 
-pub const DRAWER_W: f32 = 308.0;
-pub const DRAWER_OPEN_DISTANCE: f32 = DRAWER_W + 24.0;
+pub const DRAWER_OPEN_DISTANCE: f32 = DRAWER_W;
 
 fn drawer_circle_button(
     state: &AppState,
@@ -202,24 +198,19 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
     let more_limit = signal(SESSION_PAGE_SIZE);
 
     let st_root = state.clone();
+    let st_root_pan = state.clone();
+    let st_root_end = state.clone();
     let st_scrim = state.clone();
-    let st_scrim_blur = state.clone();
     let st_scrim_press = state.clone();
+    let progress = anim.drawer_x.interpolate(&[0.0, DRAWER_W], &[0.0, 1.0]);
 
+    // Opacity-only scrim: avoids per-frame full-screen Android backdrop blur
+    // recording and the abrupt blur pop when `drawer_open` toggles on release.
     let scrim = view()
         .absolute()
         .inset_0()
         .bg(move || st_scrim.palette.get().scrim)
-        .bind_opacity(&anim.drawer)
-        .style_with(move |s| {
-            if st_scrim_blur.drawer_open.get() && st_scrim_blur.glass_blur_px.get() > 0.0 {
-                let radius =
-                    (st_scrim_blur.glass_blur_px.get() * 0.35).round().max(2.0);
-                s.backdrop_blur(px(radius))
-            } else {
-                s
-            }
-        })
+        .bind_opacity(&progress)
         .on_press(move || st_scrim_press.drawer_open.set(false));
 
     // Header
@@ -415,7 +406,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         .scrollbar(false)
         .child(
             view().gap(px(8.0)).pb(px(8.0)).child(dynamic(move || {
-                if !st_list.drawer_open.get() {
+                if !st_list.drawer_open.get() && !anim.drawer_keep_mounted.get() {
                     return view();
                 }
                 let f = filter.get();
@@ -710,49 +701,16 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
     .w(relative(1.0))
     .h(relative(1.0));
 
-    let st_rel = state.clone();
-    let st_term = state.clone();
-    let anim_move = anim;
-    let anim_rel = anim;
-    let anim_term = anim;
     let panel = view()
         .relative()
         .z_index(2)
         .w(px(DRAWER_W))
         .h(relative(1.0))
-        .bind_translate_x(&anim.drawer.interpolate(
-            &[0.0, 1.0],
-            &[-DRAWER_OPEN_DISTANCE, 0.0],
-        ))
-        .bind_opacity(&anim.drawer.interpolate(&[0.0, 1.0], &[0.88, 1.0]))
-        .claim_touches(TouchClaim::on_pan(
-            PanActivation::horizontal(px(10.0), px(12.0)).direction(PanDirection::Left),
-        ))
-        .on_responder_move(move |e: &ResponderEvent| {
-            let dx = e.gesture.delta.x.0.min(0.0);
-            let progress = (1.0 + dx / DRAWER_OPEN_DISTANCE).clamp(0.0, 1.0);
-            anim_move.drawer.set(progress);
-        })
-        .on_responder_release(move |e: &ResponderEvent| {
-            let dx = e.gesture.delta.x.0;
-            let vx = e.gesture.vx;
-            let mode = st_rel.motion_mode.get_untracked();
-            if dx < -90.0 || vx < -450.0 {
-                st_rel.drawer_open.set(false);
-            } else if motion_enabled(mode) {
-                let _ = anim_rel.drawer.spring(1.0, spring_for(mode, "liquid"));
-            } else {
-                anim_rel.drawer.set(1.0);
-            }
-        })
-        .on_responder_terminate(move |_: &ResponderEvent| {
-            let mode = st_term.motion_mode.get_untracked();
-            if motion_enabled(mode) {
-                let _ = anim_term.drawer.spring(1.0, spring_for(mode, "liquid"));
-            } else {
-                anim_term.drawer.set(1.0);
-            }
-        })
+        .bind_translate_x(
+            &anim
+                .drawer_x
+                .interpolate(&[0.0, DRAWER_W], &[-(DRAWER_W + 2.0), 0.0]),
+        )
         .child(glass);
 
     view()
@@ -766,6 +724,21 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
             } else {
                 PointerEvents::None
             }
+        })
+        .pan_values(Some(&anim.drawer_x), None)
+        .pan_activation(
+            PanActivation::horizontal(px(8.0), px(14.0)).direction(PanDirection::Left),
+        )
+        .pan_enabled(move || st_root_pan.drawer_open.get())
+        .on_pan_start(move |_: &PanEvent| {
+            if !anim.drawer_keep_mounted.get_untracked() {
+                anim.drawer_keep_mounted.set(true);
+            }
+        })
+        .on_pan_end(move |e: &PanEvent| {
+            let x = e.value_x.unwrap_or(DRAWER_W + e.translation.x.0);
+            let open = drawer_should_settle_open(true, x, e.velocity_x, e.cancelled);
+            settle_drawer(&st_root_end, anim, open, x, e.velocity_x);
         })
         .child(scrim)
         .child(panel)

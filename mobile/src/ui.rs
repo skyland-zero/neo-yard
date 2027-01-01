@@ -315,7 +315,11 @@ pub fn glass_surface(state: &AppState, opts: GlassOpts, content: impl IntoElemen
             }
 
             let layers: Vec<BoxShadow> = if use_native_glass {
-                if p.dark {
+                // On Android, skip the moving 22px drop-shadow pass while keeping
+                // the live AGSL Glass shader rim and highlight intact.
+                if android {
+                    Vec::new()
+                } else if p.dark {
                     vec![box_shadow(0.0, 8.0, 22.0, 0.0, black_a(0.38), false)]
                 } else {
                     vec![box_shadow(0.0, 8.0, 22.0, 0.0, black_a(0.11), false)]

@@ -309,6 +309,8 @@ pub enum ChatItemKind {
         diff_stats: Option<(u32, u32)>,
         #[serde(default)]
         file_path: Option<String>,
+        #[serde(default)]
+        diff: Option<String>,
     },
     SystemNote {
         #[serde(default)]
@@ -788,6 +790,7 @@ mod tests {
                         status: ToolStatus::Running,
                         diff_stats: Some((3, 1)),
                         file_path: Some("src/lib.rs".into()),
+                        diff: None,
                     },
                 }],
                 cursor: TranscriptCursor::new("/tmp/s.jsonl"),
@@ -833,6 +836,7 @@ mod tests {
                 status: ToolStatus::Done,
                 diff_stats: None,
                 file_path: None,
+                diff: None,
             }
         );
 

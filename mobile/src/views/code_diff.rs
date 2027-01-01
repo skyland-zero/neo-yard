@@ -18,13 +18,11 @@ use crate::ui::{
 };
 
 pub fn diff_row(state: &AppState, l: &DiffLine) -> View {
-    let p_snapshot = state.palette.get_untracked();
+    diff_row_with_num_width(state, l, 32.0)
+}
+
+pub fn diff_row_with_num_width(state: &AppState, l: &DiffLine, num_w: f32) -> View {
     let kind = l.kind;
-    let fg = match kind {
-        DiffLineKind::Add => p_snapshot.git_add,
-        DiffLineKind::Del => p_snapshot.git_del,
-        DiffLineKind::Ctx => p_snapshot.fg_secondary,
-    };
     let prefix = match kind {
         DiffLineKind::Add => "+",
         DiffLineKind::Del => "-",
@@ -35,27 +33,30 @@ pub fn diff_row(state: &AppState, l: &DiffLine) -> View {
         _ => l.new_no.or(l.old_no),
     };
     let no_text = match no {
-        Some(n) => format!("{:>2}", n),
-        None => "  ".to_owned(),
+        Some(n) => format!("{n}"),
+        None => String::new(),
     };
     let text_value = if l.text.is_empty() {
         " ".to_owned()
     } else {
         l.text.clone()
     };
-    let num_color = if kind == DiffLineKind::Ctx {
-        p_snapshot.fg_dim
-    } else {
-        fg
-    };
 
     let st_style = state.clone();
+    let st_num = state.clone();
+    let st_pfx = state.clone();
+    let st_txt = state.clone();
+    let fg_for = move |p: &crate::theme::Palette| match kind {
+        DiffLineKind::Add => p.git_add,
+        DiffLineKind::Del => p.git_del,
+        DiffLineKind::Ctx => p.fg_secondary,
+    };
     view()
         .flex_row()
         .items_start()
-        .px(px(10.0))
+        .px(px(8.0))
         .py(px(2.0))
-        .gap(px(8.0))
+        .gap(px(6.0))
         .style_with(move |s| {
             let p = st_style.palette.get();
             let bg = match kind {
@@ -67,17 +68,27 @@ pub fn diff_row(state: &AppState, l: &DiffLine) -> View {
                 }
                 DiffLineKind::Ctx => transparent_black(),
             };
-            let _ = bg;
             s.bg(bg)
         })
         .child(
-            text(no_text)
-                .font_family(FONT_MONO)
+            view()
                 .flex_shrink_0()
-                .w(px(28.0))
-                .text_size(px(11.0))
-                .line_height(px(18.0))
-                .text_color(num_color),
+                .w(px(num_w))
+                .items_end()
+                .child(
+                    text(no_text)
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .line_height(px(18.0))
+                        .text_color(move || {
+                            let p = st_num.palette.get();
+                            if kind == DiffLineKind::Ctx {
+                                p.fg_dim
+                            } else {
+                                fg_for(&p)
+                            }
+                        }),
+                ),
         )
         .child(
             text(prefix)
@@ -86,7 +97,7 @@ pub fn diff_row(state: &AppState, l: &DiffLine) -> View {
                 .w(px(10.0))
                 .text_size(px(11.5))
                 .line_height(px(18.0))
-                .text_color(fg),
+                .text_color(move || fg_for(&st_pfx.palette.get())),
         )
         .child(
             text(text_value)
@@ -95,7 +106,7 @@ pub fn diff_row(state: &AppState, l: &DiffLine) -> View {
                 .text_size(px(11.5))
                 .line_height(px(18.0))
                 .number_of_lines(1)
-                .text_color(fg),
+                .text_color(move || fg_for(&st_txt.palette.get())),
         )
 }
 

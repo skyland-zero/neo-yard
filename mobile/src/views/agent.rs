@@ -3,14 +3,13 @@
 //! sliding Chat/Terminal panes and the bottom dock with floating ApprovalBar /
 //! KeyStrip above a non-jumping ComposeBar.
 
-use nsh_core::element::{ResponderEvent, TouchClaim};
 use nsh_core::prelude::*;
-use nsh_core::PanActivation;
+use nsh_core::{PanActivation, PanDirection};
 
-use crate::anim::Anim;
+use crate::anim::{Anim, drawer_should_settle_open, settle_drawer};
 use crate::models::{
     AgentCliKind, AgentStatus, MobileTab, PanelMode, SessionDisplayState, format_tokens_compact,
-    project_tabs_for_session, short_tab_label, single_line_status_text,
+    project_tabs_for_session, short_tab_label, single_line_session_status_text,
 };
 use crate::state::AppState;
 use crate::theme::{
@@ -18,10 +17,8 @@ use crate::theme::{
     spring_for, with_alpha,
 };
 use crate::ui::compose::{approval_bar, compose_bar, key_strip};
-use crate::ui::detail_drawer::DETAIL_OPEN_DISTANCE;
-use crate::ui::drawer::DRAWER_OPEN_DISTANCE;
 use crate::ui::icons::{IconName, icon};
-use crate::ui::status_indicator::{display_indicator, working_dots};
+use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
     GlassFill, GlassOpts, PillTone, action_pill, box_shadow, glass_button, glass_surface,
     overlay_open, press_fx, project_badge,
@@ -192,11 +189,12 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
         )
 }
 
-/// Compact single-line status capsule docked directly above `ComposeBar`.
-/// Only renders in Chat mode while `SessionDisplayState::show_strip()` is true.
-fn docked_status_pill(state: &AppState, tablet: bool) -> View {
+/// Single-source-of-truth status capsule docked directly above `ComposeBar`
+/// (Chat) or `KeyStrip` (Terminal). Only renders while `show_strip()` is true.
+fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> View {
     let st_display = state.clone();
-    let display_state = computed(move || crate::session_status::active_session_display(&st_display));
+    let display_state =
+        computed(move || crate::session_status::active_dock_display(&st_display, mode));
     let progress = animated_value(0.0);
     let mounted = signal(false);
     let snapshot: Signal<Option<SessionDisplayState>> = signal(None);
@@ -209,12 +207,12 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
         let seq_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
         effect(move || {
             let current = display_state.get();
-            let visible = st.panel_mode.get() == PanelMode::Chat
+            let visible = st.panel_mode.get() == mode
                 && current
                     .as_ref()
                     .is_some_and(SessionDisplayState::show_strip);
-            let mode = st.motion_mode.get_untracked();
-            let anim = motion_enabled(mode);
+            let motion = st.motion_mode.get_untracked();
+            let anim = motion_enabled(motion);
             let g = seq_gen.get().wrapping_add(1);
             seq_gen.set(g);
             let gen_ref = seq_gen.clone();
@@ -231,7 +229,7 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
                         if !was_mounted {
                             if anim {
                                 sp_run.set(0.0);
-                                sp_run.spring(1.0, spring_for(mode, "snappy"));
+                                sp_run.spring(1.0, spring_for(motion, "snappy"));
                             } else {
                                 sp_run.set(1.0);
                             }
@@ -240,10 +238,10 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
                         }
                     }
                 } else if anim {
-                    sp_run.spring(0.0, spring_for(mode, "snappy"));
+                    sp_run.spring(0.0, spring_for(motion, "snappy"));
                     timer(std::time::Duration::from_millis(160)).await;
                     if gen_ref.get() == g
-                        && (st.panel_mode.get_untracked() != PanelMode::Chat
+                        && (st.panel_mode.get_untracked() != mode
                             || display_state
                                 .get_untracked()
                                 .as_ref()
@@ -272,7 +270,6 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
         let st_fg = st_slot.clone();
         let st_sum = st_slot.clone();
         let st_gate = st_slot.clone();
-        let is_working = matches!(display, SessionDisplayState::Working);
         let is_warn = matches!(
             display,
             SessionDisplayState::OfflineCached { .. }
@@ -281,7 +278,7 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
         );
         let display_for_txt = display.clone();
         let marker = display_indicator(&st_slot, display.clone(), 7.0, move || {
-            st_gate.panel_mode.get() == PanelMode::Chat
+            st_gate.panel_mode.get() == mode
                 && (tablet || st_gate.active_tab.get() == MobileTab::Agent)
         });
 
@@ -302,10 +299,16 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
             .child(marker)
             .child(
                 text(move || {
-                    let summary = st_sum
+                    st_sum
                         .active_agent
-                        .with(|opt| opt.as_ref().map(|a| a.summary.clone()));
-                    single_line_status_text(&display_for_txt, summary.as_deref())
+                        .with(|opt| match opt.as_ref() {
+                            Some(agent) => single_line_session_status_text(
+                                &display_for_txt,
+                                &agent.chat,
+                                Some(&agent.summary),
+                            ),
+                            None => single_line_session_status_text(&display_for_txt, &[], None),
+                        })
                 })
                 .flex_1()
                 .min_w(px(0.0))
@@ -315,14 +318,7 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
                 .text_color(move || st_fg.palette.get().foreground),
             );
 
-        if is_working {
-            let st_dots = st_slot.clone();
-            let st_dg = st_slot.clone();
-            row = row.child(working_dots(&st_dots, 2.5, move || {
-                st_dg.panel_mode.get() == PanelMode::Chat
-                    && (tablet || st_dg.active_tab.get() == MobileTab::Agent)
-            }));
-        } else if let SessionDisplayState::OfflineCached { machine_id, .. } = display {
+        if let SessionDisplayState::OfflineCached { machine_id, .. } = display {
             let st_act = st_slot.clone();
             row = row.child(action_pill(
                 &st_slot,
@@ -332,10 +328,30 @@ fn docked_status_pill(state: &AppState, tablet: bool) -> View {
                 true,
                 move || st_act.reconnect_machine(&machine_id),
             ));
+        } else if let SessionDisplayState::Reconnecting { machine_id, .. } = display {
+            let st_act = st_slot.clone();
+            let mid = machine_id.clone();
+            if mode == PanelMode::Terminal || !mid.is_empty() {
+                row = row.child(action_pill(
+                    &st_slot,
+                    "重试",
+                    PillTone::Primary,
+                    true,
+                    false,
+                    move || {
+                        if mode == PanelMode::Terminal {
+                            st_act.retry_terminal();
+                        } else {
+                            st_act.reconnect_machine(&mid);
+                        }
+                    },
+                ));
+            }
         } else if matches!(
             display,
             SessionDisplayState::WaitingTranscript | SessionDisplayState::TranscriptError { .. }
-        ) {
+        ) && mode == PanelMode::Chat
+        {
             let st_act = st_slot.clone();
             row = row.child(action_pill(
                 &st_slot,
@@ -425,28 +441,14 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             let badge_color = crate::ui::badge_color_from_hex(&agent.badge_color);
             let badge = agent.project_badge.clone();
             let title = agent.title.clone();
-            let display = {
-                let machines = st.machines.get();
-                let machine = crate::session_status::machine_for_agent(&machines, &agent);
-                crate::session_status::resolve(&agent, machine)
-            };
-            let badge_label = match &display {
-                SessionDisplayState::OfflineCached { .. } => Some("离线缓存"),
-                SessionDisplayState::Reconnecting { .. } => Some("重连中"),
-                _ => None,
-            };
+            // Session status lives solely in the bottom docked capsule (and
+            // tab strip dots for background tabs), keeping the top bar clean.
             let mut row = view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .flex_1()
                 .min_w(px(0.0))
-                .child(display_indicator(&st, display, 10.0, {
-                    let st_act = st.clone();
-                    move || {
-                        tablet || st_act.active_tab.get() == crate::models::MobileTab::Agent
-                    }
-                }))
                 .child(project_badge(&badge, badge_color))
                 .child(
                     text(title)
@@ -457,14 +459,6 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                         .number_of_lines(1)
                         .text_color(move || st_arrow.palette.get().foreground),
                 );
-            if let Some(label) = badge_label {
-                row = row.child(
-                    text(label)
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.0))
-                        .text_color(move || st_arrow.palette.get().fg_dim),
-                );
-            }
             if !has_ctx {
                 row = row.child(icon(IconName::ChevronDown, 13.0, move || {
                     st_arrow.palette.get().fg_dim
@@ -831,11 +825,14 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         );
 
     // --- Chat / Terminal panes ---
+    // Keep `chat_pane` at a fixed full height (no per-frame container `mover`
+    // relayout during Android IME animations); `chat_view` adds the settled
+    // keyboard inset once to `content_padding_bottom` while `bottom_dock`
+    // rides the keyboard smoothly via `.mb_keyboard()`.
     let st_chat_pe = state.clone();
     let chat_pane = view()
         .absolute()
         .inset_0()
-        .mb_keyboard()
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, -28.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.985]))
@@ -854,12 +851,21 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     let st_term_pb_key = key_wrap_h;
 
     let st_term_pe = state.clone();
+    let st_term_kb = state.clone();
     // The terminal island fills the whole panel (floating top bar sits over
-    // its background). Its content stops above the key strip + IME inset.
+    // its background). Its content stops above the key strip + IME inset;
+    // ignore keyboard changes while hidden in Chat mode.
     let terminal_pane = view()
         .absolute()
         .inset_0()
-        .pb(move || px(st_term_pb_key.get() + 10.0 + keyboard_height().0))
+        .pb(move || {
+            let kb = if st_term_kb.panel_mode.get() == PanelMode::Terminal {
+                keyboard_height().0
+            } else {
+                0.0
+            };
+            px(st_term_pb_key.get() + 10.0 + kb)
+        })
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
@@ -881,6 +887,8 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .right_0()
         .bottom(relative(1.0))
         .pb(px(8.0))
+        .flex_col()
+        .gap(px(6.0))
         .pointer_events(move || {
             if st_key_pe.panel_mode.get() == PanelMode::Terminal {
                 PointerEvents::Auto
@@ -893,10 +901,11 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
         .on_layout(move |frame: &Bounds<Points>| {
             let h = frame.size.height.0;
-            if (st_key_measure.get_untracked() - h).abs() > 0.01 {
+            if (st_key_measure.get_untracked() - h).abs() > 1.0 {
                 st_key_measure.set(h);
             }
         })
+        .child(docked_status_pill(state, tablet, PanelMode::Terminal))
         .child(key_strip(state));
 
     let st_compose_mode = state.clone();
@@ -923,7 +932,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                     .child(approval_bar(&st, &prompt)),
             )
         });
-        let status_pill_wrap = docked_status_pill(&st_compose_mode, tablet);
+        let status_pill_wrap = docked_status_pill(&st_compose_mode, tablet, PanelMode::Chat);
         Some(
             view()
                 .flex_col()
@@ -931,7 +940,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .pointer_events(PointerEvents::BoxNone)
                 .on_layout(move |frame: &Bounds<Points>| {
                     let h = frame.size.height.0;
-                    if h > 10.0 && (st_m.get_untracked() - h).abs() > 0.5 {
+                    if h > 10.0 && (st_m.get_untracked() - h).abs() > 1.0 {
                         st_m.set(h);
                     }
                 })
@@ -960,78 +969,30 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .child(chat_dock),
         );
 
-    let st_swipe_move = state.clone();
-    let st_swipe_rel = state.clone();
-    let st_swipe_term = state.clone();
-    let anim_move = anim;
-    let anim_rel = anim;
-    let anim_term = anim;
+    let st_drawer_en = state.clone();
+    let st_drawer_start = state.clone();
+    let st_drawer_end = state.clone();
+    // Single native UI-thread pan drives the left session drawer (zero
+    // per-frame engine round-trips). Right detail drawer opens explicitly by
+    // tapping a tool card / Diff badge to avoid accidental blind left-swipes.
     view()
         .flex_1()
         .relative()
         .overflow_hidden()
-        .claim_touches(TouchClaim::on_pan(PanActivation::horizontal(
-            px(10.0),
-            px(12.0),
-        )))
-        .on_responder_move(move |e: &ResponderEvent| {
-            if overlay_open(&st_swipe_move) {
-                return;
-            }
-            let dx = e.gesture.delta.x.0;
-            if dx > 0.0 {
-                // Left session drawer opens 1:1 with the finger.
-                let p = (dx / DRAWER_OPEN_DISTANCE).clamp(0.0, 1.0);
-                anim_move.drawer.set(p);
-                anim_move.detail_drawer.set(0.0);
-            } else if dx < 0.0 && st_swipe_move.detail_drawer_item.get_untracked().is_some() {
-                // Right detail drawer opens 1:1 when a tool detail is available.
-                let p = (-dx / DETAIL_OPEN_DISTANCE).clamp(0.0, 1.0);
-                anim_move.detail_drawer.set(p);
-                anim_move.drawer.set(0.0);
+        .pan_values(Some(&anim.drawer_x), None)
+        .pan_activation(
+            PanActivation::horizontal(px(8.0), px(14.0)).direction(PanDirection::Right),
+        )
+        .pan_enabled(move || !overlay_open(&st_drawer_en))
+        .on_pan_start(move |_: &PanEvent| {
+            if !overlay_open(&st_drawer_start) && !anim.drawer_keep_mounted.get_untracked() {
+                anim.drawer_keep_mounted.set(true);
             }
         })
-        .on_responder_release(move |e: &ResponderEvent| {
-            if overlay_open(&st_swipe_rel) {
-                return;
-            }
-            let dx = e.gesture.delta.x.0;
-            let vx = e.gesture.vx;
-            let mode = st_swipe_rel.motion_mode.get_untracked();
-            let cancel = |anim: Anim, mode: crate::models::MotionMode| {
-                if motion_enabled(mode) {
-                    let _ = anim.drawer.spring(0.0, crate::theme::spring_for(mode, "liquid"));
-                    let _ = anim
-                        .detail_drawer
-                        .spring(0.0, crate::theme::spring_for(mode, "liquid"));
-                } else {
-                    anim.drawer.set(0.0);
-                    anim.detail_drawer.set(0.0);
-                }
-            };
-            if dx > 72.0 || (dx > 0.0 && vx > 380.0) {
-                st_swipe_rel.drawer_open.set(true);
-            } else if dx < -72.0 || (dx < 0.0 && vx < -380.0) {
-                if st_swipe_rel.detail_drawer_item.get_untracked().is_some() {
-                    st_swipe_rel.detail_drawer_open.set(true);
-                } else {
-                    cancel(anim_rel, mode);
-                }
-            } else {
-                cancel(anim_rel, mode);
-            }
-        })
-        .on_responder_terminate(move |_: &ResponderEvent| {
-            let mode = st_swipe_term.motion_mode.get_untracked();
-            if motion_enabled(mode) {
-                let _ = anim_term.drawer.spring(0.0, crate::theme::spring_for(mode, "liquid"));
-                let _ = anim_term
-                    .detail_drawer
-                    .spring(0.0, crate::theme::spring_for(mode, "liquid"));
-            } else {
-                anim_term.drawer.set(0.0);
-                anim_term.detail_drawer.set(0.0);
-            }
+        .on_pan_end(move |e: &PanEvent| {
+            let x = e.value_x.unwrap_or(e.translation.x.0);
+            let open = drawer_should_settle_open(false, x, e.velocity_x, e.cancelled);
+            settle_drawer(&st_drawer_end, anim, open, x, e.velocity_x);
         })
         .child(chat_pane)
         .child(terminal_pane)

@@ -17,16 +17,12 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::models::{
-    AgentSession, MobileTab, PanelMode, SessionDisplayState, TerminalStatus, TermTone,
-    slash_command_fill_text,
+    AgentSession, MobileTab, PanelMode, TerminalStatus, TermTone, slash_command_fill_text,
 };
 use crate::state::{AppState, live_target};
 use crate::theme::{FONT_MONO, motion_enabled, radius, with_alpha};
 use crate::ui::compose::slash_suggestion_bar;
-use crate::ui::status_indicator::display_indicator;
-use crate::ui::{
-    GlassOpts, PillTone, action_pill, bottom_sheet_sized, glass_surface, press_fx,
-};
+use crate::ui::{PillTone, action_pill, bottom_sheet_sized};
 
 /// Wraps NSH's VT emulator so query replies (DA/DSR/color queries) are sent
 /// as automatic input directly instead of surfacing through `TerminalEvent::Data`
@@ -247,41 +243,6 @@ fn status_overlay(
 }
 
 /// Small non-blocking pill shown while a live terminal silently reconnects.
-/// The last rendered screen stays visible underneath; tapping retries now.
-fn reconnecting_pill(state: &AppState) -> View {
-    let st_press = state.clone();
-    let st_text = state.clone();
-    let inner = view()
-        .role(AccessibilityRole::Button)
-        .label("正在重连，点击立即重试")
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .h(px(28.0))
-        .on_press(move || st_press.retry_terminal())
-        .child(display_indicator(
-            state,
-            SessionDisplayState::Reconnecting {
-                machine_id: String::new(),
-                host: String::new(),
-            },
-            8.0,
-            || true,
-        ))
-        .child(
-            text("正在重连 · 点击重试")
-                .text_size(px(11.5))
-                .text_color(move || st_text.palette.get().fg_secondary),
-        );
-    press_fx(
-        glass_surface(state, GlassOpts::new(radius::FULL).strong(), inner),
-        state,
-        0.96,
-        0.9,
-    )
-}
-
 /// Terminal mode: a real `nsh-base` terminal bound to the live attach stream,
 /// with a read-only legacy transcript fallback for non-live sessions.
 pub fn terminal_view(state: &AppState, embedded: bool) -> View {
@@ -429,17 +390,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
             return Some(legacy_transcript(&st_overlay, &agent));
         }
         match st_overlay.terminal_status.get() {
-            TerminalStatus::Attached => None,
-            TerminalStatus::Reconnecting => Some(
-                view()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(94.0))
-                    .items_center()
-                    .pointer_events(PointerEvents::BoxNone)
-                    .child(reconnecting_pill(&st_overlay)),
-            ),
+            TerminalStatus::Attached | TerminalStatus::Reconnecting => None,
             TerminalStatus::Idle | TerminalStatus::Connecting => Some(status_overlay(
                 &st_overlay,
                 "正在连接终端…",
@@ -471,6 +422,33 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
     // terminal grid stays full-height (top bar floats over the island bg).
     let st_sugg_draft = state.clone();
     let st_sugg_pick = state.clone();
+    let kb_settled = signal(false);
+    {
+        let st_kb = state.clone();
+        let seq = Rc::new(Cell::new(0u64));
+        effect(move || {
+            let active = st_kb.panel_mode.get() == PanelMode::Terminal
+                && (st_kb.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
+            let show = active && keyboard_height().0 > 0.0;
+            let g = seq.get().wrapping_add(1);
+            seq.set(g);
+            let seq_ref = seq.clone();
+            spawn(async move {
+                if !show {
+                    if seq_ref.get() == g && kb_settled.get_untracked() {
+                        kb_settled.set(false);
+                    }
+                    return;
+                }
+                // Let the IME opening animation finish before springing in
+                // the empty-draft slash-command suggestions.
+                timer(std::time::Duration::from_millis(280)).await;
+                if seq_ref.get() == g {
+                    kb_settled.set(true);
+                }
+            });
+        });
+    }
     let suggestions = view()
         .absolute()
         .left_0()
@@ -492,7 +470,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                 let trimmed = draft.trim_start();
                 if trimmed.starts_with('/') {
                     draft
-                } else if trimmed.is_empty() && keyboard_height().0 > 0.0 {
+                } else if trimmed.is_empty() && kb_settled.get() {
                     // While an IME is still composing `/com`, the terminal has
                     // not received the text yet: show all CLI commands so
                     // `/compact` is still one tap away.

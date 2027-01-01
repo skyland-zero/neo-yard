@@ -96,6 +96,7 @@ pub struct ToolDetailItem {
     pub status: ToolStatus,
     pub diff_stats: Option<(u32, u32)>,
     pub file_id: Option<String>,
+    pub diff: Option<String>,
     pub tab: ToolDetailTab,
 }
 
@@ -954,19 +955,26 @@ fn merge_transcript_items(
         if let Some(pos) = chat.iter().position(|existing| existing.id() == id) {
             // An incremental tool result arrives without the original call's
             // arguments, so its summary falls back to the tool name. Keep the
-            // richer summary already shown on the card.
+            // richer summary and diff already captured on the card.
             if let ChatItem::Tool {
-                name, summary, ..
+                name,
+                summary,
+                diff,
+                ..
             } = &mut item
-                && summary == name
                 && let Some(ChatItem::Tool {
                     name: old_name,
                     summary: old_summary,
+                    diff: old_diff,
                     ..
                 }) = chat.get(pos)
-                && old_summary != old_name
             {
-                *summary = old_summary.clone();
+                if summary == name && old_summary != old_name {
+                    *summary = old_summary.clone();
+                }
+                if diff.is_none() && old_diff.is_some() {
+                    *diff = old_diff.clone();
+                }
             }
             if chat[pos] != item {
                 chat[pos] = item;
@@ -4232,20 +4240,36 @@ impl AppState {
         status: ToolStatus,
         diff_stats: Option<(u32, u32)>,
         file_id: Option<String>,
+        diff: Option<String>,
         prefer_diff: bool,
     ) {
-        let has_file = file_id.as_ref().is_some_and(|fid| {
-            self.changed_files
-                .get_untracked()
-                .iter()
-                .any(|f| f.id == *fid)
-        });
-        let tab = if has_file && prefer_diff {
+        let norm_path = |raw: &str| {
+            raw.replace('\\', "/")
+                .trim()
+                .trim_start_matches("./")
+                .to_owned()
+        };
+        let matched_file_id = file_id.as_ref().and_then(|fid| {
+            let target = norm_path(fid);
+            self.changed_files.get_untracked().into_iter().find(|f| {
+                if f.id == *fid {
+                    return true;
+                }
+                let fp = norm_path(&f.path);
+                fp == target || (!target.is_empty() && target.ends_with(&format!("/{fp}")))
+            })
+        }).map(|f| f.id);
+        let has_file = matched_file_id.is_some();
+        let has_inline_diff = diff.as_deref().is_some_and(|d| !d.trim().is_empty());
+        let has_fallback_diff = crate::ui::detail_drawer::extract_diff_from_tool_payload(&output)
+            .is_some();
+        let has_any_diff = has_file || has_inline_diff || has_fallback_diff;
+        let tab = if has_any_diff && prefer_diff {
             ToolDetailTab::Diff
         } else {
             ToolDetailTab::Output
         };
-        if has_file && let Some(ref fid) = file_id {
+        if let Some(ref fid) = matched_file_id {
             self.active_diff_file_id.set(fid.clone());
         }
         self.detail_drawer_item.set(Some(ToolDetailItem {
@@ -4255,7 +4279,8 @@ impl AppState {
             output,
             status,
             diff_stats,
-            file_id: if has_file { file_id } else { None },
+            file_id: matched_file_id.or(file_id),
+            diff,
             tab,
         }));
         self.detail_drawer_open.set(true);
@@ -7250,6 +7275,7 @@ mod tests {
                 ToolStatus::Done,
                 Some((12, 3)),
                 Some("hc_updater".into()),
+                None,
                 true,
             );
             assert_eq!(s.active_tab.get_untracked(), MobileTab::Agent);
@@ -7270,6 +7296,7 @@ mod tests {
                 "cargo test".into(),
                 "ok".into(),
                 ToolStatus::Done,
+                None,
                 None,
                 None,
                 false,
@@ -7994,6 +8021,7 @@ mod tests {
             status: ToolStatus::Running,
             diff_stats: None,
             file_id: None,
+            diff: None,
         }];
         let result = vec![ChatItem::Tool {
             id: "pi:tool:1".into(),
@@ -8003,6 +8031,7 @@ mod tests {
             status: ToolStatus::Done,
             diff_stats: None,
             file_id: None,
+            diff: None,
         }];
         let (changed, chat_changed) = merge_transcript_items(&mut tools, result, false);
         assert!(changed && chat_changed);

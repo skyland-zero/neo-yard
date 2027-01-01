@@ -578,6 +578,7 @@ pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
             status,
             diff_stats,
             file_path,
+            diff,
         } => {
             let summary = if summary.trim().is_empty() {
                 input_preview
@@ -586,12 +587,12 @@ pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
             } else {
                 summary
             };
-            let output = match (output_preview, input_preview) {
-                (Some(out), Some(input)) if out != input => {
-                    Some(format!("{out}\n\n{input}"))
-                }
-                (Some(out), _) => Some(out),
-                (None, input) => input,
+            // Prefer clean tool output (never mix raw LLM JSON arguments into
+            // the Output tab when a structured diff or output already exists).
+            let output = match (output_preview, input_preview, diff.as_ref()) {
+                (Some(out), _, _) => Some(out),
+                (None, Some(input), None) => Some(input),
+                (None, _, _) => None,
             };
             ChatItem::Tool {
                 id,
@@ -605,6 +606,7 @@ pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
                 status: map_tool_status(status),
                 diff_stats,
                 file_id: file_path,
+                diff,
             }
         }
         yard_core::ChatItemKind::SystemNote { text } => ChatItem::SystemNote { id, text },
@@ -1052,6 +1054,7 @@ mod tests {
                 status: CoreToolStatus::Done,
                 diff_stats: Some((1, 0)),
                 file_path: Some("src/lib.rs".into()),
+                diff: Some("@@ -1,1 +1,2 @@\n+line".into()),
             },
         ));
         match tool {
@@ -1061,6 +1064,7 @@ mod tests {
                 status,
                 diff_stats,
                 file_id,
+                diff,
                 ..
             } => {
                 assert_eq!(name, "Edit");
@@ -1068,6 +1072,7 @@ mod tests {
                 assert_eq!(status, ToolStatus::Done);
                 assert_eq!(diff_stats, Some((1, 0)));
                 assert_eq!(file_id.as_deref(), Some("src/lib.rs"));
+                assert!(diff.as_deref().is_some_and(|d| d.contains("+line")));
             }
             other => panic!("unexpected tool mapping: {other:?}"),
         }

@@ -334,12 +334,16 @@ fn cap_chat_item(item: &mut ChatItem) {
             name,
             summary,
             output,
+            diff,
             ..
         } => {
             *name = truncate_chars(name, 256);
             *summary = truncate_chars(summary, 1_000);
             if let Some(output) = output {
                 *output = truncate_chars(output, MAX_TOOL_OUTPUT_CHARS);
+            }
+            if let Some(diff) = diff {
+                *diff = truncate_chars(diff, MAX_TOOL_OUTPUT_CHARS * 4);
             }
         }
     }
@@ -456,6 +460,7 @@ mod tests {
                 status: crate::models::ToolStatus::Done,
                 diff_stats: None,
                 file_id: None,
+                diff: None,
             })
             .collect();
         agent.terminal = (0..(MAX_CACHED_TERMINAL_LINES + 10))

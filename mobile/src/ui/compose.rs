@@ -182,20 +182,12 @@ pub fn compose_bar(state: &AppState) -> View {
     let st_send_icon_fg = state.clone();
     let st_send_icon_stop = state.clone();
 
-    let st_ph = state.clone();
     let input_ref = element_ref();
     let input_el = input()
         .multiline(true)
         .element_ref(&input_ref)
         .value(move || st_input_value.active_compose_draft())
-        .placeholder(move || match session_status::active_session_display(&st_ph) {
-            Some(SessionDisplayState::OfflineCached { .. }) => {
-                "离线缓存 · 重连后可继续发送".to_owned()
-            }
-            Some(SessionDisplayState::Reconnecting { .. }) => "正在重新连接…".to_owned(),
-            Some(SessionDisplayState::LoadingCache) => "正在载入缓存对话…".to_owned(),
-            _ => "输入指令或回复 Agent…".to_owned(),
-        })
+        .placeholder("输入指令或回复 Agent…")
         .placeholder_color(move || st_placeholder.palette.get().fg_dim)
         .caret_color(move || st_caret.palette.get().primary)
         .selection_color(move || st_caret.palette.get().primary)

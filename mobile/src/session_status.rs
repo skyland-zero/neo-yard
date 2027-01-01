@@ -7,7 +7,7 @@
 //! connected and its transcript is attached.
 
 use crate::models::{
-    AgentSession, Machine, SessionDisplayState, TranscriptStatus,
+    AgentSession, Machine, PanelMode, SessionDisplayState, TerminalStatus, TranscriptStatus,
 };
 use crate::state::AppState;
 
@@ -111,6 +111,48 @@ pub fn active_session_display(state: &AppState) -> Option<SessionDisplayState> {
     let machines = state.machines.get();
     let machine = machine_for_agent(&machines, &agent);
     Some(resolve(&agent, machine))
+}
+
+/// Resolves the single status shown in the docked capsule for `mode`.
+/// In Terminal mode, `TerminalStatus::Reconnecting` surfaces here so there is
+/// no separate floating pill at the top of the terminal, while Chat-only
+/// transcript sync errors stay hidden.
+pub fn active_dock_display(state: &AppState, mode: PanelMode) -> Option<SessionDisplayState> {
+    let agent = state.active_agent.get()?;
+    let machines = state.machines.get();
+    let machine = machine_for_agent(&machines, &agent);
+    let display = resolve(&agent, machine);
+    match mode {
+        PanelMode::Chat => {
+            if agent.status == crate::models::AgentStatus::Blocked
+                && agent.blocked_prompt.is_some()
+            {
+                None
+            } else {
+                Some(display)
+            }
+        }
+        PanelMode::Terminal => {
+            if matches!(display, SessionDisplayState::OfflineCached { .. }) {
+                return Some(display);
+            }
+            if agent.is_live && matches!(state.terminal_status.get(), TerminalStatus::Reconnecting)
+            {
+                let machine_id = machine.map(|m| m.id.clone()).unwrap_or_default();
+                let host = machine.map(|m| m.name.clone()).unwrap_or_default();
+                return Some(SessionDisplayState::Reconnecting { machine_id, host });
+            }
+            if matches!(
+                display,
+                SessionDisplayState::WaitingTranscript
+                    | SessionDisplayState::TranscriptError { .. }
+            ) {
+                None
+            } else {
+                Some(display)
+            }
+        }
+    }
 }
 
 pub fn short_reason(err: &str) -> String {

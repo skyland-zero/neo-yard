@@ -7,7 +7,7 @@
 //! `python3`/`python` with no C cross-compile dependency). This module never
 //! writes to agent configuration or session files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -811,6 +811,8 @@ struct ItemDraft {
     kind: ChatItemKind,
 }
 
+const MAX_DIFF_CHARS: usize = 16_384;
+
 #[derive(Debug, Clone, Default)]
 struct ToolMeta {
     name: String,
@@ -818,11 +820,13 @@ struct ToolMeta {
     input_preview: Option<String>,
     file_path: Option<String>,
     diff_stats: Option<(u32, u32)>,
+    diff: Option<String>,
 }
 
 #[derive(Default)]
 struct ParseState {
     tools: HashMap<String, ToolMeta>,
+    pending_agy_tools: VecDeque<(String, ToolMeta)>,
     recent_codex_text: Vec<u64>,
     latest_usage: Option<ContextUsage>,
     last_model: Option<String>,
@@ -1407,6 +1411,275 @@ fn diff_stats_from_patch_text(patch: &str) -> Option<(u32, u32)> {
     (added > 0 || removed > 0).then_some((added, removed))
 }
 
+fn cap_diff(diff: String) -> Option<String> {
+    let trimmed = diff.trim_matches('\n');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MAX_DIFF_CHARS))
+}
+
+/// Builds a compact unified-diff hunk comparing `old` and `new` with up to 2
+/// lines of unchanged leading/trailing context.
+fn format_replace_diff(old: &str, new: &str) -> Option<String> {
+    if old == new {
+        return None;
+    }
+    let old_lines: Vec<&str> = if old.is_empty() { Vec::new() } else { old.lines().collect() };
+    let new_lines: Vec<&str> = if new.is_empty() { Vec::new() } else { new.lines().collect() };
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_lines.len() - prefix)
+        && suffix < (new_lines.len() - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let ctx_pre = prefix.min(2);
+    let ctx_post = suffix.min(2);
+    let old_start = prefix - ctx_pre;
+    let new_start = prefix - ctx_pre;
+    let old_end = old_lines.len() - suffix + ctx_post;
+    let new_end = new_lines.len() - suffix + ctx_post;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        old_start + 1,
+        old_end - old_start,
+        new_start + 1,
+        new_end - new_start,
+    ));
+    for line in &old_lines[old_start..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[prefix..old_lines.len() - suffix] {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &new_lines[prefix..new_lines.len() - suffix] {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[old_lines.len() - suffix..old_end] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    cap_diff(out)
+}
+
+fn format_added_file_diff(content: &str) -> Option<String> {
+    if content.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = format!("@@ -0,0 +1,{} @@\n", lines.len());
+    for line in lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    cap_diff(out)
+}
+
+fn extract_diff_from_structured_patch(patch: &Value) -> Option<String> {
+    match patch {
+        Value::String(text) => cap_diff(text.clone()),
+        Value::Array(hunks) => {
+            let mut out = String::new();
+            for hunk in hunks {
+                let Some(lines) = hunk.get("lines").and_then(Value::as_array) else {
+                    continue;
+                };
+                let old_s = hunk.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
+                let old_l = hunk.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
+                let new_s = hunk.get("newStart").and_then(Value::as_u64).unwrap_or(1);
+                let new_l = hunk.get("newLines").and_then(Value::as_u64).unwrap_or(0);
+                out.push_str(&format!("@@ -{old_s},{old_l} +{new_s},{new_l} @@\n"));
+                for line in lines.iter().filter_map(Value::as_str) {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            cap_diff(out)
+        }
+        Value::Object(obj) => obj
+            .get("unified_diff")
+            .and_then(Value::as_str)
+            .and_then(|s| cap_diff(s.to_owned()))
+            .or_else(|| obj.get("lines").and_then(extract_diff_from_structured_patch)),
+        _ => None,
+    }
+}
+
+fn claude_input_diff(name: &str, input: &Value) -> Option<String> {
+    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+        let mut chunks = Vec::new();
+        for edit in edits {
+            if let (Some(o), Some(n)) = (
+                edit.get("old_string").and_then(Value::as_str),
+                edit.get("new_string").and_then(Value::as_str),
+            ) && let Some(d) = format_replace_diff(o, n)
+            {
+                chunks.push(d);
+            }
+        }
+        if !chunks.is_empty() {
+            return cap_diff(chunks.join("\n"));
+        }
+    }
+    if let (Some(o), Some(n)) = (
+        input.get("old_string").and_then(Value::as_str),
+        input.get("new_string").and_then(Value::as_str),
+    ) {
+        return format_replace_diff(o, n);
+    }
+    if name.to_ascii_lowercase().contains("write")
+        && let Some(content) = input.get("content").and_then(Value::as_str)
+    {
+        return format_added_file_diff(content);
+    }
+    None
+}
+
+fn claude_result_diff(result: &Value) -> Option<String> {
+    if result.is_null() {
+        return None;
+    }
+    if let Some(diff) = result
+        .get("structuredPatch")
+        .and_then(extract_diff_from_structured_patch)
+    {
+        return Some(diff);
+    }
+    if let Some(git_diff) = result.get("gitDiff") {
+        if let Some(diff) = git_diff
+            .get("patch")
+            .and_then(Value::as_str)
+            .and_then(|s| cap_diff(s.to_owned()))
+        {
+            return Some(diff);
+        }
+        if let Some(diff) = git_diff.as_str().and_then(|s| cap_diff(s.to_owned())) {
+            return Some(diff);
+        }
+    }
+    if let Some(diff) = result
+        .get("patch")
+        .and_then(Value::as_str)
+        .and_then(|s| cap_diff(s.to_owned()))
+    {
+        return Some(diff);
+    }
+    if let (Some(o), Some(n)) = (
+        result.get("oldString").and_then(Value::as_str),
+        result.get("newString").and_then(Value::as_str),
+    ) {
+        return format_replace_diff(o, n);
+    }
+    None
+}
+
+fn extract_diff_from_change_value(change: &Value) -> Option<String> {
+    match change {
+        Value::String(text) => cap_diff(text.clone()),
+        Value::Object(obj) => {
+            for key in ["unified_diff", "diff", "patch"] {
+                if let Some(d) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(|s| cap_diff(s.to_owned()))
+                {
+                    return Some(d);
+                }
+            }
+            if let (Some(o), Some(n)) = (
+                obj.get("old_string").and_then(Value::as_str),
+                obj.get("new_string").and_then(Value::as_str),
+            ) {
+                return format_replace_diff(o, n);
+            }
+            if let (Some(o), Some(n)) = (
+                obj.get("old_content").and_then(Value::as_str),
+                obj.get("new_content").and_then(Value::as_str),
+            ) {
+                return format_replace_diff(o, n);
+            }
+            if let Some(added) = obj
+                .get("add")
+                .and_then(|v| v.get("content"))
+                .and_then(Value::as_str)
+            {
+                return format_added_file_diff(added);
+            }
+            if let Some(removed) = obj
+                .get("delete")
+                .and_then(|v| v.get("content"))
+                .and_then(Value::as_str)
+            {
+                return format_replace_diff(removed, "");
+            }
+            for key in ["update", "file", "value"] {
+                if let Some(inner) = obj.get(key)
+                    && let Some(d) = extract_diff_from_change_value(inner)
+                {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn generic_input_diff(name: &str, args: &Value) -> Option<String> {
+    for key in ["patch", "diff", "unified_diff"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str)
+            && let Some(d) = cap_diff(s.to_owned())
+        {
+            return Some(d);
+        }
+    }
+    let old = args
+        .get("oldString")
+        .or_else(|| args.get("old_string"))
+        .or_else(|| args.get("oldText"))
+        .or_else(|| args.get("Target"))
+        .or_else(|| args.get("TargetContent"))
+        .and_then(Value::as_str);
+    let new = args
+        .get("newString")
+        .or_else(|| args.get("new_string"))
+        .or_else(|| args.get("newText"))
+        .or_else(|| args.get("Replacement"))
+        .or_else(|| args.get("ReplacementContent"))
+        .and_then(Value::as_str);
+    if let (Some(o), Some(n)) = (old, new) {
+        return format_replace_diff(o, n);
+    }
+    let lower = name.to_ascii_lowercase();
+    if (lower.contains("write") || lower == "edit")
+        && let Some(content) = args
+            .get("content")
+            .or_else(|| args.get("Content"))
+            .or_else(|| args.get("CodeContent"))
+            .and_then(Value::as_str)
+    {
+        return format_added_file_diff(content);
+    }
+    None
+}
+
 fn command_to_string(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -1643,6 +1916,7 @@ fn parse_claude_tool_use(
     let input = block.get("input").cloned().unwrap_or(Value::Null);
     let file_path = extract_file_path(&input);
     let diff_stats = claude_input_diff_stats(&name, &input);
+    let diff = claude_input_diff(&name, &input);
     let summary = summarize_tool_input(&name, &input, file_path.as_deref());
     let input_preview = if input.is_null()
         || input
@@ -1661,6 +1935,7 @@ fn parse_claude_tool_use(
             input_preview: input_preview.clone(),
             file_path: file_path.clone(),
             diff_stats,
+            diff: diff.clone(),
         },
     );
     ItemDraft {
@@ -1674,6 +1949,7 @@ fn parse_claude_tool_use(
             status: ToolStatus::Running,
             diff_stats,
             file_path,
+            diff,
         },
     }
 }
@@ -1713,6 +1989,9 @@ fn parse_claude_tool_result(
     let diff_stats = tool_result
         .and_then(claude_result_diff_stats)
         .or_else(|| context.as_ref().and_then(|c| c.diff_stats));
+    let diff = tool_result
+        .and_then(claude_result_diff)
+        .or_else(|| context.as_ref().and_then(|c| c.diff.clone()));
     let name = context
         .as_ref()
         .map(|c| c.name.clone())
@@ -1742,6 +2021,7 @@ fn parse_claude_tool_result(
             status,
             diff_stats,
             file_path,
+            diff,
         },
     }
 }
@@ -2152,6 +2432,10 @@ fn parse_codex_tool_call(
         .as_deref()
         .and_then(diff_stats_from_patch_text)
         .or_else(|| claude_input_diff_stats(&name, &raw_input));
+    let diff = patch_text
+        .as_deref()
+        .and_then(|s| cap_diff(s.to_owned()))
+        .or_else(|| claude_input_diff(&name, &raw_input));
     let summary = if let Some(patch) = patch_text.as_deref() {
         file_from_patch(patch)
             .or_else(|| file_path.clone())
@@ -2172,6 +2456,7 @@ fn parse_codex_tool_call(
             input_preview: input_preview.clone(),
             file_path: file_path.clone(),
             diff_stats,
+            diff: diff.clone(),
         },
     );
     let status = if payload_type == "web_search_call" {
@@ -2190,6 +2475,7 @@ fn parse_codex_tool_call(
             status,
             diff_stats,
             file_path,
+            diff,
         },
     }]
 }
@@ -2312,6 +2598,7 @@ fn parse_codex_tool_output(
         .and_then(|c| c.file_path.clone())
         .or_else(|| file_from_patch_output(&output));
     let diff_stats = context.as_ref().and_then(|c| c.diff_stats);
+    let diff = context.as_ref().and_then(|c| c.diff.clone());
     let status = codex_output_status(payload, &output);
     let summary = context
         .as_ref()
@@ -2337,6 +2624,7 @@ fn parse_codex_tool_output(
             status,
             diff_stats,
             file_path,
+            diff,
         },
     }]
 }
@@ -2397,17 +2685,20 @@ fn diff_stats_from_change_value(change: &Value) -> Option<(u32, u32)> {
     }
 }
 
-fn codex_changes_info(changes: Option<&Value>) -> (Option<String>, Option<String>, Option<(u32, u32)>) {
+fn codex_changes_info(
+    changes: Option<&Value>,
+) -> (Option<String>, Option<String>, Option<(u32, u32)>, Option<String>) {
     let Some(Value::Object(map)) = changes else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     if map.is_empty() {
-        return (None, None, None);
+        return (None, None, None, None);
     }
     let mut first_path = None;
     let mut added = 0u32;
     let mut removed = 0u32;
     let mut any_stats = false;
+    let mut diff_chunks = Vec::new();
     for (path, change) in map {
         if first_path.is_none() {
             first_path = Some(path.clone());
@@ -2416,6 +2707,9 @@ fn codex_changes_info(changes: Option<&Value>) -> (Option<String>, Option<String
             added = added.saturating_add(a);
             removed = removed.saturating_add(r);
             any_stats = true;
+        }
+        if let Some(d) = extract_diff_from_change_value(change) {
+            diff_chunks.push(d);
         }
     }
     let summary = match map.len() {
@@ -2426,10 +2720,14 @@ fn codex_changes_info(changes: Option<&Value>) -> (Option<String>, Option<String
             count
         )),
     };
+    let diff = (!diff_chunks.is_empty())
+        .then(|| cap_diff(diff_chunks.join("\n")))
+        .flatten();
     (
         first_path,
         summary,
         any_stats.then_some((added, removed)),
+        diff,
     )
 }
 
@@ -2454,7 +2752,7 @@ fn parse_codex_patch_event(
         })
         .unwrap_or_else(|| seed.to_owned());
     let changes = payload.get("changes");
-    let (first_path, change_summary, change_stats) = codex_changes_info(changes);
+    let (first_path, change_summary, change_stats, change_diff) = codex_changes_info(changes);
     let context = state.tools.get(&call_id).cloned();
     let file_path = first_path.or_else(|| context.as_ref().and_then(|c| c.file_path.clone()));
     let summary = change_summary
@@ -2468,6 +2766,7 @@ fn parse_codex_patch_event(
             }
         });
     let diff_stats = change_stats.or_else(|| context.as_ref().and_then(|c| c.diff_stats));
+    let diff = change_diff.or_else(|| context.as_ref().and_then(|c| c.diff.clone()));
     if !is_end {
         state.tools.insert(
             call_id.clone(),
@@ -2477,6 +2776,7 @@ fn parse_codex_patch_event(
                 input_preview: None,
                 file_path: file_path.clone(),
                 diff_stats,
+                diff: diff.clone(),
             },
         );
         return vec![ItemDraft {
@@ -2490,6 +2790,7 @@ fn parse_codex_patch_event(
                 status: ToolStatus::Running,
                 diff_stats,
                 file_path,
+                diff,
             },
         }];
     }
@@ -2521,6 +2822,7 @@ fn parse_codex_patch_event(
             status,
             diff_stats,
             file_path,
+            diff,
         },
     }]
 }
@@ -2631,6 +2933,7 @@ fn parse_codex_event(
                     input_preview: input_preview.clone(),
                     file_path: None,
                     diff_stats: None,
+                    diff: None,
                 },
             );
             vec![ItemDraft {
@@ -2644,6 +2947,7 @@ fn parse_codex_event(
                     status: ToolStatus::Running,
                     diff_stats: None,
                     file_path: None,
+                    diff: None,
                 },
             }]
         }
@@ -2688,6 +2992,7 @@ fn parse_codex_event(
                     status,
                     diff_stats: None,
                     file_path: None,
+                    diff: None,
                 },
             }]
         }
@@ -2853,7 +3158,7 @@ fn parse_line(
         TranscriptSource::Claude => parse_claude_record(&value, state, &seed, ts_ms),
         TranscriptSource::Codex => parse_codex_record(&value, state, &seed, ts_ms),
         TranscriptSource::Pi => parse_pi_record(&value, state, &seed, ts_ms),
-        TranscriptSource::Antigravity => parse_agy_record(&value, &seed, ts_ms),
+        TranscriptSource::Antigravity => parse_agy_record(&value, state, &seed, ts_ms),
         TranscriptSource::OpenCode | TranscriptSource::Unknown => Vec::new(),
     }
 }
@@ -3021,12 +3326,14 @@ fn build_generic_tool_meta(raw_name: &str, args: &Value) -> ToolMeta {
                 .map(|c| (c.lines().count() as u32, 0))
                 .filter(|(a, _)| *a > 0)
         });
+    let diff = generic_input_diff(&name, args);
     ToolMeta {
         name,
         summary,
         input_preview,
         file_path,
         diff_stats,
+        diff,
     }
 }
 
@@ -3130,6 +3437,7 @@ fn parse_pi_record(
                                     status: ToolStatus::Running,
                                     diff_stats: meta.diff_stats,
                                     file_path: meta.file_path,
+                                    diff: meta.diff,
                                 },
                             });
                         }
@@ -3173,6 +3481,7 @@ fn parse_pi_record(
                     },
                     diff_stats: cached.diff_stats,
                     file_path: cached.file_path,
+                    diff: cached.diff,
                 },
             }]
         }
@@ -3249,7 +3558,32 @@ fn strip_user_request_tags(raw: &str) -> String {
     text.to_owned()
 }
 
-fn parse_agy_record(value: &Value, seed: &str, ts_ms: Option<u64>) -> Vec<ItemDraft> {
+fn strip_agy_tool_timestamps(raw: &str) -> &str {
+    let mut rest = raw.trim_start();
+    loop {
+        if let Some(after) = rest
+            .strip_prefix("Created At:")
+            .or_else(|| rest.strip_prefix("Completed At:"))
+        {
+            match after.find('\n') {
+                Some(nl) => {
+                    rest = after[nl + 1..].trim_start();
+                    continue;
+                }
+                None => return "",
+            }
+        }
+        break;
+    }
+    rest.trim()
+}
+
+fn parse_agy_record(
+    value: &Value,
+    state: &mut ParseState,
+    seed: &str,
+    ts_ms: Option<u64>,
+) -> Vec<ItemDraft> {
     let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
     let step = value
         .get("step_index")
@@ -3265,6 +3599,7 @@ fn parse_agy_record(value: &Value, seed: &str, ts_ms: Option<u64>) -> Vec<ItemDr
 
     match typ {
         "USER_INPUT" => {
+            state.pending_agy_tools.clear();
             let raw = value.get("content").and_then(Value::as_str).unwrap_or("");
             let text = strip_user_request_tags(raw);
             if text.is_empty() {
@@ -3316,8 +3651,10 @@ fn parse_agy_record(value: &Value, seed: &str, ts_ms: Option<u64>) -> Vec<ItemDr
                     let raw_name = tc.get("name").and_then(Value::as_str).unwrap_or("Tool");
                     let args = tc.get("args").unwrap_or(&Value::Null);
                     let meta = build_generic_tool_meta(raw_name, args);
+                    let id = format!("agy:tool:{step}:{idx}");
+                    state.pending_agy_tools.push_back((id.clone(), meta.clone()));
                     drafts.push(ItemDraft {
-                        id: format!("agy:tool:{step}:{idx}"),
+                        id,
                         ts_ms,
                         kind: ChatItemKind::ToolCall {
                             name: meta.name,
@@ -3327,6 +3664,7 @@ fn parse_agy_record(value: &Value, seed: &str, ts_ms: Option<u64>) -> Vec<ItemDr
                             status: tool_status.clone(),
                             diff_stats: meta.diff_stats,
                             file_path: meta.file_path,
+                            diff: meta.diff,
                         },
                     });
                 }
@@ -3334,20 +3672,36 @@ fn parse_agy_record(value: &Value, seed: &str, ts_ms: Option<u64>) -> Vec<ItemDr
             drafts
         }
         "GENERIC" => {
-            let content = value
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if content.is_empty() {
+            // In Antigravity logs `GENERIC` records are tool execution results
+            // (prefixed with `Created At:` / `Completed At:`), never assistant prose.
+            let Some((id, meta)) = state.pending_agy_tools.pop_front() else {
                 return Vec::new();
-            }
+            };
+            let raw_content = value.get("content").and_then(Value::as_str).unwrap_or("");
+            let cleaned = strip_agy_tool_timestamps(raw_content);
+            let output_preview = (!cleaned.is_empty())
+                .then(|| truncate_chars(cleaned, MAX_PREVIEW_CHARS));
+            let exit_failed = value
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0);
+            let status = if exit_failed {
+                ToolStatus::Error
+            } else {
+                tool_status
+            };
             vec![ItemDraft {
-                id: format!("agy:msg:{step}"),
+                id,
                 ts_ms,
-                kind: ChatItemKind::AssistantText {
-                    markdown: truncate_chars(content, MAX_PREVIEW_CHARS),
-                    streaming: false,
+                kind: ChatItemKind::ToolCall {
+                    name: meta.name,
+                    summary: meta.summary,
+                    input_preview: meta.input_preview,
+                    output_preview,
+                    status,
+                    diff_stats: meta.diff_stats,
+                    file_path: meta.file_path,
+                    diff: meta.diff,
                 },
             }]
         }
@@ -3688,8 +4042,15 @@ fn parse_opencode_messages_json(
                                     .or_else(|| {
                                         state_obj
                                             .get("output")
-                                            .or_else(|| state_obj.get("error"))
                                             .and_then(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .or_else(|| {
+                                        state_obj
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.trim().is_empty())
                                             .map(str::to_owned)
                                     })
                                     .map(|s| truncate_chars(s.trim(), MAX_PREVIEW_CHARS));
@@ -3704,6 +4065,7 @@ fn parse_opencode_messages_json(
                                         status,
                                         diff_stats: meta.diff_stats,
                                         file_path: meta.file_path,
+                                        diff: meta.diff,
                                     },
                                 });
                             }
@@ -4323,12 +4685,14 @@ mod tests {
                 status,
                 file_path,
                 diff_stats,
+                diff,
                 ..
             } => {
                 assert_eq!(name, "Edit");
                 assert_eq!(*status, ToolStatus::Running);
                 assert_eq!(file_path.as_deref(), Some("src/lib.rs"));
                 assert_eq!(*diff_stats, Some((2, 1)));
+                assert!(diff.as_deref().is_some_and(|d| d.contains("+") && d.contains("-")));
             }
             other => panic!("unexpected patch call: {other:?}"),
         }
@@ -4697,7 +5061,7 @@ mod tests {
         assert!(matches!(&res.items[0].kind, ChatItemKind::UserMessage { text, .. } if text == "fix bug"));
         assert!(matches!(&res.items[1].kind, ChatItemKind::Thought { text, .. } if text == "inspecting code"));
         assert!(matches!(&res.items[2].kind, ChatItemKind::AssistantText { markdown, .. } if markdown == "Checking file."));
-        assert!(matches!(&res.items[3].kind, ChatItemKind::ToolCall { name, status: ToolStatus::Running, diff_stats: Some((2, 1)), file_path: Some(fp), .. } if name == "Edit" && fp == "src/lib.rs"));
+        assert!(matches!(&res.items[3].kind, ChatItemKind::ToolCall { name, status: ToolStatus::Running, diff_stats: Some((2, 1)), file_path: Some(fp), diff: Some(d), .. } if name == "Edit" && fp == "src/lib.rs" && d.contains("+") && d.contains("-")));
         assert!(matches!(&res.items[4].kind, ChatItemKind::ToolCall { name, status: ToolStatus::Done, output_preview: Some(out), .. } if name == "Edit" && out == "updated ok"));
         assert_eq!(res.items[3].id, res.items[4].id);
 
@@ -4715,9 +5079,12 @@ mod tests {
         let tmp = TempDir::new("agy");
         let lines = [
             json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-30T10:00:00Z","content":"<USER_REQUEST>\nhello agy\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}).to_string(),
-            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T10:00:05Z","thinking":"plan step","content":"Running check.","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test","toolSummary":"Run tests"}}]}).to_string(),
-            json!({"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-30T10:00:06Z"}).to_string(),
-            json!({"step_index":3,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-30T10:00:07Z","error":"quota low"}).to_string(),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T10:00:05Z","thinking":"plan step","content":"Running check.","tool_calls":[{"name":"update_steps","args":{"steps":[]}},{"name":"run_command","args":{"CommandLine":"cargo test","toolSummary":"Run tests"}}]}).to_string(),
+            json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-30T10:00:06Z","content":"Created At: 2027-01-01T15:12:41+08:00\nCompleted At: 2027-01-01T15:12:42+08:00\nOK"}).to_string(),
+            json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T10:00:06Z","content":"Created At: 2027-01-01T15:12:42+08:00\nCompleted At: 2027-01-01T15:12:43+08:00\nCommand exited with code 1."}).to_string(),
+            json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-30T10:00:06Z","content":"Created At: 2027-01-01T15:12:44+08:00\nCompleted At: 2027-01-01T15:12:45+08:00\norphan"}).to_string(),
+            json!({"step_index":5,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-30T10:00:06Z"}).to_string(),
+            json!({"step_index":6,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-30T10:00:07Z","error":"quota low"}).to_string(),
         ]
         .join("\n")
             + "\n";
@@ -4727,12 +5094,18 @@ mod tests {
         );
         let res = tail(&path, None, 100);
         assert_eq!(res.source, TranscriptSource::Antigravity);
-        assert_eq!(res.items.len(), 5);
+        assert_eq!(res.items.len(), 8);
         assert!(matches!(&res.items[0].kind, ChatItemKind::UserMessage { text, .. } if text == "hello agy"));
         assert!(matches!(&res.items[1].kind, ChatItemKind::Thought { text, .. } if text == "plan step"));
         assert!(matches!(&res.items[2].kind, ChatItemKind::AssistantText { markdown, .. } if markdown == "Running check."));
-        assert!(matches!(&res.items[3].kind, ChatItemKind::ToolCall { name, summary, status: ToolStatus::Done, .. } if name == "Bash" && summary == "Run tests"));
-        assert!(matches!(&res.items[4].kind, ChatItemKind::SystemNote { text } if text == "quota low"));
+        assert!(matches!(&res.items[3].kind, ChatItemKind::ToolCall { name, .. } if name == "update_steps"));
+        assert!(matches!(&res.items[4].kind, ChatItemKind::ToolCall { name, summary, status: ToolStatus::Done, .. } if name == "Bash" && summary == "Run tests"));
+        // GENERIC tool outputs attach to the matching tool call IDs with timestamps stripped; orphan is dropped.
+        assert_eq!(res.items[5].id, res.items[3].id);
+        assert!(matches!(&res.items[5].kind, ChatItemKind::ToolCall { output_preview, status: ToolStatus::Done, .. } if output_preview.as_deref() == Some("OK")));
+        assert_eq!(res.items[6].id, res.items[4].id);
+        assert!(matches!(&res.items[6].kind, ChatItemKind::ToolCall { output_preview, status: ToolStatus::Error, .. } if output_preview.as_deref() == Some("Command exited with code 1.")));
+        assert!(matches!(&res.items[7].kind, ChatItemKind::SystemNote { text } if text == "quota low"));
 
         let mut map = HashMap::new();
         collect_agy_candidates(
