@@ -6023,6 +6023,7 @@ impl AppState {
         self.tabs.update(|list| {
             if let Some(t) = list.iter_mut().find(|t| t.id == tab_id) {
                 if let Some(c) = latest {
+                    t.dirty = t.saved_content.as_deref() != Some(c.as_str());
                     t.content = Some(c);
                 }
                 t.md_mode = mode;
@@ -6052,6 +6053,12 @@ impl AppState {
     }
 
     pub fn tab_content(&self, tab_id: &str) -> Option<String> {
+        // A mounted Live-mode Markdown editor serializes its latest document on
+        // demand so saves / mode switches / tab switches see the edits still
+        // waiting behind the 200 ms debounce.
+        if let Some(live) = crate::views::markdown_editor::live_markdown_snapshot(tab_id) {
+            return Some(live);
+        }
         if let Some(cached) = TAB_BUFFERS.with(|m| m.borrow().get(tab_id).cloned()) {
             return Some(cached);
         }

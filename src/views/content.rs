@@ -1765,8 +1765,34 @@ fn editor_body_wrapper(state: AppState, tab: TabItem) -> impl IntoElement {
         return editor_pane(state, tab).into_element();
     }
     let tid_mode = tab.id.clone();
+    let tid_memo = tab.id.clone();
     let tab_pill = tab.clone();
     let tab_fallback = tab;
+    // Only the mode (not the whole `tabs` signal) may rebuild the pane: the
+    // Live editor owns a rich-editor session whose subscription, pump task
+    // and node views are bound to the view that was made with it. Rebuilding
+    // it on every `tabs` update (dirty flag flips, other tabs opening…) would
+    // leave the visible editor on a dead session and silently stop syncing
+    // edits, search, reload and the `/` menu.
+    let mode_memo = computed(move || {
+        state
+            .tabs
+            .get()
+            .iter()
+            .find(|t| t.id == tid_memo)
+            .map(|t| {
+                // Live keeps its rich-editor session across external reloads
+                // (the pane dispatches them in place); Read rebuilds to show
+                // the reloaded text and its outline.
+                let reload = if t.md_mode == MarkdownMode::Reader {
+                    t.reload_seq
+                } else {
+                    0
+                };
+                (t.md_mode, reload)
+            })
+            .unwrap_or((MarkdownMode::Source, 0))
+    });
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -1774,13 +1800,7 @@ fn editor_body_wrapper(state: AppState, tab: TabItem) -> impl IntoElement {
         .relative()
         .flex_col()
         .child(dynamic(move || {
-            let mode = state
-                .tabs
-                .get()
-                .iter()
-                .find(|t| t.id == tid_mode)
-                .map(|t| t.md_mode)
-                .unwrap_or(MarkdownMode::Source);
+            let (mode, _) = mode_memo.get();
             let fresh = state.tab_by_id(&tid_mode).unwrap_or_else(|| tab_fallback.clone());
             match mode {
                 MarkdownMode::Live => markdown_live_pane(state, fresh).into_element(),

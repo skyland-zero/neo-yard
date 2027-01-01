@@ -11,7 +11,8 @@
 //! - Live `Ctrl+F` search via `extensions::search`
 //! - Dynamic theming synced with all 8 Neo Yard built-in dark & light themes
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,10 +39,10 @@ use nsh_base::rich_editor::{
     state::{EditorState, EditorStateConfig},
     view::{
         EditorSession, NodeView, NodeViewCx, NodeViews, PartStyles, RichEditor, RichEditorApi,
-        RichEditorStyles, SubscriptionId, rich_editor,
+        RichEditorScrollOptions, RichEditorStyles, SubscriptionId, rich_editor,
     },
 };
-use nsh_base::text_view::PartStyle;
+use nsh_base::text_view::{PartStyle, TextView, TextViewApi, TextViewRange};
 use nsh_core::element::{Style, StyleRefinement};
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -57,10 +58,174 @@ use crate::state::store::AppState;
 use crate::state::types::{AppearanceMode, FindState, TabItem};
 use crate::ui::glass::{card_surface_layer, hover_surface_bg, overlay_bg, overlay_shadow};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::tokens::{HOVER_MS, black_a, color_alpha, scaled_ms, slate_a, tok, white_a};
+use crate::ui::tokens::{
+    HOVER_MS, black_a, color_alpha, motion_enabled, scaled_ms, slate_a, tok, white_a,
+};
 
 const MAX_LOCAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const SLASH_KEY: &str = "slash";
+
+/// Width of the right-hand Markdown outline column.
+pub const MD_TOC_W: f32 = 208.0;
+/// Pane width below which the outline column auto-hides (like the minimap).
+pub const MD_TOC_MIN_PANE_W: f32 = 720.0;
+/// Max width of the centered Markdown content column (padding included).
+pub const MD_CONTENT_MAX_W: f32 = 860.0;
+/// Top lane kept clear in the outline column for the floating mode / find pills.
+const MD_TOC_TOP_LANE: f32 = 44.0;
+
+/// One entry of the right-hand Markdown outline.
+#[derive(Clone, PartialEq, Eq)]
+struct MdTocEntry {
+    /// 1 (largest) to 6.
+    level: u8,
+    title: String,
+    /// Jump target: ProseMirror doc position (Live) or UTF-16 offset in the
+    /// reader's plain text (Read).
+    target: u32,
+    /// End of the target range (Read); same as `target` for Live.
+    target_end: u32,
+}
+
+fn md_toc_panel(
+    state: AppState,
+    entries: Vec<MdTocEntry>,
+    active: Signal<Option<usize>>,
+    on_pick: Rc<dyn Fn(u32, u32)>,
+) -> impl IntoElement {
+    let mut list = view().flex_col().gap(px(1.0)).pb(px(24.0));
+    for (i, entry) in entries.into_iter().enumerate() {
+        let indent = ((entry.level.saturating_sub(1)) as f32 * 10.0).min(40.0);
+        let label = entry.title.clone();
+        let title = entry.title;
+        let target = entry.target;
+        let target_end = entry.target_end;
+        let pick = Rc::clone(&on_pick);
+        list = list.child(
+            view()
+                .role(AccessibilityRole::Button)
+                .label(SharedString::from(label))
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(26.0))
+                .pl(px(8.0 + indent))
+                .pr(px(6.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .bg(move || {
+                    if active.get() == Some(i) {
+                        color_alpha(tok(state.appearance.get(), "primary"), 0.14)
+                    } else {
+                        black_a(0.0)
+                    }
+                })
+                .transition()
+                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                .hover(move |s| {
+                    s.bg(hover_surface_bg(
+                        state.appearance.get_untracked(),
+                        state.glass_on.get_untracked(),
+                    ))
+                })
+                .active(|s| s.scale(0.98))
+                .on_press(move || {
+                    active.set(Some(i));
+                    pick(target, target_end);
+                })
+                .child(
+                    text(title)
+                        .text_size(move || px(state.ui_small_px()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active.get() == Some(i) {
+                                tok(state.appearance.get(), "primary")
+                            } else {
+                                tok(state.appearance.get(), "fg-secondary")
+                            }
+                        })
+                        .transition()
+                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                        .number_of_lines(1)
+                        .pointer_events(PointerEvents::None),
+                ),
+        );
+    }
+    view()
+        .w(px(MD_TOC_W))
+        .h_full()
+        .min_h(px(0.0))
+        .flex_shrink_0()
+        .flex_col()
+        .border_l_1()
+        .border_color(move || {
+            if state.appearance.get() == AppearanceMode::Dark {
+                white_a(0.055)
+            } else {
+                slate_a(0.065)
+            }
+        })
+        .pt(px(MD_TOC_TOP_LANE))
+        .pb(px(12.0))
+        .child(
+            text(move || state.t("md.toc.title"))
+                .text_size(move || px(state.ui_caption_px()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || tok(state.appearance.get(), "fg-muted"))
+                .px(px(18.0))
+                .pb(px(6.0)),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .scrollbar(nsh_core::ScrollbarSetting::Hidden)
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .px(px(8.0))
+                        .child(list),
+                ),
+        )
+}
+
+/// A mounted Live-mode editor: its session and the last Markdown text already
+/// synced to `AppState` (mount-time normalization baseline).
+struct LiveMdEntry {
+    session: EditorSession,
+    baseline: Rc<RefCell<Option<String>>>,
+}
+
+thread_local! {
+    /// Live-mode editor sessions by tab id. Lets `AppState::tab_content` read
+    /// the latest edits synchronously (before the 200 ms serialize debounce),
+    /// so switching modes, switching tabs or saving never drops the tail of
+    /// what was just typed.
+    static LIVE_MD_SESSIONS: RefCell<HashMap<String, LiveMdEntry>> = RefCell::new(HashMap::new());
+}
+
+/// Serialized Markdown of a tab's Live-mode editor when it has edits not yet
+/// flushed to `AppState`; `None` when untouched (keeps non-destructive open)
+/// or when no Live editor is mounted for the tab.
+pub fn live_markdown_snapshot(tab_id: &str) -> Option<String> {
+    LIVE_MD_SESSIONS.with(|m| {
+        let map = m.borrow();
+        let entry = map.get(tab_id)?;
+        let md = MarkdownFormat::new(MarkdownNames::default())
+            .serialize(&entry.session.state().doc())
+            .ok()?;
+        let base = entry.baseline.borrow();
+        if base.as_deref() == Some(md.as_str()) {
+            None
+        } else {
+            Some(md)
+        }
+    })
+}
 
 #[derive(Clone, Copy)]
 enum SlashKind {
@@ -665,7 +830,14 @@ fn build_editor_styles(
 
     let mut out = RichEditorStyles::default();
     out.root = Some(PartStyle(Style::from(st().flex_1().bg(black_a(0.0)))));
-    out.content = Some(PartStyle(Style::from(st().px(px(32.0)).py(px(28.0)).pb(px(96.0)))));
+    out.content = Some(PartStyle(Style::from(
+        st().w_full()
+            .max_w(px(MD_CONTENT_MAX_W))
+            .self_center()
+            .px(px(32.0))
+            .py(px(28.0))
+            .pb(px(96.0)),
+    )));
     out.caret = Some(PartStyle(Style::from(st().bg(primary))));
     out.selection = Some(PartStyle(Style::from(st().bg(sel_bg))));
     out.placeholder = Some(PartStyle(Style::from(st().text_color(muted))));
@@ -755,7 +927,10 @@ fn create_markdown_session(
 pub fn markdown_live_pane(state: AppState, tab: TabItem) -> impl IntoElement {
     let tab_id = tab.id.clone();
     let tab_id_ser = tab.id.clone();
-    let initial = tab.content.clone().unwrap_or_default();
+    let initial = state
+        .tab_content(&tab.id)
+        .or_else(|| tab.content.clone())
+        .unwrap_or_default();
     let host_id = state
         .project_by_id(&tab.project_id)
         .map(|p| p.host_id)
@@ -814,12 +989,48 @@ pub fn markdown_live_pane(state: AppState, tab: TabItem) -> impl IntoElement {
     let baseline_md = MarkdownFormat::new(MarkdownNames::default())
         .serialize(&session_rc.state().doc())
         .ok();
+    let cur_baseline = Rc::new(RefCell::new(baseline_md));
+    {
+        let tid = tab_id.clone();
+        let sess = (*session_rc).clone();
+        LIVE_MD_SESSIONS.with(|m| {
+            m.borrow_mut().insert(
+                tid.clone(),
+                LiveMdEntry {
+                    session: sess.clone(),
+                    baseline: Rc::clone(&cur_baseline),
+                },
+            );
+        });
+        let flush_base = Rc::clone(&cur_baseline);
+        cleanup(move || {
+            LIVE_MD_SESSIONS.with(|m| {
+                let mut map = m.borrow_mut();
+                if map.get(&tid).is_some_and(|e| e.session == sess) {
+                    map.remove(&tid);
+                }
+            });
+            // The pump's tasks go with the view's owner: flush edits still
+            // waiting behind the 200 ms debounce so tab switches, relayouts or
+            // mode switches keep the tail of what was typed.
+            if state.tab_by_id(&tid).is_none() {
+                return;
+            }
+            if let Ok(md) = MarkdownFormat::new(MarkdownNames::default())
+                .serialize(&sess.state().doc())
+                && flush_base.borrow().as_deref() != Some(md.as_str())
+            {
+                state.update_tab_content(&tid, md);
+            }
+        });
+    }
     let mounted_at = std::time::Instant::now();
     let pump_ser_gen = Rc::clone(&ser_gen);
     let pump_tid = tab_id_ser.clone();
+    let pump_baseline = Rc::clone(&cur_baseline);
     spawn(async move {
         let mut rev = 0_u64;
-        let cur_baseline = Rc::new(std::cell::RefCell::new(baseline_md));
+        let cur_baseline = pump_baseline;
         while let Some(ev) = ev_rx.next().await {
             let mut latest_doc: Option<Node> = match ev {
                 MdSubEvent::RevBump => None,
@@ -1001,146 +1212,239 @@ pub fn markdown_live_pane(state: AppState, tab: TabItem) -> impl IntoElement {
     let placeholder_text = move || SharedString::from(state.t("md.placeholder"));
     let tab_id_close = tab_id;
 
+    let pane_w = signal(0.0_f32);
+    let toc_active = signal(None::<usize>);
+    let toc_items = computed(move || {
+        let _ = rev_sig.get();
+        let st = session_rc.state();
+        let doc = st.doc();
+        let mut out = Vec::new();
+        doc.descendants(&mut |node, pos, _, _| {
+            if node.ty().name() == "heading" {
+                let level = node
+                    .attrs()
+                    .get("level")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 6) as u8;
+                let title = node.text_content().trim().to_owned();
+                if !title.is_empty() {
+                    out.push(MdTocEntry {
+                        level,
+                        title,
+                        target: pos as u32,
+                        target_end: pos as u32,
+                    });
+                }
+            }
+            true
+        });
+        out
+    });
+    let toc_pick_ref = re_ref;
+    let toc_pick: Rc<dyn Fn(u32, u32)> = Rc::new(move |target, _| {
+        if let Some(api) = toc_pick_ref.api::<RichEditorApi>() {
+            let mode = state.motion_mode.get_untracked();
+            let mut options = RichEditorScrollOptions::default();
+            options.block = Some(ScrollAlignment::Center);
+            options.animated = Some(motion_enabled(mode));
+            api.scroll_to_position(target, Some(options));
+        }
+    });
+
     view()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .relative()
-        .flex_col()
-        .on_key_down(move |e: &KeyEvent| {
-            let _keep_sub = &unsub_guard;
-            let cmd = if cfg!(target_os = "macos") {
-                e.modifiers.cmd
-            } else {
-                e.modifiers.ctrl
-            };
-            if cmd && !e.modifiers.shift && !e.modifiers.alt && e.key.eq_ignore_ascii_case("w") {
-                let groups = state.groups.get_untracked();
-                if let Some(g) = groups.iter().find(|g| g.tab_ids.iter().any(|id| id == &tab_id_close))
-                    && !state.tab_by_id(&tab_id_close).is_some_and(|t| t.pinned)
-                {
-                    state.close_tab_guarded(&g.id, &tab_id_close, true);
-                }
+        .flex_row()
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if w > 4.0 && (w - pane_w.get_untracked()).abs() > 1.0 {
+                pane_w.set(w);
             }
         })
         .child(
-            rich_editor()
-                .component_ref(&re_ref)
+            view()
                 .flex_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .editor(Some(editor_session_prop))
-                .editable(true)
-                .placeholder(move || Some(placeholder_text()))
-                .styles(styles),
-        )
-        // Floating `/` slash insert palette
-        .child(dynamic(move || {
-            let _ = rev_sig.get();
-            let Some(sug) = suggestion_state(&slash_sess_view.state(), SLASH_KEY) else {
-                return view().into_element();
-            };
-            if !sug.active {
-                return view().into_element();
-            }
-            let q = sug.query.as_deref().unwrap_or("").to_ascii_lowercase();
-            let items: Vec<&'static SlashEntry> = SLASH_ENTRIES
-                .iter()
-                .filter(|e| {
-                    q.is_empty()
-                        || e.keywords.to_ascii_lowercase().contains(&q)
-                        || state.t(e.label_key).to_ascii_lowercase().contains(&q)
+                .relative()
+                .flex_col()
+                .on_key_down(move |e: &KeyEvent| {
+                    let _keep_sub = &unsub_guard;
+                    let cmd = if cfg!(target_os = "macos") {
+                        e.modifiers.cmd
+                    } else {
+                        e.modifiers.ctrl
+                    };
+                    if cmd && !e.modifiers.shift && !e.modifiers.alt && e.key.eq_ignore_ascii_case("w") {
+                        let groups = state.groups.get_untracked();
+                        if let Some(g) = groups.iter().find(|g| g.tab_ids.iter().any(|id| id == &tab_id_close))
+                            && !state.tab_by_id(&tab_id_close).is_some_and(|t| t.pinned)
+                        {
+                            state.close_tab_guarded(&g.id, &tab_id_close, true);
+                        }
+                    }
                 })
-                .collect();
-            if items.is_empty() {
-                return view().into_element();
-            }
-            let sel = slash_idx.get().min(items.len() - 1);
-            let range: SuggestionRange = sug.range;
-            let mut list = view().flex_col().gap(px(2.0));
-            for (i, &entry) in items.iter().enumerate() {
-                let kind = entry.kind;
-                let sess_pick = Rc::clone(&slash_sess);
-                let schema_pick = Arc::clone(&schema_slash);
-                let active_row = i == sel;
-                list = list.child(
+                .child(
+                    rich_editor()
+                        .component_ref(&re_ref)
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .editor(Some(editor_session_prop))
+                        .editable(true)
+                        .placeholder(move || Some(placeholder_text()))
+                        .styles(styles),
+                )
+                // Floating `/` slash insert palette
+                .child(dynamic(move || {
+                    let _ = rev_sig.get();
+                    let Some(sug) = suggestion_state(&slash_sess_view.state(), SLASH_KEY) else {
+                        return view().into_element();
+                    };
+                    if !sug.active {
+                        return view().into_element();
+                    }
+                    let q = sug.query.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let items: Vec<&'static SlashEntry> = SLASH_ENTRIES
+                        .iter()
+                        .filter(|e| {
+                            q.is_empty()
+                                || e.keywords.to_ascii_lowercase().contains(&q)
+                                || state.t(e.label_key).to_ascii_lowercase().contains(&q)
+                        })
+                        .collect();
+                    if items.is_empty() {
+                        return view().into_element();
+                    }
+                    let sel = slash_idx.get().min(items.len() - 1);
+                    let range: SuggestionRange = sug.range;
+                    let mut list = view().flex_col().gap(px(2.0));
+                    for (i, &entry) in items.iter().enumerate() {
+                        let kind = entry.kind;
+                        let sess_pick = Rc::clone(&slash_sess);
+                        let schema_pick = Arc::clone(&schema_slash);
+                        let active_row = i == sel;
+                        list = list.child(
+                            view()
+                                .role(AccessibilityRole::Button)
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(7.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .bg(move || {
+                                    if active_row {
+                                        color_alpha(tok(state.appearance.get(), "primary"), 0.16)
+                                    } else {
+                                        black_a(0.0)
+                                    }
+                                })
+                                .transition()
+                                .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                                .hover(move |s| {
+                                    s.bg(hover_surface_bg(
+                                        state.appearance.get_untracked(),
+                                        state.glass_on.get_untracked(),
+                                    ))
+                                })
+                                .on_press(move || {
+                                    if let Some(frag) = build_slash_fragment(&schema_pick, kind) {
+                                        let _ = sess_pick.run(&replace_suggestion(SLASH_KEY, frag));
+                                    } else {
+                                        let _ = sess_pick.run(&exit_suggestion(SLASH_KEY));
+                                    }
+                                    let _ = range;
+                                    slash_idx.set(0);
+                                    if let Some(api) = re_ref.api::<RichEditorApi>() {
+                                        api.focus();
+                                    }
+                                })
+                                .child(icon(
+                                    entry.ico,
+                                    12.5,
+                                    state.appearance,
+                                    if active_row { "primary" } else { "fg-muted" },
+                                ))
+                                .child(
+                                    text(move || state.t(entry.label_key))
+                                        .text_size(move || px(state.ui_text_px()))
+                                        .font_weight(if active_row {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(move || tok(state.appearance.get(), "foreground")),
+                                ),
+                        );
+                    }
                     view()
-                        .role(AccessibilityRole::Button)
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(7.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .bg(move || {
-                            if active_row {
-                                color_alpha(tok(state.appearance.get(), "primary"), 0.16)
-                            } else {
-                                black_a(0.0)
-                            }
-                        })
-                        .transition()
-                        .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
-                        .hover(move |s| {
-                            s.bg(hover_surface_bg(
-                                state.appearance.get_untracked(),
-                                state.glass_on.get_untracked(),
-                            ))
-                        })
-                        .on_press(move || {
-                            if let Some(frag) = build_slash_fragment(&schema_pick, kind) {
-                                let _ = sess_pick.run(&replace_suggestion(SLASH_KEY, frag));
-                            } else {
-                                let _ = sess_pick.run(&exit_suggestion(SLASH_KEY));
-                            }
-                            let _ = range;
-                            slash_idx.set(0);
-                            if let Some(api) = re_ref.api::<RichEditorApi>() {
-                                api.focus();
-                            }
-                        })
-                        .child(icon(
-                            entry.ico,
-                            12.5,
-                            state.appearance,
-                            if active_row { "primary" } else { "fg-muted" },
+                        .absolute()
+                        .left(px(28.0))
+                        .top(px(44.0))
+                        .w(px(220.0))
+                        .p(px(6.0))
+                        .z_index(30)
+                        .rounded(px(11.0))
+                        .child(card_surface_layer(
+                            11.0,
+                            move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
+                            move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
                         ))
                         .child(
-                            text(move || state.t(entry.label_key))
-                                .text_size(move || px(state.ui_text_px()))
-                                .font_weight(if active_row {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(move || tok(state.appearance.get(), "foreground")),
-                        ),
-                );
+                            text(move || state.t("md.slash.title"))
+                                .text_size(move || px(state.ui_caption_px()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || tok(state.appearance.get(), "fg-muted"))
+                                .px(px(8.0))
+                                .py(px(3.0)),
+                        )
+                        .child(list)
+                        .into_element()
+                }))
+        )
+        .child(dynamic(move || {
+            if pane_w.get() < MD_TOC_MIN_PANE_W {
+                return view().into_element();
             }
-            view()
-                .absolute()
-                .left(px(28.0))
-                .top(px(44.0))
-                .w(px(220.0))
-                .p(px(6.0))
-                .z_index(30)
-                .rounded(px(11.0))
-                .child(card_surface_layer(
-                    11.0,
-                    move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
-                    move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
-                ))
-                .child(
-                    text(move || state.t("md.slash.title"))
-                        .text_size(move || px(state.ui_caption_px()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || tok(state.appearance.get(), "fg-muted"))
-                        .px(px(8.0))
-                        .py(px(3.0)),
-                )
-                .child(list)
-                .into_element()
+            let entries = toc_items.get();
+            if entries.is_empty() {
+                return view().into_element();
+            }
+            md_toc_panel(state, entries, toc_active, Rc::clone(&toc_pick)).into_element()
         }))
+}
+
+/// Outline entries of a rendered Markdown body, with UTF-16 ranges into the
+/// plain text `TextView` lays out so `TextViewApi::reveal_range` can reveal
+/// the heading's block.
+fn reader_toc_entries(body: &str) -> Vec<MdTocEntry> {
+    let headings = crate::state::markdown::extract_headings(body);
+    if headings.is_empty() {
+        return Vec::new();
+    }
+    let document = TextView::parse(body.to_owned(), None, None);
+    let plain = TextView::plain_text(document);
+    let mut cursor = 0usize;
+    let mut out = Vec::with_capacity(headings.len());
+    for h in headings {
+        let Some(rel) = plain.get(cursor..).and_then(|rest| rest.find(&h.title)) else {
+            continue;
+        };
+        let start_byte = cursor + rel;
+        let start = plain[..start_byte].encode_utf16().count() as u32;
+        let end = start + h.title.encode_utf16().count() as u32;
+        cursor = start_byte + h.title.len();
+        out.push(MdTocEntry {
+            level: h.level,
+            title: h.title,
+            target: start,
+            target_end: end,
+        });
+    }
+    out
 }
 
 /// Read-only Markdown reader powered by `nsh_base::text_view` (GFM, HTML, and native RaTeX math).
@@ -1155,11 +1459,30 @@ pub fn markdown_reader_pane(state: AppState, tab: TabItem) -> impl IntoElement {
     let fm_owned = frontmatter.map(str::to_owned);
     let body_owned = body.to_owned();
 
+    // Outline entries with UTF-16 plain-text ranges for `TextViewApi::reveal_range`.
+    let toc_entries: Vec<MdTocEntry> = reader_toc_entries(body);
+
+    let pane_w = signal(0.0_f32);
+    let toc_active = signal(None::<usize>);
+    let tv_ref = component_ref::<TextView>();
+    let toc_pick: Rc<dyn Fn(u32, u32)> = Rc::new(move |start, end| {
+        if let Some(api) = tv_ref.api::<TextViewApi>() {
+            api.reveal_range(TextViewRange::new(start, end));
+        }
+    });
+    let toc_entries = Rc::new(toc_entries);
+
     view()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .flex_col()
+        .flex_row()
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if w > 4.0 && (w - pane_w.get_untracked()).abs() > 1.0 {
+                pane_w.set(w);
+            }
+        })
         .on_key_down(move |e: &KeyEvent| {
             let cmd = if cfg!(target_os = "macos") {
                 e.modifiers.cmd
@@ -1185,58 +1508,138 @@ pub fn markdown_reader_pane(state: AppState, tab: TabItem) -> impl IntoElement {
                 .child(
                     view()
                         .w_full()
-                        .max_w(px(860.0))
-                        .px(px(28.0))
-                        .py(px(24.0))
                         .flex_col()
-                        .gap(px(14.0))
-                        .when_some(fm_owned, |v, fm| {
-                            v.child(
-                                view()
-                                    .rounded(px(8.0))
-                                    .px(px(12.0))
-                                    .py(px(9.0))
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .border_1()
-                                    .border_color(move || {
-                                        if state.appearance.get() == AppearanceMode::Dark {
-                                            white_a(0.09)
-                                        } else {
-                                            slate_a(0.10)
-                                        }
-                                    })
-                                    .bg(move || {
-                                        if state.appearance.get() == AppearanceMode::Dark {
-                                            white_a(0.035)
-                                        } else {
-                                            slate_a(0.035)
-                                        }
-                                    })
-                                    .child(
-                                        text(move || state.t("md.frontmatter"))
-                                            .text_size(move || px(state.ui_caption_px()))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(move || tok(state.appearance.get(), "primary")),
-                                    )
-                                    .child(
-                                        text(fm)
-                                            .font_family(move || {
-                                                SharedString::from(state.editor_font_stack())
-                                            })
-                                            .text_size(move || px(state.ui_small_px()))
-                                            .text_color(move || {
-                                                tok(state.appearance.get(), "fg-secondary")
-                                            }),
-                                    ),
-                            )
-                        })
+                        .items_center()
                         .child(
-                            nsh_base::text_view()
-                                .markdown(Some(SharedString::from(body_owned)))
-                                .selectable(true)
-                                .w_full(),
+                            view()
+                                .w_full()
+                                .max_w(px(MD_CONTENT_MAX_W))
+                                .px(px(28.0))
+                                .py(px(24.0))
+                                .flex_col()
+                                .gap(px(14.0))
+                                .when_some(fm_owned, |v, fm| {
+                                    v.child(
+                                        view()
+                                            .rounded(px(8.0))
+                                            .px(px(12.0))
+                                            .py(px(9.0))
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .border_1()
+                                            .border_color(move || {
+                                                if state.appearance.get() == AppearanceMode::Dark {
+                                                    white_a(0.09)
+                                                } else {
+                                                    slate_a(0.10)
+                                                }
+                                            })
+                                            .bg(move || {
+                                                if state.appearance.get() == AppearanceMode::Dark {
+                                                    white_a(0.035)
+                                                } else {
+                                                    slate_a(0.035)
+                                                }
+                                            })
+                                            .child(
+                                                text(move || state.t("md.frontmatter"))
+                                                    .text_size(move || px(state.ui_caption_px()))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || {
+                                                        tok(state.appearance.get(), "primary")
+                                                    }),
+                                            )
+                                            .child(
+                                                text(fm)
+                                                    .font_family(move || {
+                                                        SharedString::from(state.editor_font_stack())
+                                                    })
+                                                    .text_size(move || px(state.ui_small_px()))
+                                                    .text_color(move || {
+                                                        tok(state.appearance.get(), "fg-secondary")
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    nsh_base::text_view()
+                                        .component_ref(&tv_ref)
+                                        .markdown(Some(SharedString::from(body_owned)))
+                                        .selectable(true)
+                                        .w_full(),
+                                ),
                         ),
                 ),
         )
+        .child(dynamic(move || {
+            if pane_w.get() < MD_TOC_MIN_PANE_W {
+                return view().into_element();
+            }
+            if toc_entries.is_empty() {
+                return view().into_element();
+            }
+            md_toc_panel(
+                state,
+                (*toc_entries).clone(),
+                toc_active,
+                Rc::clone(&toc_pick),
+            )
+            .into_element()
+        }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_outline_ranges_point_at_rendered_headings() {
+        let md = "# 标题 A\n\n段落\n\n## **Bold** `code`\n\n正文\n\n### Third\n";
+        let entries = reader_toc_entries(md);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].level, 1);
+        assert_eq!(entries[0].title, "标题 A");
+        assert_eq!(entries[1].title, "Bold code");
+        assert_eq!(entries[2].title, "Third");
+        let document = TextView::parse(md.to_owned(), None, None);
+        let plain = TextView::plain_text(document);
+        let units: Vec<u16> = plain.encode_utf16().collect();
+        for e in &entries {
+            let slice =
+                String::from_utf16(&units[e.target as usize..e.target_end as usize]).unwrap();
+            assert_eq!(slice, e.title);
+        }
+    }
+
+    #[test]
+    fn live_outline_collects_heading_positions() {
+        let mut exts: Vec<_> = kit::starter_kit_extensions()
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect();
+        exts.push(kit::table_kit());
+        exts.push(kit::details_kit());
+        let mgr = ExtensionManager::new(exts).expect("extensions");
+        let schema = Arc::new(mgr.schema().clone());
+        let doc = MarkdownFormat::new(MarkdownNames::default())
+            .parse(&schema, "# One\n\ntext\n\n## Two\n")
+            .unwrap();
+        let mut got = Vec::new();
+        doc.descendants(&mut |node, pos, _, _| {
+            if node.ty().name() == "heading" {
+                let level = node
+                    .attrs()
+                    .get("level")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u8;
+                got.push((level, node.text_content().trim().to_owned(), pos));
+            }
+            true
+        });
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0, got[0].1.as_str()), (1, "One"));
+        assert_eq!((got[1].0, got[1].1.as_str()), (2, "Two"));
+        assert!(got[0].2 < got[1].2);
+    }
+}
+
