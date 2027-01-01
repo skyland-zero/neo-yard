@@ -4,10 +4,11 @@
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::models::PanelMode;
+use crate::models::{PanelMode, SessionDisplayState};
+use crate::session_status;
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, allow_box_shadows, radius, rgba_u8, scaled_ms, with_alpha,
+    FONT_MONO, HOVER_MS, allow_box_shadows, is_android, radius, rgba_u8, scaled_ms, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
@@ -22,17 +23,34 @@ pub fn compose_bar(state: &AppState) -> View {
     let st_disabled = state.clone();
     let st_frost = state.clone();
     let st_send_style = state.clone();
+    let st_send_block = state.clone();
     let st_send_press = state.clone();
+    let st_send_long = state.clone();
+    let st_send_icon = state.clone();
+    let st_send_icon_fg = state.clone();
+    let st_send_icon_stop = state.clone();
 
+    let st_ph = state.clone();
     let input_el = input()
         .multiline(true)
         .value(move || st_input.compose_draft.get())
-        .placeholder("输入指令或回复 Agent…")
+        .placeholder(move || match session_status::active_session_display(&st_ph) {
+            Some(SessionDisplayState::OfflineCached { .. }) => {
+                "离线缓存 · 重连后可继续发送".to_owned()
+            }
+            Some(SessionDisplayState::Reconnecting { .. }) => "正在重新连接…".to_owned(),
+            Some(SessionDisplayState::LoadingCache) => "正在载入缓存对话…".to_owned(),
+            _ => "输入指令或回复 Agent…".to_owned(),
+        })
         .placeholder_color(move || st_placeholder.palette.get().fg_dim)
         .caret_color(move || st_caret.palette.get().primary)
         .selection_color(move || st_caret.palette.get().primary)
         .submit_behavior(SubmitBehavior::Newline)
-        .disabled(move || overlay_open(&st_disabled))
+        .disabled(move || {
+            overlay_open(&st_disabled)
+                || session_status::active_session_display(&st_disabled)
+                    .is_some_and(|d| d.blocks_compose())
+        })
         .on_change(move |v: &str| st_input.compose_draft.set(v.to_owned()))
         .max_h(px(96.0))
         .text_size(px(14.0))
@@ -44,27 +62,50 @@ pub fn compose_bar(state: &AppState) -> View {
     let send = press_fx(
         view()
             .role(AccessibilityRole::Button)
-            .label("发送")
+            .label("发送 / 停止")
             .items_center()
             .justify_center()
             .w(px(36.0))
             .h(px(36.0))
             .rounded_full()
             .on_press(move || {
+                let working = session_status::active_session_display(&st_send_press)
+                    .is_some_and(|d| matches!(d, SessionDisplayState::Working));
                 let draft = st_send_press.compose_draft.get_untracked();
-                if !draft.trim().is_empty() {
-                    st_send_press.send_message(&draft);
+                if working && draft.trim().is_empty() {
+                    st_send_press.stop_active_agent();
+                    return;
+                }
+                st_send_press.submit_composer(&draft, false);
+            })
+            .on_long_press(move || {
+                let working = session_status::active_session_display(&st_send_long)
+                    .is_some_and(|d| matches!(d, SessionDisplayState::Working));
+                let draft = st_send_long.compose_draft.get_untracked();
+                if working && draft.trim().is_empty() {
+                    st_send_long.stop_active_agent();
+                } else if !draft.trim().is_empty() {
+                    st_send_long.submit_composer(&draft, true);
                 }
             })
             .style_with(move |s| {
                 let p = st_send_style.palette.get();
-                let can_send = !st_send_style.compose_draft.get().trim().is_empty();
-                let bg = if can_send {
+                let display = session_status::active_session_display(&st_send_block);
+                let working = display
+                    .as_ref()
+                    .is_some_and(|d| matches!(d, SessionDisplayState::Working));
+                let blocked = display.as_ref().is_some_and(|d| d.blocks_compose());
+                let empty = st_send_style.compose_draft.get().trim().is_empty();
+                let stop_mode = working && empty;
+                let can_send = !empty && !blocked;
+                let bg = if stop_mode {
+                    p.foreground
+                } else if can_send {
                     p.primary
                 } else {
                     with_alpha(p.primary, 0.35)
                 };
-                let shadow = if can_send && allow_box_shadows() {
+                let shadow = if can_send && !stop_mode && allow_box_shadows() {
                     vec![box_shadow(
                         0.0,
                         4.0,
@@ -78,43 +119,158 @@ pub fn compose_bar(state: &AppState) -> View {
                 };
                 s.bg(bg).shadow(shadow)
             })
-            .child(icon(IconName::ArrowUp, 17.0, move || {
-                st_send_style.palette.get().primary_fg
+            .child(dynamic(move || {
+                let working = session_status::active_session_display(&st_send_icon)
+                    .is_some_and(|d| matches!(d, SessionDisplayState::Working));
+                let empty = st_send_icon.compose_draft.get().trim().is_empty();
+                if working && empty {
+                    icon(IconName::Stop, 14.0, move || {
+                        st_send_icon_stop.palette.get().ground
+                    })
+                    .into_element()
+                } else {
+                    icon(IconName::ArrowUp, 17.0, move || {
+                        st_send_icon_fg.palette.get().primary_fg
+                    })
+                    .into_element()
+                }
             })),
         state,
         0.91,
         1.0,
     );
 
+    // Queued follow-up prompts shown above the composer (only for the active
+    // session). Tap 立即发送 to steer now, or × to remove.
+    let st_queue = state.clone();
+    let queue_row = dynamic(move || {
+        let Some(agent) = st_queue.active_agent.get() else {
+            return view().into_element();
+        };
+        let list = st_queue
+            .queued_prompts
+            .get()
+            .get(&agent.id)
+            .cloned()
+            .unwrap_or_default();
+        if list.is_empty() {
+            return view().into_element();
+        }
+        let mut col = view().flex_col().gap(px(4.0)).pb(px(6.0));
+        for prompt in list {
+            let preview = if prompt.text.chars().count() > 40 {
+                let mut s: String = prompt.text.chars().take(40).collect();
+                s.push('…');
+                s
+            } else {
+                prompt.text.clone()
+            };
+            let agent_now = agent.id.clone();
+            let pid_now = prompt.id.clone();
+            let agent_remove = agent.id.clone();
+            let pid_remove = prompt.id.clone();
+            let st_now = st_queue.clone();
+            let st_remove = st_queue.clone();
+            let st_remove_icon = st_queue.clone();
+            let st_chip_bg = st_queue.clone();
+            let st_chip_text = st_queue.clone();
+            let st_tag = st_queue.clone();
+            let st_action = st_queue.clone();
+            col = col.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .h(px(26.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .style_with(move |s| {
+                        let p = st_chip_bg.palette.get();
+                        s.bg(p.field_bg).border_color(p.glass_border)
+                    })
+                    .child(
+                        text("排队")
+                            .font_family(FONT_MONO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(9.5))
+                            .text_color(move || st_tag.palette.get().fg_dim),
+                    )
+                    .child(
+                        text(preview)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .number_of_lines(1)
+                            .text_color(move || st_chip_text.palette.get().fg_secondary),
+                    )
+                    .child(action_pill(
+                        &st_action,
+                        "立即发送",
+                        PillTone::Primary,
+                        true,
+                        false,
+                        move || st_now.send_queued_prompt_now(&agent_now, &pid_now),
+                    ))
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label("删除排队消息")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                st_remove.remove_queued_prompt(&agent_remove, &pid_remove)
+                            })
+                            .child(icon(IconName::Close, 10.0, move || {
+                                st_remove_icon.palette.get().fg_muted
+                            })),
+                    ),
+            );
+        }
+        col.into_element()
+    });
+
     let opts = GlassOpts::new(radius::COMPOSE)
         .strong()
         .interactive()
         .native_glass()
         .frosted(move || {
+            // Avoid re-rasterizing the native glass shader while the software
+            // keyboard is animating; fall back to the lightweight fill until
+            // the keyboard settles.
             (st_frost.active_tab.get() == crate::models::MobileTab::Agent
                 || is_tablet())
                 && !overlay_open(&st_frost)
+                && !(is_android() && keyboard_height().0 > 0.0)
         });
 
     glass_surface(
         state,
         opts,
         view()
-            .flex_row()
-            .items_end()
-            .gap(px(10.0))
-            // Multiline inputs top-align their text, so center the input box
-            // itself in a 36px single-line row; the send button stays bottom
-            // aligned once the draft grows.
+            .flex_col()
+            .child(queue_row)
             .child(
                 view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(36.0))
-                    .justify_center()
-                    .child(input_el),
-            )
-            .child(send),
+                    .flex_row()
+                    .items_end()
+                    .gap(px(10.0))
+                    // Multiline inputs top-align their text, so center the input box
+                    // itself in a 36px single-line row; the send button stays bottom
+                    // aligned once the draft grows.
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(36.0))
+                            .justify_center()
+                            .child(input_el),
+                    )
+                    .child(send),
+            ),
     )
     .px(px(14.0))
     .py(px(10.0))

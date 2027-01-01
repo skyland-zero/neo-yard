@@ -5,17 +5,18 @@ pub mod compose;
 pub mod detail_drawer;
 pub mod drawer;
 pub mod icons;
+pub mod status_indicator;
 pub mod tab_bar;
 pub mod toast;
 
+use nsh_core::element::{ResponderEvent, TouchClaim};
 use nsh_core::prelude::*;
-use nsh_core::{Glass, GlassEffect};
+use nsh_core::{Glass, GlassEffect, PanActivation, PanDirection};
 
-use crate::models::AgentStatus;
 use crate::state::AppState;
 use crate::theme::{
     FONT_MONO, HOVER_MS, Palette, black_a, is_android, is_apple_glass_platform, motion_enabled,
-    radius, rgba_u8, scaled_ms, status_color, white_a, with_alpha,
+    radius, rgba_u8, scaled_ms, spring_for, white_a, with_alpha,
 };
 
 pub fn box_shadow(
@@ -374,6 +375,7 @@ pub enum CardRim {
     Default,
     Blocked,
     Primary,
+    Working,
 }
 
 /// Apple iOS 26 HIG content-layer surface: crisp solid grouped card (never
@@ -396,6 +398,7 @@ pub fn content_card(state: &AppState, rim: CardRim, content: impl IntoElement) -
                 }
                 CardRim::Blocked => with_alpha(p.blocked, 0.36),
                 CardRim::Primary => with_alpha(p.primary, 0.44),
+                CardRim::Working => with_alpha(p.working, 0.34),
             };
             s.bg(p.solid_card).border_color(border)
         })
@@ -595,52 +598,6 @@ fn pill_tone_colors(p: &Palette, tone: PillTone, active: bool) -> (Hsla, Hsla, H
     }
 }
 
-/// Animated agent status dot (`blocked` = ping, `working` = pulse, idle/done
-/// = steady); the animation only runs when motion is enabled.
-pub fn status_dot(state: &AppState, status: AgentStatus, size: f32) -> AnyElement {
-    let st = state.clone();
-    dynamic(move || {
-        let p = st.palette.get();
-        let col = status_color(&p, status);
-        let animate = motion_enabled(st.motion_mode.get());
-        let mut dot = view()
-            .w(px(size))
-            .h(px(size))
-            .rounded_full()
-            .bg(col)
-            .opacity(if status == AgentStatus::Idle {
-                0.5
-            } else {
-                1.0
-            });
-        if status == AgentStatus::Working && animate {
-            dot = dot.animate_pulse();
-        }
-        let dot = dot.into_element();
-        view()
-            .w(px(size))
-            .h(px(size))
-            .items_center()
-            .justify_center()
-            .relative()
-            .flex_shrink_0()
-            .children((status == AgentStatus::Blocked && animate).then(|| {
-                view()
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(0.0))
-                    .w(px(size))
-                    .h(px(size))
-                    .rounded_full()
-                    .bg(col)
-                    .opacity(0.55)
-                    .animate_ping()
-            }))
-            .child(dot)
-            .into_element()
-    })
-}
-
 /// A bottom sheet with a fading scrim and a spring-sliding glass panel.
 /// `progress` is animated by the caller's effect (0 closed … 1 open).
 pub fn bottom_sheet(
@@ -702,11 +659,44 @@ pub fn bottom_sheet_sized(
         let open = open;
         move || open.set(false)
     };
+    let st_drag_rel = state.clone();
+    let st_drag_term = state.clone();
+    let progress_move = progress.clone();
+    let progress_rel = progress.clone();
+    let progress_term = progress.clone();
+    let open_rel = open;
 
-    let panel_content = view()
-        .flex_1()
-        .min_h(px(0.0))
+    // Pull-down drag handle: the grabber + title row drags the whole sheet
+    // 1:1 with the finger; content below keeps vertical scrolling.
+    let drag_header = view()
         .flex_col()
+        .claim_touches(TouchClaim::on_pan(
+            PanActivation::vertical(px(10.0), px(12.0)).direction(PanDirection::Down),
+        ))
+        .on_responder_move(move |e: &ResponderEvent| {
+            let dy = e.gesture.delta.y.0.max(0.0);
+            progress_move.set((1.0 - dy / 820.0).clamp(0.0, 1.0));
+        })
+        .on_responder_release(move |e: &ResponderEvent| {
+            let dy = e.gesture.delta.y.0;
+            let vy = e.gesture.vy;
+            let mode = st_drag_rel.motion_mode.get_untracked();
+            if dy > 90.0 || vy > 500.0 {
+                open_rel.set(false);
+            } else if motion_enabled(mode) {
+                let _ = progress_rel.spring(1.0, spring_for(mode, "liquid"));
+            } else {
+                progress_rel.set(1.0);
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            let mode = st_drag_term.motion_mode.get_untracked();
+            if motion_enabled(mode) {
+                let _ = progress_term.spring(1.0, spring_for(mode, "liquid"));
+            } else {
+                progress_term.set(1.0);
+            }
+        })
         .child(
             view().items_center().pt(px(10.0)).pb(px(4.0)).child(
                 view()
@@ -766,7 +756,13 @@ pub fn bottom_sheet_sized(
                         1.0,
                     ),
                 ),
-        )
+        );
+
+    let panel_content = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .child(drag_header)
         .child(
             scroll()
                 .flex_1()
@@ -981,6 +977,7 @@ pub fn overlay_open(state: &AppState) -> bool {
     state.drawer_open.get()
         || state.detail_drawer_open.get()
         || state.add_host_open.get()
+        || state.rename_host_open.get()
         || state.new_session_open.get()
         || state.settings_open.get()
         || state.regen_key_confirm_open.get()

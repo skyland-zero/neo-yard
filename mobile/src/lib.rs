@@ -7,6 +7,8 @@ pub mod anim;
 pub mod cache;
 pub mod core;
 pub mod models;
+pub mod session_status;
+pub mod settings;
 pub mod state;
 pub mod theme;
 pub mod ui;
@@ -21,7 +23,8 @@ use crate::theme::{ambient_base, ambient_blobs};
 use crate::ui::{tab_bar, toast};
 use crate::views::{
     add_host_sheet, agent_panel, commit_sheet, context_sheet, model_switch_sheet,
-    new_session_sheet, regen_key_confirm_dialog, settings_sheet, tablet_layout,
+    new_session_sheet, regen_key_confirm_dialog, rename_host_sheet, settings_sheet,
+    tablet_layout,
 };
 use crate::views::code_diff::code_diff;
 use crate::views::inbox::inbox;
@@ -261,6 +264,10 @@ pub fn App() -> impl IntoElement {
                 st.add_host_open.set(false);
                 return true;
             }
+            if st.rename_host_open.get_untracked() {
+                st.rename_host_open.set(false);
+                return true;
+            }
             if st.commit_open.get_untracked() {
                 st.commit_open.set(false);
                 return true;
@@ -299,6 +306,7 @@ pub fn App() -> impl IntoElement {
     let st_drawer = state.clone();
     let st_detail = state.clone();
     let st_add = state.clone();
+    let st_rename = state.clone();
     let st_new_session = state.clone();
     let st_settings = state.clone();
     let st_model = state.clone();
@@ -323,10 +331,10 @@ pub fn App() -> impl IntoElement {
         })
         .pb(move || {
             let _ = &st_pad_bottom;
-            // Keep the whole page (chat list + compose dock) above the
-            // software keyboard; NSH animates this with the keyboard's own
-            // motion.
-            px(safe_area().bottom.0.max(keyboard_height().0))
+            // Keep the root stable while the software keyboard animates; only
+            // the session dock / chat pane follow the keyboard natively via
+            // `mb_keyboard()` so the rest of the app does not relayout per frame.
+            px(safe_area().bottom.0)
         })
         .pl(move || {
             let _ = &st_pad_left;
@@ -341,6 +349,7 @@ pub fn App() -> impl IntoElement {
         .child(session_drawer(&st_drawer, anim))
         .child(detail_drawer(&st_detail, anim))
         .child(add_host_sheet(&st_add, anim.add_sheet))
+        .child(rename_host_sheet(&st_rename, anim.rename_sheet))
         .child(new_session_sheet(&st_new_session, anim.new_session_sheet))
         .child(settings_sheet(&st_settings, anim.settings_sheet))
         .child(model_switch_sheet(&st_model, anim.model_sheet))

@@ -736,7 +736,7 @@ fn files_view(state: AppState) -> impl IntoElement {
             };
             let is_ssh = proj.host_id != "local";
             let host_label = if is_ssh {
-                format!("ssh://{}", proj.host_id)
+                format!("ssh://{}", state.host_display_name(&proj.host_id))
             } else {
                 state.t("common.local").to_owned()
             };
@@ -1095,19 +1095,24 @@ fn project_library_card(state: AppState, proj: Project, can_remove: bool) -> imp
     let pid_active = pid.clone();
     let pid_tabs = pid.clone();
     let accent = proj.accent;
-    let host_label = if proj.host_id == "local" {
+    let host_display = if proj.host_id == "local" {
         state.t("common.local").to_owned()
-    } else if proj.name == proj.host_id {
-        "SSH".to_owned()
     } else {
-        proj.host_id.clone()
+        state.host_display_name(&proj.host_id)
+    };
+    let host_label = if proj.host_id == "local" {
+        host_display.clone()
+    } else if host_display != proj.host_id || proj.name != proj.host_id {
+        host_display.clone()
+    } else {
+        "SSH".to_owned()
     };
     let cwd_text = if proj.host_id == "local" {
         proj.cwd.clone()
     } else if proj.cwd.trim().is_empty() || proj.cwd.trim() == "." {
-        format!("ssh://{}", proj.host_id)
+        format!("ssh://{host_display}")
     } else {
-        format!("ssh://{}:{}", proj.host_id, proj.cwd)
+        format!("ssh://{host_display}:{}", proj.cwd)
     };
     let p_name = proj.name.clone();
     let p_code = proj.code.clone();
@@ -1354,8 +1359,10 @@ fn projects_view(state: AppState) -> impl IntoElement {
                         for m in machines {
                             let online = m.state == "connected";
                             let m_name = m.name.clone();
+                            let m_title = m.display_name.clone();
                             let m_open = m_name.clone();
                             let m_retry = m_name.clone();
+                            let m_edit = m_name.clone();
                             let m_remove = m_name.clone();
                             let m_confirm = m_name.clone();
                             let dot_c = if online {
@@ -1366,7 +1373,14 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                 rgba_u8(239, 68, 68, 1.0)
                             };
                             let state_txt = status_label(state.locale.get_untracked(), &m.state);
-                            let foot = m.why.clone().unwrap_or_else(|| m.target.clone());
+                            let identity = if m.display_name == m.name {
+                                m.target.clone()
+                            } else if m.target.is_empty() || m.target == m.name {
+                                m.name.clone()
+                            } else {
+                                format!("{} · {}", m.name, m.target)
+                            };
+                            let foot = m.why.clone().unwrap_or(identity);
                             mcol = mcol.child(
                                 view()
                                     .p(px(8.0))
@@ -1403,7 +1417,7 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                                     .flex_1()
                                                     .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_c))
                                                     .child(
-                                                        text(m_name)
+                                                        text(m_title)
                                                             .text_size(move || px(state.ui_small_px()))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(move || tok(state.appearance.get(), "foreground"))
@@ -1464,6 +1478,16 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                                     })
                                                     .child(mini_icon_btn(
                                                         state,
+                                                        IconName::Edit,
+                                                        "sidebar.renameHost",
+                                                        move || {
+                                                            state.overlay.set(OverlayKind::RenameHost {
+                                                                machine: m_edit.clone(),
+                                                            })
+                                                        },
+                                                    ))
+                                                    .child(mini_icon_btn(
+                                                        state,
                                                         IconName::Trash,
                                                         "sidebar.removeHost",
                                                         move || {
@@ -1486,6 +1510,7 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                         if pending != m_confirm {
                                             return view().into_element();
                                         }
+                                        let pending_disp = state.host_display_name(&pending);
                                         let n_go = m_confirm.clone();
                                         view()
                                             .mt(px(2.0))
@@ -1511,7 +1536,7 @@ fn projects_view(state: AppState) -> impl IntoElement {
                                             .child(
                                                 text(state.tf(
                                                     "sidebar.confirmRemoveHost",
-                                                    &[("name", &pending)],
+                                                    &[("name", &pending_disp)],
                                                 ))
                                                 .text_size(move || px(state.ui_caption_px()))
                                                 .text_color(move || tok(state.appearance.get(), "foreground"))
@@ -2249,7 +2274,7 @@ fn ports_view(state: AppState) -> impl IntoElement {
                         let is_folded = folded.contains(&name);
                         let nm_fold = name.clone();
                         let nm_add = name.clone();
-                        let nm_disp = name.clone();
+                        let nm_disp = state.host_display_name(&name);
                         let head_dot = if !is_online {
                             rgba_u8(239, 68, 68, 1.0)
                         } else if up_cnt > 0 {

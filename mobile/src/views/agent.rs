@@ -5,17 +5,21 @@
 
 use nsh_core::element::{ResponderEvent, TouchClaim};
 use nsh_core::prelude::*;
-use nsh_core::{PanActivation, PanDirection};
+use nsh_core::PanActivation;
 
 use crate::anim::Anim;
 use crate::models::{AgentCliKind, AgentStatus, PanelMode, format_tokens_compact};
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, allow_box_shadows, motion_enabled, radius, rgba_u8, with_alpha};
 use crate::ui::compose::{approval_bar, compose_bar, key_strip};
+use crate::ui::detail_drawer::DETAIL_OPEN_DISTANCE;
+use crate::ui::drawer::DRAWER_OPEN_DISTANCE;
 use crate::ui::icons::{IconName, icon};
+use crate::models::SessionDisplayState;
+use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
     GlassFill, GlassOpts, box_shadow, glass_button, glass_surface, overlay_open, press_fx,
-    project_badge, status_dot,
+    project_badge,
 };
 use crate::views::chat::chat_view;
 use crate::views::terminal::terminal_view;
@@ -86,17 +90,27 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             let badge_color = crate::ui::badge_color_from_hex(&agent.badge_color);
             let badge = agent.project_badge.clone();
             let title = agent.title.clone();
-            let status = agent.status;
-            let stale = agent.stale;
+            let display = {
+                let machines = st.machines.get();
+                let machine = crate::session_status::machine_for_agent(&machines, &agent);
+                crate::session_status::resolve(&agent, machine)
+            };
+            let badge_label = match &display {
+                SessionDisplayState::OfflineCached { .. } => Some("离线缓存"),
+                SessionDisplayState::Reconnecting { .. } => Some("重连中"),
+                _ => None,
+            };
             let mut row = view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .flex_1()
                 .min_w(px(0.0))
-                .child(dynamic({
-                    let st = st.clone();
-                    move || status_dot(&st, status, 7.0)
+                .child(display_indicator(&st, display, 10.0, {
+                    let st_act = st.clone();
+                    move || {
+                        tablet || st_act.active_tab.get() == crate::models::MobileTab::Agent
+                    }
                 }))
                 .child(project_badge(&badge, badge_color))
                 .child(
@@ -108,9 +122,9 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                         .number_of_lines(1)
                         .text_color(move || st_arrow.palette.get().foreground),
                 );
-            if stale {
+            if let Some(label) = badge_label {
                 row = row.child(
-                    text("离线缓存")
+                    text(label)
                         .font_family(FONT_MONO)
                         .text_size(px(10.0))
                         .text_color(move || st_arrow.palette.get().fg_dim),
@@ -441,6 +455,83 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .text_color(move || st_aa_text.palette.get().fg_secondary),
         ));
 
+    // Compact Markdown render toggle (Chat mode only).
+    let st_md_width = state.clone();
+    let st_md_press = state.clone();
+    let st_md_style = state.clone();
+    let st_md_text = state.clone();
+    let md_show = anim.aa.interpolate(&[0.0, 1.0], &[1.0, 0.0]);
+    let md_pill = view()
+        .h(px(34.0))
+        .overflow_hidden()
+        .bind_opacity(&md_show)
+        .bind_scale(&anim.aa.interpolate(&[0.0, 1.0], &[1.0, 0.55]))
+        .w(move || {
+            if st_md_width.panel_mode.get() == PanelMode::Chat {
+                px(34.0)
+            } else {
+                px(0.0)
+            }
+        })
+        .ml(move || {
+            if st_md_width.panel_mode.get() == PanelMode::Chat {
+                px(0.0)
+            } else {
+                px(-8.0)
+            }
+        })
+        .pointer_events(move || {
+            if st_md_width.panel_mode.get() == PanelMode::Chat {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(
+            view()
+                .role(AccessibilityRole::Button)
+                .label("切换 Markdown 渲染")
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .on_press(move || {
+                    let next = !st_md_press.render_markdown.get_untracked();
+                    st_md_press.set_render_markdown(next);
+                    st_md_press.show_toast(if next {
+                        "已开启 Markdown 渲染"
+                    } else {
+                        "已关闭 Markdown 渲染，显示源码"
+                    });
+                })
+                .style_with(move |s| {
+                    let p = st_md_style.palette.get();
+                    let on = st_md_style.render_markdown.get();
+                    if on {
+                        s.bg(with_alpha(p.primary, 0.22))
+                            .border_1()
+                            .border_color(with_alpha(p.primary, 0.52))
+                    } else {
+                        s.bg(p.field_bg).border_1().border_color(p.glass_border)
+                    }
+                })
+                .child(
+                    text("MD")
+                        .font_family(FONT_MONO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(10.5))
+                        .text_color(move || {
+                            let p = st_md_text.palette.get();
+                            if st_md_text.render_markdown.get() {
+                                p.primary
+                            } else {
+                                p.fg_secondary
+                            }
+                        }),
+                ),
+        );
+
     let mut top_row_children: Vec<AnyElement> = Vec::new();
     if !tablet {
         top_row_children.push(
@@ -457,6 +548,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         );
     }
     top_row_children.push(session_pill.into_element());
+    top_row_children.push(md_pill.into_element());
     top_row_children.push(segmented.into_element());
     top_row_children.push(aa_pill.into_element());
 
@@ -486,6 +578,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     let chat_pane = view()
         .absolute()
         .inset_0()
+        .mb_keyboard()
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, -28.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.985]))
@@ -509,6 +602,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .inset_0()
         .pt(px(62.0))
         .pb(move || px(st_term_pb_key.get() + 8.0))
+        .mb_keyboard()
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
@@ -593,6 +687,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .left_0()
         .right_0()
         .bottom_0()
+        .mb_keyboard()
         .px(px(14.0))
         .pb(px(10.0))
         .z_index(20)
@@ -608,19 +703,77 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .child(chat_compose),
         );
 
-    let st_swipe = state.clone();
+    let st_swipe_move = state.clone();
+    let st_swipe_rel = state.clone();
+    let st_swipe_term = state.clone();
+    let anim_move = anim;
+    let anim_rel = anim;
+    let anim_term = anim;
     view()
         .flex_1()
         .relative()
         .overflow_hidden()
-        .claim_touches(TouchClaim::on_pan(
-            PanActivation::horizontal(px(10.0), px(12.0)).direction(PanDirection::Right),
-        ))
+        .claim_touches(TouchClaim::on_pan(PanActivation::horizontal(
+            px(10.0),
+            px(12.0),
+        )))
+        .on_responder_move(move |e: &ResponderEvent| {
+            if overlay_open(&st_swipe_move) {
+                return;
+            }
+            let dx = e.gesture.delta.x.0;
+            if dx > 0.0 {
+                // Left session drawer opens 1:1 with the finger.
+                let p = (dx / DRAWER_OPEN_DISTANCE).clamp(0.0, 1.0);
+                anim_move.drawer.set(p);
+                anim_move.detail_drawer.set(0.0);
+            } else if dx < 0.0 && st_swipe_move.detail_drawer_item.get_untracked().is_some() {
+                // Right detail drawer opens 1:1 when a tool detail is available.
+                let p = (-dx / DETAIL_OPEN_DISTANCE).clamp(0.0, 1.0);
+                anim_move.detail_drawer.set(p);
+                anim_move.drawer.set(0.0);
+            }
+        })
         .on_responder_release(move |e: &ResponderEvent| {
+            if overlay_open(&st_swipe_rel) {
+                return;
+            }
             let dx = e.gesture.delta.x.0;
             let vx = e.gesture.vx;
-            if !overlay_open(&st_swipe) && (dx > 72.0 || vx > 380.0) {
-                st_swipe.drawer_open.set(true);
+            let mode = st_swipe_rel.motion_mode.get_untracked();
+            let cancel = |anim: Anim, mode: crate::models::MotionMode| {
+                if motion_enabled(mode) {
+                    let _ = anim.drawer.spring(0.0, crate::theme::spring_for(mode, "liquid"));
+                    let _ = anim
+                        .detail_drawer
+                        .spring(0.0, crate::theme::spring_for(mode, "liquid"));
+                } else {
+                    anim.drawer.set(0.0);
+                    anim.detail_drawer.set(0.0);
+                }
+            };
+            if dx > 72.0 || (dx > 0.0 && vx > 380.0) {
+                st_swipe_rel.drawer_open.set(true);
+            } else if dx < -72.0 || (dx < 0.0 && vx < -380.0) {
+                if st_swipe_rel.detail_drawer_item.get_untracked().is_some() {
+                    st_swipe_rel.detail_drawer_open.set(true);
+                } else {
+                    cancel(anim_rel, mode);
+                }
+            } else {
+                cancel(anim_rel, mode);
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            let mode = st_swipe_term.motion_mode.get_untracked();
+            if motion_enabled(mode) {
+                let _ = anim_term.drawer.spring(0.0, crate::theme::spring_for(mode, "liquid"));
+                let _ = anim_term
+                    .detail_drawer
+                    .spring(0.0, crate::theme::spring_for(mode, "liquid"));
+            } else {
+                anim_term.drawer.set(0.0);
+                anim_term.detail_drawer.set(0.0);
             }
         })
         .child(chat_pane)

@@ -20,7 +20,9 @@ use crate::ui::{
 };
 use crate::views::code_diff::diff_row;
 
-fn drawer_width() -> f32 {
+pub const DETAIL_OPEN_DISTANCE: f32 = 460.0;
+
+pub fn drawer_width() -> f32 {
     (window().width.0 * 0.90).clamp(320.0, 440.0)
 }
 
@@ -56,7 +58,6 @@ fn close_circle(state: &AppState, on_press: impl Fn() + 'static) -> View {
 }
 
 pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
-    let drag_x = animated_value(0.0);
 
     let st_root = state.clone();
     let st_scrim = state.clone();
@@ -77,7 +78,6 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
             }
         })
         .on_press(move || {
-            drag_x.set(0.0);
             st_scrim_press.close_detail_drawer();
         });
 
@@ -191,7 +191,6 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
                     ),
             )
             .child(close_circle(&st_body, move || {
-                drag_x.set(0.0);
                 st_close.close_detail_drawer();
             }));
 
@@ -509,19 +508,28 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
 
     let st_rel = state.clone();
     let st_term = state.clone();
+    let anim_move = anim;
+    let anim_rel = anim;
+    let anim_term = anim;
     let panel = view()
         .relative()
         .z_index(2)
         .w(move || px(drawer_width()))
         .h(relative(1.0))
-        .bind_translate_x(&anim.detail_drawer.interpolate(&[0.0, 1.0], &[460.0, 0.0]))
+        .bind_translate_x(
+            &anim
+                .detail_drawer
+                .interpolate(&[0.0, 1.0], &[DETAIL_OPEN_DISTANCE, 0.0]),
+        )
         .bind_opacity(&anim.detail_drawer.interpolate(&[0.0, 1.0], &[0.88, 1.0]))
         .claim_touches(TouchClaim::on_pan(
             PanActivation::horizontal(px(10.0), px(12.0)).direction(PanDirection::Right),
         ))
         .on_responder_move(move |e: &ResponderEvent| {
-            // 1:1 instant finger tracking — no spring delay while dragging.
-            drag_x.set(e.gesture.delta.x.0.max(0.0));
+            // 1:1 instant finger tracking — progress follows the finger directly.
+            let dx = e.gesture.delta.x.0.max(0.0);
+            let progress = (1.0 - dx / DETAIL_OPEN_DISTANCE).clamp(0.0, 1.0);
+            anim_move.detail_drawer.set(progress);
         })
         .on_responder_release(move |e: &ResponderEvent| {
             let dx = e.gesture.delta.x.0;
@@ -529,28 +537,21 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
             let mode = st_rel.motion_mode.get_untracked();
             if dx > 90.0 || vx > 450.0 {
                 st_rel.close_detail_drawer();
-            }
-            if motion_enabled(mode) {
-                let _ = drag_x.spring(0.0, spring_for(mode, "liquid"));
+            } else if motion_enabled(mode) {
+                let _ = anim_rel.detail_drawer.spring(1.0, spring_for(mode, "liquid"));
             } else {
-                drag_x.set(0.0);
+                anim_rel.detail_drawer.set(1.0);
             }
         })
         .on_responder_terminate(move |_: &ResponderEvent| {
             let mode = st_term.motion_mode.get_untracked();
             if motion_enabled(mode) {
-                let _ = drag_x.spring(0.0, spring_for(mode, "liquid"));
+                let _ = anim_term.detail_drawer.spring(1.0, spring_for(mode, "liquid"));
             } else {
-                drag_x.set(0.0);
+                anim_term.detail_drawer.set(1.0);
             }
         })
-        .child(
-            view()
-                .w(relative(1.0))
-                .h(relative(1.0))
-                .bind_translate_x(&drag_x)
-                .child(glass),
-        );
+        .child(glass);
 
     view()
         .absolute()

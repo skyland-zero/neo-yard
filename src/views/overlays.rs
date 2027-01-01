@@ -1874,8 +1874,9 @@ fn herdr_core_settings_card(state: AppState) -> impl IntoElement {
                         _ => false,
                     };
                     let u_state = updates.get(&m.name).cloned();
-                    let m_name = m.name.clone();
                     let m_name_btn = m.name.clone();
+                    let m_disp = m.display_name.clone();
+                    let m_ident = (m.display_name != m.name).then(|| m.name.clone());
                     let err_msg = match &u_state {
                         Some(HcMachineUpdateState::Failed(e)) => Some(e.clone()),
                         _ => None,
@@ -1905,13 +1906,24 @@ fn herdr_core_settings_card(state: AppState) -> impl IntoElement {
                                             ),
                                         )
                                         .child(
-                                            text(m_name)
+                                            text(m_disp)
                                                 .text_size(move || px(state.ui_small_px()))
                                                 .text_color(move || {
                                                     tok(state.appearance.get(), "foreground")
                                                 })
                                                 .number_of_lines(1),
                                         )
+                                        .when_some(m_ident, |v, ident| {
+                                            v.child(
+                                                text(ident)
+                                                    .font_family("monospace")
+                                                    .text_size(move || px(state.ui_caption_px()))
+                                                    .text_color(move || {
+                                                        tok(state.appearance.get(), "fg-dim")
+                                                    })
+                                                    .number_of_lines(1),
+                                            )
+                                        })
                                         .child(
                                             text(
                                                 remote_ver
@@ -4629,6 +4641,7 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
         .or_else(|| local_hosts.first().map(|h| format!("local:{}", h.name)))
         .unwrap_or_else(|| "manual".to_owned());
     let selected_host = signal(first_pick);
+    let manual_name = signal(String::new());
     let manual_host = signal(String::new());
     let manual_port = signal("22".to_owned());
     let manual_user = signal(String::new());
@@ -4772,6 +4785,12 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                     return;
                 }
             };
+            let display_name = if selected_host.get_untracked() == "manual" {
+                manual_name.get_untracked().trim().to_owned()
+            } else {
+                String::new()
+            };
+            let name_disp = name.clone();
             let client = crate::native::store::hc_hub().client();
             deploying.set(true);
             probe_msg.set(None);
@@ -4806,6 +4825,9 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                 deploying.set(false);
             let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             if ok {
+                if res.get("hcRegistered").and_then(|v| v.as_bool()) == Some(true) {
+                    state.set_host_name(&name_disp, &display_name);
+                }
                 let bytes = res.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) as f64;
                 let mb = format!("{:.2}", bytes / (1024.0 * 1024.0));
                 let ms = res
@@ -4885,12 +4907,18 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                     return;
                 }
             };
+            let display_name = if selected_host.get_untracked() == "manual" {
+                manual_name.get_untracked().trim().to_owned()
+            } else {
+                String::new()
+            };
             let cwd = remote_cwd.get_untracked();
             let client = crate::native::store::hc_hub().client();
             opening.set(true);
             probe_msg.set(None);
             spawn(async move {
                 let n = name.clone();
+                let n_disp = name.clone();
                 let res = blocking(move || -> Result<(), String> {
                     if !password.trim().is_empty() {
                         ensure_ssh_key_auth(&target, &password)?;
@@ -4905,7 +4933,10 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                 crate::native::store::hc_hub().refresh_machines();
                 opening.set(false);
                 match res {
-                    Ok(Ok(())) => state.add_ssh_project(&n, &cwd),
+                    Ok(Ok(())) => {
+                        state.set_host_name(&n_disp, &display_name);
+                        state.add_ssh_project(&n, &cwd)
+                    }
                     Ok(Err(e)) => probe_msg.set(Some((false, e))),
                     Err(e) => probe_msg.set(Some((false, e.to_string()))),
                 }
@@ -5211,11 +5242,16 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                                     rgba_u8(239, 68, 68, 1.0)
                                 };
                                 let s_lbl = status_label(state.locale.get_untracked(), &m.state);
+                                let detail = if m.display_name != m.name {
+                                    format!("{} · {}", m.name, s_lbl)
+                                } else {
+                                    s_lbl.to_owned()
+                                };
                                 row = row.child(ssh_host_pill(
                                     state,
                                     format!("hc:{}", m.name),
-                                    m.name.clone(),
-                                    s_lbl.to_owned(),
+                                    m.display_name.clone(),
+                                    detail,
                                     dot,
                                     selected_host,
                                     probe_msg,
@@ -5261,6 +5297,12 @@ fn add_project_modal(state: AppState) -> impl IntoElement {
                             view()
                                 .flex_col()
                                 .gap(px(6.0))
+                                .child(ssh_input_field(
+                                    state,
+                                    manual_name,
+                                    "addProject.hostNamePlaceholder",
+                                    false,
+                                ))
                                 .child(
                                     view()
                                         .flex_row()
@@ -5998,6 +6040,162 @@ fn toast_card(state: AppState, t: ToastItem) -> impl IntoElement {
         })
 }
 
+fn rename_host_modal(state: AppState, machine: String) -> impl IntoElement {
+    let initial = state
+        .host_names
+        .get_untracked()
+        .get(&machine)
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| machine.clone());
+    let value = signal(initial);
+    let machine_desc = machine.clone();
+    let machine_save = machine;
+    let save: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+        let label = value.get_untracked().trim().to_owned();
+        state.set_host_name(&machine_save, &label);
+        let shown = state.host_display_name_untracked(&machine_save);
+        state.overlay.set(OverlayKind::None);
+        state.flash_status(state.tf("msg.hostRenamed", &[("name", &shown)]));
+    });
+    let save_click = save.clone();
+    let save_submit = save;
+    let cancel = move || state.overlay.set(OverlayKind::None);
+    backdrop(
+        state,
+        "center",
+        view()
+            .w(px(380.0))
+            .p(px(18.0))
+            .rounded(px(12.0))
+            .relative()
+            .flex_col()
+            .gap(px(12.0))
+            .child(card_surface_layer(
+                12.0,
+                move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
+                move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(move || state.t("hostRename.title"))
+                            .text_size(move || px(state.ui_title_px()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || tok(state.appearance.get(), "foreground")),
+                    )
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .transition_colors()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                            .hover(move |s| {
+                                s.bg(hover_surface_bg(
+                                    state.appearance.get_untracked(),
+                                    state.glass_on.get_untracked(),
+                                ))
+                            })
+                            .on_press(move || state.overlay.set(OverlayKind::None))
+                            .child(icon(IconName::Close, 12.0, state.appearance, "fg-muted")),
+                    ),
+            )
+            .child(
+                text(move || state.tf("hostRename.desc", &[("machine", &machine_desc)]))
+                    .text_size(move || px(state.ui_small_px()))
+                    .text_color(move || tok(state.appearance.get(), "fg-muted"))
+                    .number_of_lines(2),
+            )
+            .child(
+                view()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .border_1()
+                    .bg(move || input_bg(state.appearance.get()))
+                    .border_color(move || glass_hairline(state))
+                    .child(
+                        input()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(move || px(state.ui_text_px()))
+                            .text_color(move || tok(state.appearance.get(), "foreground"))
+                            .bg(black_a(0.0))
+                            .placeholder(move || state.t("hostRename.placeholder"))
+                            .value(move || value.get())
+                            .auto_focus(true)
+                            .on_change(move |v: &str| value.set(v.to_owned()))
+                            .on_submit(move |_: &str| save_submit()),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .items_center()
+                            .justify_center()
+                            .transition_colors()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                            .hover(move |s| {
+                                s.bg(hover_surface_bg(
+                                    state.appearance.get_untracked(),
+                                    state.glass_on.get_untracked(),
+                                ))
+                            })
+                            .on_press(move || cancel())
+                            .child(
+                                text(move || state.t("common.cancel"))
+                                    .text_size(move || px(state.ui_text_px()))
+                                    .text_color(move || {
+                                        tok(state.appearance.get(), "fg-secondary")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .h(px(30.0))
+                            .px(px(14.0))
+                            .rounded(px(8.0))
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .bg(move || color_alpha(tok(state.appearance.get(), "primary"), 0.22))
+                            .border_color(move || {
+                                color_alpha(tok(state.appearance.get(), "primary"), 0.40)
+                            })
+                            .active(|s| s.scale(0.96))
+                            .on_press(move || save_click())
+                            .child(
+                                text(move || state.t("hostRename.save"))
+                                    .text_size(move || px(state.ui_text_px()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || {
+                                        tok(state.appearance.get(), "foreground")
+                                    }),
+                            ),
+                    ),
+            ),
+    )
+}
+
 fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement {
     let default_m = if !initial_machine.is_empty() {
         initial_machine
@@ -6162,12 +6360,16 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
             .child(
                 text(move || {
                     let m = machine.get();
-                    let m_disp = if m.is_empty() { "…" } else { m.as_str() };
+                    let m_disp = if m.is_empty() {
+                        "…".to_owned()
+                    } else {
+                        state.host_display_name(&m)
+                    };
                     let lp = parse_port(&local_text.get())
                         .or_else(|| parse_port(&remote_text.get()))
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "…".to_owned());
-                    state.tf("ports.addDesc", &[("machine", m_disp), ("port", &lp)])
+                    state.tf("ports.addDesc", &[("machine", &m_disp), ("port", &lp)])
                 })
                 .text_size(move || px(state.ui_small_px()))
                 .text_color(move || tok(state.appearance.get(), "fg-muted")),
@@ -6245,7 +6447,7 @@ fn add_port_modal(state: AppState, initial_machine: String) -> impl IntoElement 
                                         rgba_u8(239, 68, 68, 1.0)
                                     }))
                                     .child(
-                                        text(m.name)
+                                        text(m.display_name.clone())
                                             .text_size(move || px(state.ui_small_px()))
                                             .text_color(move || {
                                                 tok(state.appearance.get(), "foreground")
@@ -6653,6 +6855,9 @@ pub fn overlays(state: AppState) -> impl IntoElement {
                 OverlayKind::Settings => settings_modal(state).into_element(),
                 OverlayKind::AddProject => add_project_modal(state).into_element(),
                 OverlayKind::AddPort { machine } => add_port_modal(state, machine).into_element(),
+                OverlayKind::RenameHost { machine } => {
+                    rename_host_modal(state, machine).into_element()
+                }
                 OverlayKind::ConfirmCloseTabs {
                     group_id,
                     tab_ids,

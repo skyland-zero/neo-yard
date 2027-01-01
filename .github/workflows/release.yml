@@ -1,7 +1,10 @@
 # Builds Neo Yard desktop packages, Android arm64-v8a APK, and standalone `yard-agent` binaries.
 # - Pushing a tag `vX.Y.Z` (matching Cargo.toml, nsh.json, mobile/Cargo.toml, and mobile/nsh.json)
-#   publishes a GitHub Release.
-# - Triggering `workflow_dispatch` builds artifacts without publishing a release.
+#   publishes a full GitHub Release (desktop + Android + yard-agent).
+# - Pushing a tag `android-vX.Y.Z` (matching mobile/Cargo.toml and mobile/nsh.json) builds and
+#   publishes an Android-only GitHub Release, including Android-only latest.json/latest-mirror.json.
+# - Triggering `workflow_dispatch` builds artifacts without publishing unless `publish=true`.
+#   `target=android` builds only the Android APK; `publish=true` creates `android-v<version>`.
 #   (`main` pushes are handled by lightweight `ci.yml` to avoid duplicate concurrent release runs.)
 # - Unit tests run once in `ci.yml` on main/PR; release jobs restore main-scoped
 #   Rust target caches warmed by `ci.yml` instead of recompiling from scratch or
@@ -17,8 +20,18 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "android-v*"]
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Release target (all = desktop + android, android = Android only)"
+        type: choice
+        options: [all, android]
+        default: all
+      publish:
+        description: "Publish a GitHub Release (dispatch: Android creates android-v<version>)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,10 +61,16 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       build: ${{ steps.meta.outputs.build }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      release_kind: ${{ steps.meta.outputs.release_kind }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      publish: ${{ steps.meta.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
 
       - id: meta
+        env:
+          DISPATCH_TARGET: ${{ inputs.target || 'all' }}
+          DISPATCH_PUBLISH: ${{ inputs.publish || 'false' }}
         run: |
           set -euo pipefail
           read -r cargo_ver nsh_ver mob_cargo_ver mob_nsh_ver agent_ver < <(python3 - <<'PY'
@@ -64,19 +83,83 @@ jobs:
           print(cargo_ver, nsh_ver, mob_cargo_ver, mob_nsh_ver, agent_ver)
           PY
           )
-          if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
-            echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
-            exit 1
-          fi
+          release_kind="all"
+          publish="false"
+          release_tag=""
+          version=""
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tag_ver="${GITHUB_REF_NAME#v}"
-            if [ "$tag_ver" != "$cargo_ver" ]; then
-              echo "::error::Tag $GITHUB_REF_NAME ($tag_ver) does not match Cargo.toml/nsh.json ($cargo_ver)"
+            publish="true"
+            case "$GITHUB_REF_NAME" in
+              android-v*)
+                release_kind="android"
+                tag_ver="${GITHUB_REF_NAME#android-v}"
+                if [ "$mob_cargo_ver" != "$mob_nsh_ver" ]; then
+                  echo "::error::Mobile version mismatch: mobile/Cargo.toml ($mob_cargo_ver) vs mobile/nsh.json ($mob_nsh_ver)"
+                  exit 1
+                fi
+                if [ "$tag_ver" != "$mob_cargo_ver" ]; then
+                  echo "::error::Tag $GITHUB_REF_NAME ($tag_ver) does not match mobile/Cargo.toml/mobile/nsh.json ($mob_cargo_ver)"
+                  exit 1
+                fi
+                if [ "$cargo_ver" != "$nsh_ver" ]; then
+                  echo "::error::Desktop version mismatch: Cargo.toml ($cargo_ver) vs nsh.json ($nsh_ver)"
+                  exit 1
+                fi
+                version="$tag_ver"
+                release_tag="$GITHUB_REF_NAME"
+                ;;
+              v*)
+                if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
+                  echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+                  exit 1
+                fi
+                tag_ver="${GITHUB_REF_NAME#v}"
+                if [ "$tag_ver" != "$cargo_ver" ]; then
+                  echo "::error::Tag $GITHUB_REF_NAME ($tag_ver) does not match Cargo.toml/nsh.json ($cargo_ver)"
+                  exit 1
+                fi
+                version="$tag_ver"
+                release_tag="$GITHUB_REF_NAME"
+                ;;
+              *)
+                echo "::error::Unsupported tag: $GITHUB_REF_NAME"
+                exit 1
+                ;;
+            esac
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            target="${DISPATCH_TARGET:-all}"
+            publish="${DISPATCH_PUBLISH:-false}"
+            if [ "$publish" != "true" ] && [ "$publish" != "false" ]; then
+              echo "::error::Invalid publish input: $publish"
               exit 1
             fi
-            version="$tag_ver"
+            if [ "$target" = "android" ]; then
+              release_kind="android"
+              if [ "$mob_cargo_ver" != "$mob_nsh_ver" ]; then
+                echo "::error::Mobile version mismatch: mobile/Cargo.toml ($mob_cargo_ver) vs mobile/nsh.json ($mob_nsh_ver)"
+                exit 1
+              fi
+              version="$mob_cargo_ver"
+              release_tag="android-v${version}"
+            elif [ "$target" = "all" ]; then
+              release_kind="all"
+              if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
+                echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+                exit 1
+              fi
+              version="$cargo_ver"
+              release_tag="v${version}"
+            else
+              echo "::error::Invalid target input: $target (expected all or android)"
+              exit 1
+            fi
           else
+            if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
+              echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+              exit 1
+            fi
             version="$cargo_ver"
+            release_tag="v${version}"
           fi
           core_ver="${version%%[-+]*}"
           IFS=. read -r major minor patch <<< "$core_ver"
@@ -92,11 +175,15 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
-          echo "Resolved release version=$version build=$build prerelease=$prerelease (yard-agent=$agent_ver)"
+          echo "release_kind=$release_kind" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Resolved kind=$release_kind version=$version build=$build prerelease=$prerelease publish=$publish tag=$release_tag (yard-agent=$agent_ver)"
 
   agent-linux:
     name: Build yard-agent (linux-x86_64)
     needs: validate
+    if: needs.validate.outputs.release_kind == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -142,6 +229,7 @@ jobs:
   ghostty-vt-win:
     name: Build/cache libghostty-vt (windows-x86_64)
     needs: validate
+    if: needs.validate.outputs.release_kind == 'all'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -212,6 +300,7 @@ jobs:
   package:
     name: Package desktop (${{ matrix.platform }}-${{ matrix.arch }})
     needs: [validate, agent-linux, ghostty-vt-win]
+    if: needs.validate.outputs.release_kind == 'all'
     strategy:
       fail-fast: false
       matrix:
@@ -397,7 +486,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [validate, agent-linux, package, android]
-    if: github.ref_type == 'tag'
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.release_kind == 'all'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -416,15 +505,20 @@ jobs:
       - name: Generate release notes
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" \
-            -f tag_name="$GITHUB_REF_NAME" --jq .body > "$RUNNER_TEMP/notes.md"
+          if ! gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" \
+            -f tag_name="$RELEASE_TAG" --jq .body > "$RUNNER_TEMP/notes.md" 2>/dev/null; then
+            printf 'Neo Yard %s\n\nAutomated release `%s`.\n' "$VERSION" "$RELEASE_TAG" > "$RUNNER_TEMP/notes.md"
+          fi
 
       - name: Generate unified signed update manifest (Windows + Android arm64)
         env:
           NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
           VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
           MIRROR_BASE_URL: ${{ vars.MIRROR_BASE_URL || 'https://dl.skyland.bond' }}
         run: |
           set -euo pipefail
@@ -441,7 +535,7 @@ jobs:
             --entry . \
             --key "$key" \
             --notes "$RUNNER_TEMP/notes.md" \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}" \
             -o dist
           mkdir -p "$RUNNER_TEMP/mirror-manifest"
           nsh update-manifest \
@@ -450,7 +544,7 @@ jobs:
             --entry . \
             --key "$key" \
             --notes "$RUNNER_TEMP/notes.md" \
-            --base-url "${MIRROR_BASE_URL%/}/${GITHUB_REF_NAME}" \
+            --base-url "${MIRROR_BASE_URL%/}/${RELEASE_TAG}" \
             -o "$RUNNER_TEMP/mirror-manifest"
           cp "$RUNNER_TEMP/mirror-manifest/latest.json" dist/latest-mirror.json
           cp "$RUNNER_TEMP/mirror-manifest/latest.json.sig" dist/latest-mirror.json.sig
@@ -469,6 +563,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
           PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         run: |
           set -euo pipefail
@@ -476,7 +571,11 @@ jobs:
           if [ "$PRERELEASE" = "true" ]; then
             extra+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" \
+          target_args=()
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            target_args+=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$RELEASE_TAG" \
             dist/neo-yard-* \
             dist/Yard-* \
             dist/yard-agent-* \
@@ -487,4 +586,103 @@ jobs:
             dist/SHA256SUMS \
             --title "Neo Yard $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" \
-            "${extra[@]}"
+            "${extra[@]}" "${target_args[@]}"
+
+  release-android:
+    name: Publish Android Release
+    needs: [validate, android]
+    if: needs.validate.outputs.publish == 'true' && needs.validate.outputs.release_kind == 'android'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: neo-yard-android-arm64-v8a.apk
+          path: dist
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" \
+            -f tag_name="$RELEASE_TAG" --jq .body > "$RUNNER_TEMP/notes.md" 2>/dev/null; then
+            printf 'Neo Yard Android %s\n\nAutomated Android release `%s`.\n' "$VERSION" "$RELEASE_TAG" > "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Generate signed Android update manifest
+        env:
+          NSH_UPDATE_KEY: ${{ secrets.NSH_UPDATE_KEY }}
+          MIRROR_BASE_URL: ${{ vars.MIRROR_BASE_URL || 'https://dl.skyland.bond' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NSH_UPDATE_KEY" ]; then
+            echo "::error::Missing repository secret NSH_UPDATE_KEY (keys/update.secret)"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/update.secret"
+          printf '%s' "$NSH_UPDATE_KEY" > "$key"
+          trap 'rm -f "$key"' EXIT
+          nsh update-manifest \
+            "dist/Yard-${VERSION}-android-aarch64.apk" \
+            --entry mobile \
+            --key "$key" \
+            --notes "$RUNNER_TEMP/notes.md" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}" \
+            -o dist
+          mkdir -p "$RUNNER_TEMP/mirror-manifest"
+          nsh update-manifest \
+            "dist/Yard-${VERSION}-android-aarch64.apk" \
+            --entry mobile \
+            --key "$key" \
+            --notes "$RUNNER_TEMP/notes.md" \
+            --base-url "${MIRROR_BASE_URL%/}/${RELEASE_TAG}" \
+            -o "$RUNNER_TEMP/mirror-manifest"
+          cp "$RUNNER_TEMP/mirror-manifest/latest.json" dist/latest-mirror.json
+          cp "$RUNNER_TEMP/mirror-manifest/latest.json.sig" dist/latest-mirror.json.sig
+          cat dist/latest.json
+          cat dist/latest-mirror.json
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          sha256sum "Yard-${VERSION}-android-aarch64.apk" neo-yard-android-arm64-v8a.apk latest.json latest.json.sig latest-mirror.json latest-mirror.json.sig > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create Android GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$PRERELEASE" = "true" ]; then
+            extra+=(--prerelease)
+          fi
+          target_args=()
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            target_args+=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$RELEASE_TAG" \
+            "dist/Yard-${VERSION}-android-aarch64.apk" \
+            dist/neo-yard-android-arm64-v8a.apk \
+            dist/latest.json \
+            dist/latest.json.sig \
+            dist/latest-mirror.json \
+            dist/latest-mirror.json.sig \
+            dist/SHA256SUMS \
+            --title "Neo Yard Android $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${extra[@]}" "${target_args[@]}"

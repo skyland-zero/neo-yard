@@ -232,6 +232,8 @@ pub struct HostItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HcMachine {
     pub name: String,
+    /// User-assigned friendly name (falls back to `name`).
+    pub display_name: String,
     pub target: String,
     pub state: String,
     pub why: Option<String>,
@@ -652,6 +654,9 @@ pub enum OverlayKind {
     Settings,
     AddProject,
     AddPort {
+        machine: String,
+    },
+    RenameHost {
         machine: String,
     },
     ConfirmCloseTabs {

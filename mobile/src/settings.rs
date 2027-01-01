@@ -1,0 +1,119 @@
+//! Lightweight mobile settings persistence under `<data_dir>/settings.json`.
+//!
+//! Only user-facing preferences that are meaningful across restarts live here:
+//! theme, motion style, agent status animation style and Claude Hooks toggle.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::models::{
+    AgentAnim, ComposeSendMode, MotionMode, SessionDisplayMode, ThemePref,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MobileSettings {
+    pub theme_pref: ThemePref,
+    pub motion_mode: MotionMode,
+    pub agent_anim: AgentAnim,
+    pub compose_send_mode: ComposeSendMode,
+    pub session_display_mode: SessionDisplayMode,
+    pub render_markdown: bool,
+    pub claude_hooks_enabled: bool,
+}
+
+impl Default for MobileSettings {
+    fn default() -> Self {
+        Self {
+            theme_pref: ThemePref::Light,
+            motion_mode: MotionMode::Fluid,
+            agent_anim: AgentAnim::Arc,
+            compose_send_mode: ComposeSendMode::Steer,
+            session_display_mode: SessionDisplayMode::Balanced,
+            render_markdown: true,
+            claude_hooks_enabled: false,
+        }
+    }
+}
+
+pub fn settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("settings.json")
+}
+
+pub fn load(data_dir: &Path) -> MobileSettings {
+    let Ok(text) = std::fs::read_to_string(settings_path(data_dir)) else {
+        return MobileSettings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save(data_dir: &Path, settings: &MobileSettings) -> Result<(), String> {
+    let path = settings_path(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create settings dir: {err}"))?;
+    }
+    let mut data = serde_json::to_vec_pretty(settings)
+        .map_err(|err| format!("failed to serialize mobile settings: {err}"))?;
+    data.push(b'\n');
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &data)
+        .map_err(|err| format!("failed to write settings temp file: {err}"))?;
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let _ = std::fs::remove_file(&path);
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => Ok(()),
+                Err(second) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!(
+                        "failed to replace settings file: {first}; retry: {second}"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_defaults_for_legacy_json() {
+        let legacy: MobileSettings = serde_json::from_str(r#"{"themePref":"dark"}"#).unwrap();
+        assert_eq!(legacy.theme_pref, ThemePref::Dark);
+        assert_eq!(legacy.motion_mode, MotionMode::Fluid);
+        assert_eq!(legacy.agent_anim, AgentAnim::Arc);
+        assert_eq!(legacy.compose_send_mode, ComposeSendMode::Steer);
+        assert_eq!(legacy.session_display_mode, SessionDisplayMode::Balanced);
+        assert!(legacy.render_markdown);
+        assert!(!legacy.claude_hooks_enabled);
+
+        let dir = std::env::temp_dir().join(format!(
+            "yard-mobile-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = MobileSettings::default();
+        s.theme_pref = ThemePref::Dark;
+        s.motion_mode = MotionMode::Snappy;
+        s.agent_anim = AgentAnim::Dots;
+        s.compose_send_mode = ComposeSendMode::Queue;
+        s.session_display_mode = SessionDisplayMode::Detailed;
+        s.render_markdown = false;
+        s.claude_hooks_enabled = true;
+        save(&dir, &s).expect("save settings");
+        let loaded = load(&dir);
+        assert_eq!(loaded.theme_pref, ThemePref::Dark);
+        assert_eq!(loaded.motion_mode, MotionMode::Snappy);
+        assert_eq!(loaded.agent_anim, AgentAnim::Dots);
+        assert_eq!(loaded.compose_send_mode, ComposeSendMode::Queue);
+        assert_eq!(loaded.session_display_mode, SessionDisplayMode::Detailed);
+        assert!(!loaded.render_markdown);
+        assert!(loaded.claude_hooks_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

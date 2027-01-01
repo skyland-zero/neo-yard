@@ -3566,7 +3566,7 @@ fn pane_island(
                             let label = if proj.host_id == "local" {
                                 "本机".to_owned()
                             } else {
-                                proj.host_id.clone()
+                                state.host_display_name(&proj.host_id)
                             };
                             (remote, label, Some(proj.id))
                         } else {

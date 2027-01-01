@@ -35,6 +35,7 @@ pub struct Anim {
     pub drawer: AnimatedValue,
     pub detail_drawer: AnimatedValue,
     pub add_sheet: AnimatedValue,
+    pub rename_sheet: AnimatedValue,
     pub new_session_sheet: AnimatedValue,
     pub settings_sheet: AnimatedValue,
     pub model_sheet: AnimatedValue,
@@ -97,6 +98,7 @@ pub fn install(state: &AppState) -> Anim {
         drawer: animated_value(0.0),
         detail_drawer: animated_value(0.0),
         add_sheet: animated_value(0.0),
+        rename_sheet: animated_value(0.0),
         new_session_sheet: animated_value(0.0),
         settings_sheet: animated_value(0.0),
         model_sheet: animated_value(0.0),
@@ -297,6 +299,7 @@ pub fn install(state: &AppState) -> Anim {
     bind_open(state, state.drawer_open, anim.drawer);
     bind_open(state, state.detail_drawer_open, anim.detail_drawer);
     bind_open(state, state.add_host_open, anim.add_sheet);
+    bind_open(state, state.rename_host_open, anim.rename_sheet);
     bind_open(state, state.new_session_open, anim.new_session_sheet);
     bind_open(state, state.settings_open, anim.settings_sheet);
     bind_open(state, state.model_switch_open, anim.model_sheet);

@@ -353,7 +353,7 @@ impl PortManager {
         if m.via {
             return fail(
                 self,
-                format!("{} 通过自定义命令连接，不支持 SSH 端口转发", rule.machine),
+                format!("{} 通过自定义命令连接，不支持 SSH 端口转发", m.display_name),
             );
         }
         let Some(args) = tunnel_args(rule, &m.target) else {
@@ -367,13 +367,18 @@ impl PortManager {
                 && r.local == rule.local
                 && live.contains_key(&r.id)
         }) {
+            let clash_label = machines
+                .iter()
+                .find(|m| m.name == clash.machine)
+                .map(|m| m.display_name.as_str())
+                .unwrap_or(&clash.machine);
             return fail(
                 self,
                 format!(
                     "{}:{} 已被 {} 占用转发",
                     listen_host(&rule.bind),
                     rule.local,
-                    clash.machine
+                    clash_label
                 ),
             );
         }
@@ -628,6 +633,7 @@ mod tests {
     fn sample_machines() -> Vec<HcMachine> {
         vec![HcMachine {
             name: "remote".to_owned(),
+            display_name: "remote".to_owned(),
             target: "remote".to_owned(),
             state: "connected".to_owned(),
             why: None,

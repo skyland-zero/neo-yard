@@ -267,11 +267,12 @@ pub fn status_bar(state: AppState) -> impl IntoElement {
                         (!n.is_empty() && !n.eq_ignore_ascii_case(&proj.host_id))
                             .then(|| n.to_owned())
                     });
+                let host_display = state.host_display_name(&proj.host_id);
                 match dir {
                     Some(d) if !d.eq_ignore_ascii_case(&proj.host_id) => {
-                        format!("{d} · {}", proj.host_id)
+                        format!("{d} · {host_display}")
                     }
-                    _ => proj.host_id.clone(),
+                    _ => host_display,
                 }
             } else {
                 proj.name.clone()

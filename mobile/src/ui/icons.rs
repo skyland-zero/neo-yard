@@ -32,6 +32,7 @@ pub enum IconName {
     Sparkles,
     Command,
     Gauge,
+    Stop,
     Trash,
 }
 
@@ -60,6 +61,7 @@ fn svg_path(name: IconName) -> &'static str {
         IconName::ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
         IconName::ChevronLeft => r#"<path d="m15 18-6-6 6-6"/>"#,
         IconName::Gauge => r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#,
+        IconName::Stop => r#"<rect x="6" y="6" width="12" height="12" rx="2.5"/>"#,
     }
 }
 

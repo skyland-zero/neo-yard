@@ -35,6 +35,14 @@ use crate::state::types::*;
 const MAX_CLOSED_TABS: usize = 20;
 const MAX_NAV_HISTORY: usize = 60;
 
+fn host_label_from_map(map: &HashMap<String, String>, machine: &str) -> String {
+    map.get(machine)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| machine.to_owned())
+}
+
 fn build_session_snapshot(
     projs: Vec<Project>,
     active_pid: String,
@@ -188,6 +196,8 @@ pub struct AppState {
     /// Last local project directory picked in the Add Project browser (the
     /// picker's next start directory).
     pub last_project_dir: Signal<String>,
+    /// User-assigned display names for SSH hosts, keyed by hc machine name.
+    pub host_names: Signal<HashMap<String, String>>,
     pub outline_expanded: Signal<bool>,
     pub window_focused: Signal<bool>,
     pub window_maximized: Signal<bool>,
@@ -382,46 +392,53 @@ impl AppState {
             extract_outline(content, tab.path.as_deref().or(Some(tab.title.as_str())))
         });
 
+        let host_names = signal::<HashMap<String, String>>(HashMap::new());
         let hc_state = hc_hub().state;
         let hc_connected = computed(move || hc_state.get().connected);
         let hc_connecting = computed(move || hc_state.get().connecting);
         let hc_error = computed(move || hc_state.get().error);
         let hc_machines = computed(move || {
+            let names = host_names.get();
             hc_state
                 .get()
                 .machines
                 .into_iter()
-                .map(|m| HcMachine {
-                    name: m
+                .map(|m| {
+                    let name = m
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .to_owned(),
-                    target: m
-                        .get("target")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                    state: m
-                        .get("state")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unreachable")
-                        .to_owned(),
-                    why: m.get("why").and_then(|v| v.as_str()).map(str::to_owned),
-                    via: m.get("via").is_some_and(|v| {
-                        v.as_bool().unwrap_or_else(|| {
-                            v.as_str().is_some_and(|s| !s.trim().is_empty())
-                        })
-                    }),
-                    temporary: m
-                        .get("temporary")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    version: m
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().strip_prefix("hc ").unwrap_or(s.trim()).to_owned())
-                        .filter(|s| !s.is_empty()),
+                        .to_owned();
+                    let display_name = host_label_from_map(&names, &name);
+                    HcMachine {
+                        name,
+                        display_name,
+                        target: m
+                            .get("target")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        state: m
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unreachable")
+                            .to_owned(),
+                        why: m.get("why").and_then(|v| v.as_str()).map(str::to_owned),
+                        via: m.get("via").is_some_and(|v| {
+                            v.as_bool().unwrap_or_else(|| {
+                                v.as_str().is_some_and(|s| !s.trim().is_empty())
+                            })
+                        }),
+                        temporary: m
+                            .get("temporary")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        version: m
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().strip_prefix("hc ").unwrap_or(s.trim()).to_owned())
+                            .filter(|s| !s.is_empty()),
+                    }
                 })
                 .filter(|m| !m.name.is_empty())
                 .collect()
@@ -602,6 +619,7 @@ impl AppState {
             sidebar_open: signal(true),
             sidebar_view: signal(SidebarView::Files),
             last_project_dir: signal(String::new()),
+            host_names,
             outline_expanded,
             window_focused: signal(true),
             window_maximized: signal(false),
@@ -1174,6 +1192,36 @@ impl AppState {
             .unwrap_or_else(|| host_id.to_owned())
     }
 
+    /// Friendly display name for an SSH host/machine id (falls back to the id).
+    pub fn host_display_name(&self, machine: &str) -> String {
+        host_label_from_map(&self.host_names.get(), machine)
+    }
+
+    pub fn host_display_name_untracked(&self, machine: &str) -> String {
+        host_label_from_map(&self.host_names.get_untracked(), machine)
+    }
+
+    /// Saves (or clears) the friendly display name for an SSH host/machine id.
+    pub fn set_host_name(&self, machine: &str, label: &str) {
+        let machine = machine.trim();
+        if machine.is_empty() {
+            return;
+        }
+        let label = label.trim();
+        let mut map = self.host_names.get_untracked();
+        let changed = if label.is_empty() || label == machine {
+            map.remove(machine).is_some()
+        } else if map.get(machine).map(String::as_str) == Some(label) {
+            false
+        } else {
+            map.insert(machine.to_owned(), label.to_owned());
+            true
+        };
+        if changed {
+            self.host_names.set(map);
+        }
+    }
+
     fn hydrate_all(&self) {
         // 1. Settings
         let s = persist::load_settings();
@@ -1191,6 +1239,7 @@ impl AppState {
         self.sidebar_open.set(s.sidebar_open);
         self.sidebar_view.set(s.sidebar_view);
         self.last_project_dir.set(s.last_project_dir);
+        self.host_names.set(s.host_names);
         self.resize.sidebar_width.set(s.sidebar_width.clamp(204.0, 460.0));
         self.resize.right_dock_width.set(s.right_dock_width.clamp(184.0, 420.0));
         self.resize.outline_height.set(s.outline_height.clamp(60.0, 380.0));
@@ -1853,6 +1902,7 @@ impl AppState {
                 sidebar_open: st.sidebar_open.get(),
                 sidebar_view: st.sidebar_view.get(),
                 last_project_dir: st.last_project_dir.get(),
+                host_names: st.host_names.get(),
                 sidebar_width: st.resize.sidebar_width.get().round(),
                 right_dock_width: st.resize.right_dock_width.get().round(),
                 outline_height: st.resize.outline_height.get().round(),
@@ -2862,7 +2912,7 @@ impl AppState {
             format!("t-{seq}"),
             proj.id.clone(),
             if is_ssh {
-                proj.host_id.clone()
+                self.host_display_name_untracked(&proj.host_id)
             } else {
                 shell.to_owned()
             },
@@ -3001,6 +3051,7 @@ impl AppState {
         if host.is_empty() {
             return;
         }
+        let host_display = self.host_display_name_untracked(host);
         let cwd = if raw_cwd.trim().is_empty() {
             "."
         } else {
@@ -3022,7 +3073,7 @@ impl AppState {
         ];
         let proj = Project {
             id: id.clone(),
-            name: remote_dir_name(cwd).unwrap_or_else(|| host.to_owned()),
+            name: remote_dir_name(cwd).unwrap_or_else(|| host_display.clone()),
             code: make_code(host, idx),
             accent: accents[idx % accents.len()],
             host_id: host.to_owned(),
@@ -3037,7 +3088,7 @@ impl AppState {
         self.refresh_remote_root(&id);
         self.new_terminal_tab(None, Some(&id));
         self.overlay.set(OverlayKind::None);
-        self.flash_status(self.tf("msg.openedSsh", &[("host", host), ("cwd", cwd)]));
+        self.flash_status(self.tf("msg.openedSsh", &[("host", &host_display), ("cwd", cwd)]));
     }
 
     pub fn remove_project(&self, project_id: &str) {
@@ -3289,9 +3340,10 @@ impl AppState {
     /// Forgets an SSH host registered in `herdr-core` (`hc machine rm <name>`).
     /// Remote terminals keep running; only this machine's registration is removed.
     pub fn remove_machine(&self, name: &str) {
+        let display = self.host_display_name_untracked(name);
         let Some(client) = hc_hub().client() else {
             self.notify(
-                self.tf("msg.removeHostFailTitle", &[("name", name)]),
+                self.tf("msg.removeHostFailTitle", &[("name", &display)]),
                 Some("herdr-core is not connected".to_owned()),
             );
             return;
@@ -3304,17 +3356,20 @@ impl AppState {
             hc_hub().refresh_machines();
             match res {
                 Ok(Ok(())) => {
-                    st.flash_status(st.tf("msg.removedHost", &[("name", &name_s)]));
+                    st.host_names.update(|map| {
+                        map.remove(&name_s);
+                    });
+                    st.flash_status(st.tf("msg.removedHost", &[("name", &display)]));
                 }
                 Ok(Err(e)) => {
                     st.notify(
-                        st.tf("msg.removeHostFailTitle", &[("name", &name_s)]),
+                        st.tf("msg.removeHostFailTitle", &[("name", &display)]),
                         Some(e),
                     );
                 }
                 Err(e) => {
                     st.notify(
-                        st.tf("msg.removeHostFailTitle", &[("name", &name_s)]),
+                        st.tf("msg.removeHostFailTitle", &[("name", &display)]),
                         Some(e.to_string()),
                     );
                 }
@@ -3519,19 +3574,21 @@ impl AppState {
         auto: bool,
     ) -> Result<PortRule, String> {
         let machines = self.hc_machines.get_untracked();
+        let machine_display = self.host_display_name_untracked(&machine);
         let Some(m) = machines.iter().find(|m| m.name == machine) else {
-            return Err(self.tf("ports.errNoMachine", &[("machine", &machine)]));
+            return Err(self.tf("ports.errNoMachine", &[("machine", &machine_display)]));
         };
         if m.via {
-            return Err(self.tf("ports.errViaUnsupported", &[("machine", &machine)]));
+            return Err(self.tf("ports.errViaUnsupported", &[("machine", &machine_display)]));
         }
         let rules = self.port_rules.get_untracked();
         if let Some(taken) = rules.iter().find(|r| {
             listen_host(&r.bind) == "localhost" && r.local == local && r.machine == machine
         }) {
+            let taken_display = self.host_display_name_untracked(&taken.machine);
             return Err(self.tf(
                 "ports.errTaken",
-                &[("port", &local.to_string()), ("machine", &taken.machine)],
+                &[("port", &local.to_string()), ("machine", &taken_display)],
             ));
         }
         let host_trimmed = host.trim();
@@ -3559,7 +3616,7 @@ impl AppState {
         }
         self.flash_status(self.tf(
             "ports.msgAdded",
-            &[("local", &local.to_string()), ("machine", &machine)],
+            &[("local", &local.to_string()), ("machine", &machine_display)],
         ));
         Ok(rule)
     }
@@ -3760,7 +3817,7 @@ impl AppState {
         crate::native::ssh_hosts::remember_ssh_target(&proj.host_id, &target);
         let cwd = proj.cwd.clone();
         let pid = project_id.to_owned();
-        let host_label = proj.host_id.clone();
+        let host_label = self.host_display_name_untracked(&proj.host_id);
         self.remote_loading.update(|m| {
             m.insert(pid.clone(), true);
         });

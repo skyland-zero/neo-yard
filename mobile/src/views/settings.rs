@@ -6,7 +6,9 @@ use std::rc::Rc;
 use nsh_base::{SliderValue, slider};
 use nsh_core::prelude::*;
 
-use crate::models::{BgStyle, InterfaceStyle, MotionMode, ThemePref};
+use crate::models::{
+    AgentAnim, BgStyle, ComposeSendMode, InterfaceStyle, MotionMode, SessionDisplayMode, ThemePref,
+};
 use crate::state::{AppState, short_pubkey};
 use crate::theme::{
     FONT_MONO, WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, radius,
@@ -362,8 +364,123 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
             ("轻快", MotionMode::Snappy),
             ("关闭", MotionMode::Off),
         ],
-        move |v| st_motion.motion_mode.set(v),
+        move |v| st_motion.set_motion_mode(v),
     );
+    let st_anim = state.clone();
+    let agent_anim_row = seg_row(
+        state,
+        "Agent 状态动画",
+        state.agent_anim,
+        &[
+            ("弧线", AgentAnim::Arc),
+            ("三点", AgentAnim::Dots),
+            ("呼吸", AgentAnim::Pulse),
+        ],
+        move |v| st_anim.set_agent_anim(v),
+    );
+    let st_send_mode = state.clone();
+    let send_mode_row = seg_row(
+        state,
+        "工作中发送",
+        state.compose_send_mode,
+        &[
+            ("引导", ComposeSendMode::Steer),
+            ("排队", ComposeSendMode::Queue),
+        ],
+        move |v| st_send_mode.set_compose_send_mode(v),
+    );
+    let st_display_mode = state.clone();
+    let display_mode_row = seg_row(
+        state,
+        "会话显示",
+        state.session_display_mode,
+        &[
+            ("极简", SessionDisplayMode::Minimal),
+            ("适中", SessionDisplayMode::Balanced),
+            ("详细", SessionDisplayMode::Detailed),
+        ],
+        move |v| st_display_mode.set_session_display_mode(v),
+    );
+    let st_md_label = state.clone();
+    let st_md_sub = state.clone();
+    let st_md_btn = state.clone();
+    let st_md_btn_text = state.clone();
+    let md_row = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_1()
+                .gap(px(2.0))
+                .child(
+                    text("Markdown 渲染")
+                        .text_size(px(13.5))
+                        .text_color(move || st_md_label.palette.get().foreground),
+                )
+                .child(
+                    text("关闭后显示原始 Markdown 源码")
+                        .text_size(px(11.5))
+                        .text_color(move || st_md_sub.palette.get().fg_muted),
+                ),
+        )
+        .child(press_fx(
+            view()
+                .role(AccessibilityRole::Button)
+                .on_press(move || {
+                    let next = !st_md_btn.render_markdown.get_untracked();
+                    st_md_btn.set_render_markdown(next);
+                    st_md_btn.show_toast(if next {
+                        "已开启 Markdown 渲染"
+                    } else {
+                        "已关闭 Markdown 渲染，显示源码"
+                    });
+                })
+                .px(px(12.0))
+                .h(px(28.0))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .style_with(move |s| {
+                    let p = st_md_btn_text.palette.get();
+                    let on = st_md_btn_text.render_markdown.get();
+                    let bg = if on {
+                        with_alpha(p.primary, 0.16)
+                    } else {
+                        p.field_bg
+                    };
+                    let border = if on {
+                        with_alpha(p.primary, 0.45)
+                    } else {
+                        p.separator
+                    };
+                    s.bg(bg).border_color(border)
+                })
+                .child(
+                    text(move || {
+                        if st_md_btn_text.render_markdown.get() {
+                            "已开启"
+                        } else {
+                            "已关闭"
+                        }
+                    })
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.0))
+                    .text_color(move || {
+                        let p = st_md_btn_text.palette.get();
+                        if st_md_btn_text.render_markdown.get() {
+                            p.primary
+                        } else {
+                            p.fg_muted
+                        }
+                    }),
+                ),
+            state,
+            0.94,
+            1.0,
+        ));
     let style_card = content_card(
         state,
         CardRim::Default,
@@ -372,7 +489,11 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
             .gap(px(12.0))
             .child(theme_row)
             .child(interface_row)
-            .child(motion_row),
+            .child(motion_row)
+            .child(agent_anim_row)
+            .child(send_mode_row)
+            .child(display_mode_row)
+            .child(md_row),
     );
 
     // --- Claude hooks card ---
@@ -412,10 +533,8 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
                         view()
                             .role(AccessibilityRole::Button)
                             .on_press(move || {
-                                toggle_open
-                                    .claude_hooks_enabled
-                                    .update(|v| *v = !*v);
-                                let on = toggle_open.claude_hooks_enabled.get_untracked();
+                                let on = !toggle_open.claude_hooks_enabled.get_untracked();
+                                toggle_open.set_claude_hooks_enabled(on);
                                 toggle_open.show_toast(if on {
                                     "已开启 Claude Hooks 结构化审批"
                                 } else {

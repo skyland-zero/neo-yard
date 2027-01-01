@@ -1,6 +1,7 @@
 //! Atomic `settings.json` and `session.json` persistence in `%APPDATA%\neo-yard`
 //! (100% compatible with existing Neo Yard user settings and workspace sessions).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,9 @@ pub struct PersistedSettings {
     pub phase_mode: PhaseMode,
     #[serde(default)]
     pub last_project_dir: String,
+    /// User-assigned display names for SSH hosts, keyed by herdr-core machine name.
+    #[serde(default)]
+    pub host_names: HashMap<String, String>,
     pub agents_dock_right: bool,
     pub sidebar_open: bool,
     pub sidebar_view: SidebarView,
@@ -183,6 +187,7 @@ impl Default for PersistedSettings {
             agent_anim: AgentAnim::Arc,
             phase_mode: PhaseMode::Phase2,
             last_project_dir: String::new(),
+            host_names: HashMap::new(),
             agents_dock_right: false,
             sidebar_open: true,
             sidebar_view: SidebarView::Files,
@@ -437,6 +442,23 @@ mod tests {
         let def = PersistedSettings::default();
         assert_eq!(def.term_font_size, 13.0);
         assert_eq!(def.term_line_height, 1.5);
+    }
+
+    #[test]
+    fn host_names_roundtrip_and_default_for_legacy_settings() {
+        let legacy: PersistedSettings =
+            serde_json::from_str(r#"{"version":1}"#).expect("legacy json");
+        assert!(legacy.host_names.is_empty());
+
+        let mut s = PersistedSettings::default();
+        s.host_names
+            .insert("10.0.0.7".to_owned(), "开发机".to_owned());
+        let wire = serde_json::to_string(&s).expect("serialize");
+        let back: PersistedSettings = serde_json::from_str(&wire).expect("parse");
+        assert_eq!(
+            back.host_names.get("10.0.0.7").map(String::as_str),
+            Some("开发机")
+        );
     }
 
     #[test]

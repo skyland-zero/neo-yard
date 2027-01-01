@@ -1,15 +1,17 @@
 {
   "name": "Yard",
   "id": "com.skyland.neoyard.mobile",
-  "version": "0.0.11",
-  "build": 11,
+  "version": "0.0.12",
+  "build": 12,
   "appearance": "light",
   "theme": "theme.json",
   "capabilities": {
-    "clipboard": true
+    "clipboard": true,
+    "openUrl": true
   },
   "updater": {
     "github": "skyland-zero/neo-yard",
+    "replaces": ["com.skyland.neoyard.app"],
     "channels": {
       "mirror": "https://dl.skyland.bond/latest.json"
     },

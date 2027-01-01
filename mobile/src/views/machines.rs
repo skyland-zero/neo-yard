@@ -263,14 +263,30 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     .text_color(move || st_conn.palette.get().blocked),
             );
         if saved {
-            row = row.child(action_pill(
-                state,
-                "删除",
-                PillTone::Danger,
-                true,
-                false,
-                move || st_conn_del.delete_host(&del_id),
-            ));
+            let st_conn_rename = state.clone();
+            let rename_id = id.clone();
+            row = row.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(action_pill(
+                        state,
+                        "改名",
+                        PillTone::Neutral,
+                        true,
+                        false,
+                        move || st_conn_rename.open_rename_host(&rename_id),
+                    ))
+                    .child(action_pill(
+                        state,
+                        "删除",
+                        PillTone::Danger,
+                        true,
+                        false,
+                        move || st_conn_del.delete_host(&del_id),
+                    )),
+            );
         }
         children.push(row.into_element());
     } else if online {
@@ -406,6 +422,8 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
         );
 
         if saved {
+            let st_rename = state.clone();
+            let rename_id = id.clone();
             let st_reconnect = state.clone();
             let reconnect_id = id.clone();
             let st_disconnect = state.clone();
@@ -418,6 +436,14 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     .items_center()
                     .justify_end()
                     .gap(px(6.0))
+                    .child(action_pill(
+                        state,
+                        "改名",
+                        PillTone::Neutral,
+                        true,
+                        false,
+                        move || st_rename.open_rename_host(&rename_id),
+                    ))
                     .child(action_pill(
                         state,
                         "重连",
@@ -466,8 +492,11 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     .text_color(move || st_err.palette.get().fg_dim),
             );
         if saved {
+            let st_offline_rename = state.clone();
+            let rename_id = id.clone();
+            let mut actions = view().flex_row().items_center().gap(px(6.0));
             if !has_mismatch {
-                offline_row = offline_row.child(action_pill(
+                actions = actions.child(action_pill(
                     state,
                     "连接",
                     PillTone::Primary,
@@ -476,14 +505,24 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     move || st_connect.reconnect_machine(&connect_id),
                 ));
             }
-            offline_row = offline_row.child(action_pill(
-                state,
-                "删除",
-                PillTone::Danger,
-                true,
-                false,
-                move || st_offline_delete.delete_host(&offline_delete_id),
-            ));
+            actions = actions
+                .child(action_pill(
+                    state,
+                    "改名",
+                    PillTone::Neutral,
+                    true,
+                    false,
+                    move || st_offline_rename.open_rename_host(&rename_id),
+                ))
+                .child(action_pill(
+                    state,
+                    "删除",
+                    PillTone::Danger,
+                    true,
+                    false,
+                    move || st_offline_delete.delete_host(&offline_delete_id),
+                ));
+            offline_row = offline_row.child(actions);
         } else {
             offline_row = offline_row.child(action_pill(
                 state,

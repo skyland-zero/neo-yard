@@ -511,15 +511,22 @@ fn format_transcript_time(ts_ms: Option<u64>) -> String {
     let Some(ms) = ts_ms else {
         return String::new();
     };
-    let secs_of_day = (ms / 1000) % 86_400;
-    format!("{:02}:{:02}", secs_of_day / 3600, (secs_of_day % 3600) / 60)
+    use chrono::TimeZone;
+    let Ok(ms_i64) = i64::try_from(ms) else {
+        return String::new();
+    };
+    chrono::Local
+        .timestamp_millis_opt(ms_i64)
+        .single()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 fn format_duration_ms(duration_ms: Option<u64>) -> String {
     match duration_ms {
         Some(ms) if ms < 1000 => format!("{ms}ms"),
         Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
-        None => "—".to_owned(),
+        None => String::new(),
     }
 }
 
@@ -598,6 +605,27 @@ pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
         yard_core::ChatItemKind::SystemNote { text } => ChatItem::SystemNote { id, text },
         yard_core::ChatItemKind::RawFallback { text } => ChatItem::RawFallback { id, text },
     }
+}
+
+/// Convert a transcript batch and infer missing thinking durations from the
+/// timestamp gap to the next item (most providers do not report a duration).
+pub fn convert_transcript_items(items: &[yard_core::ChatItem]) -> Vec<ChatItem> {
+    let mut out: Vec<ChatItem> = Vec::with_capacity(items.len());
+    for (idx, raw) in items.iter().enumerate() {
+        let mut converted = convert_transcript_item(raw.clone());
+        if let ChatItem::Thought { duration, .. } = &mut converted {
+            if duration.is_empty() {
+                let next_ts = items.get(idx + 1).and_then(|next| next.ts_ms);
+                if let (Some(ts), Some(next_ts)) = (raw.ts_ms, next_ts) {
+                    if next_ts > ts {
+                        *duration = format_duration_ms(Some(next_ts - ts));
+                    }
+                }
+            }
+        }
+        out.push(converted);
+    }
+    out
 }
 
 /// Convert plain `terminal.read` text into displayable terminal lines.
@@ -899,13 +927,68 @@ mod tests {
     }
 
     #[test]
+    fn thought_duration_falls_back_to_next_timestamp_and_hides_when_unknown() {
+        use yard_core::{ChatItem as CoreItem, ChatItemKind};
+        let items = vec![
+            CoreItem {
+                id: "t1".to_owned(),
+                seq: 1,
+                ts_ms: Some(1_000),
+                kind: ChatItemKind::Thought {
+                    text: "thinking".to_owned(),
+                    duration_ms: None,
+                },
+            },
+            CoreItem {
+                id: "a1".to_owned(),
+                seq: 2,
+                ts_ms: Some(2_500),
+                kind: ChatItemKind::AssistantText {
+                    markdown: "done".to_owned(),
+                    streaming: false,
+                },
+            },
+        ];
+        let converted = convert_transcript_items(&items);
+        assert!(matches!(&converted[0], ChatItem::Thought { duration, .. } if duration == "1.5s"));
+
+        let unknown = convert_transcript_item(CoreItem {
+            id: "t2".to_owned(),
+            seq: 3,
+            ts_ms: None,
+            kind: ChatItemKind::Thought {
+                text: "thinking".to_owned(),
+                duration_ms: None,
+            },
+        });
+        assert!(matches!(unknown, ChatItem::Thought { duration, .. } if duration.is_empty()));
+    }
+
+    #[test]
+    fn transcript_time_uses_local_timezone() {
+        use chrono::TimeZone;
+        let naive = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(13, 20, 0)
+            .expect("valid local time");
+        if let Some(dt) = chrono::Local.from_local_datetime(&naive).single() {
+            assert_eq!(
+                format_transcript_time(Some(dt.timestamp_millis() as u64)),
+                "13:20"
+            );
+        }
+    }
+
+    #[test]
     fn transcript_items_convert_for_every_kind() {
         use yard_core::{ChatItem as CoreItem, ChatItemKind, ToolStatus as CoreToolStatus};
 
+        let ts_ms = 19 * 3_600_000 + 19 * 60_000;
+        let expected_time = format_transcript_time(Some(ts_ms));
         let base = |id: &str, seq: u64, kind: ChatItemKind| CoreItem {
             id: id.to_owned(),
             seq,
-            ts_ms: Some(19 * 3_600_000 + 19 * 60_000),
+            ts_ms: Some(ts_ms),
             kind,
         };
 
@@ -922,7 +1005,7 @@ mod tests {
                 assert_eq!(id, "u1");
                 assert!(text.contains("hello"));
                 assert!(text.contains("shot.png"));
-                assert_eq!(time, "19:19");
+                assert_eq!(time, expected_time);
             }
             other => panic!("unexpected user mapping: {other:?}"),
         }

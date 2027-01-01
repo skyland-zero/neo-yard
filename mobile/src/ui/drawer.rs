@@ -15,12 +15,13 @@ use crate::theme::{
     FONT_MONO, allow_box_shadows, motion_enabled, rgba_u8, spring_for, white_a, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
+use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
     GlassOpts, PillTone, action_pill, box_shadow, glass_surface, press_fx, project_badge,
-    status_dot,
 };
 
-const DRAWER_W: f32 = 308.0;
+pub const DRAWER_W: f32 = 308.0;
+pub const DRAWER_OPEN_DISTANCE: f32 = DRAWER_W + 24.0;
 
 fn drawer_circle_button(
     state: &AppState,
@@ -68,13 +69,17 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     let badge = a.project_badge.clone();
     let badge_color = crate::ui::badge_color_from_hex(&a.badge_color);
     let status = a.status;
+    let display = {
+        let machines = state.machines.get();
+        let machine = crate::session_status::machine_for_agent(&machines, a);
+        crate::session_status::resolve(a, machine)
+    };
 
     let st_press = state.clone();
     let st_style = state.clone();
     let st_title = state.clone();
     let st_machine = state.clone();
     let st_summary = state.clone();
-    let st_dot_state = state.clone();
 
     let selected_closure = {
         let id = id.clone();
@@ -151,7 +156,10 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(dynamic(move || status_dot(&st_dot_state, status, 7.0)))
+                .child(display_indicator(state, display, 8.0, {
+                    let st = state.clone();
+                    move || st.drawer_open.get()
+                }))
                 .child(project_badge(&badge, badge_color))
                 .child(
                     text(title)
@@ -698,9 +706,11 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
     .w(relative(1.0))
     .h(relative(1.0));
 
-    let drag_x = animated_value(0.0);
     let st_rel = state.clone();
     let st_term = state.clone();
+    let anim_move = anim;
+    let anim_rel = anim;
+    let anim_term = anim;
     let panel = view()
         .relative()
         .z_index(2)
@@ -708,14 +718,16 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         .h(relative(1.0))
         .bind_translate_x(&anim.drawer.interpolate(
             &[0.0, 1.0],
-            &[-(DRAWER_W + 24.0), 0.0],
+            &[-DRAWER_OPEN_DISTANCE, 0.0],
         ))
         .bind_opacity(&anim.drawer.interpolate(&[0.0, 1.0], &[0.88, 1.0]))
         .claim_touches(TouchClaim::on_pan(
             PanActivation::horizontal(px(10.0), px(12.0)).direction(PanDirection::Left),
         ))
         .on_responder_move(move |e: &ResponderEvent| {
-            drag_x.set(e.gesture.delta.x.0.min(0.0));
+            let dx = e.gesture.delta.x.0.min(0.0);
+            let progress = (1.0 + dx / DRAWER_OPEN_DISTANCE).clamp(0.0, 1.0);
+            anim_move.drawer.set(progress);
         })
         .on_responder_release(move |e: &ResponderEvent| {
             let dx = e.gesture.delta.x.0;
@@ -723,28 +735,21 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
             let mode = st_rel.motion_mode.get_untracked();
             if dx < -90.0 || vx < -450.0 {
                 st_rel.drawer_open.set(false);
-            }
-            if motion_enabled(mode) {
-                let _ = drag_x.spring(0.0, spring_for(mode, "liquid"));
+            } else if motion_enabled(mode) {
+                let _ = anim_rel.drawer.spring(1.0, spring_for(mode, "liquid"));
             } else {
-                drag_x.set(0.0);
+                anim_rel.drawer.set(1.0);
             }
         })
         .on_responder_terminate(move |_: &ResponderEvent| {
             let mode = st_term.motion_mode.get_untracked();
             if motion_enabled(mode) {
-                let _ = drag_x.spring(0.0, spring_for(mode, "liquid"));
+                let _ = anim_term.drawer.spring(1.0, spring_for(mode, "liquid"));
             } else {
-                drag_x.set(0.0);
+                anim_term.drawer.set(1.0);
             }
         })
-        .child(
-            view()
-                .w(relative(1.0))
-                .h(relative(1.0))
-                .bind_translate_x(&drag_x)
-                .child(glass),
-        );
+        .child(glass);
 
     view()
         .absolute()

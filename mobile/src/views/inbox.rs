@@ -4,16 +4,28 @@
 use nsh_core::prelude::*;
 
 use crate::models::{
-    AgentSession, AgentStatus, InboxFilter, SESSION_PAGE_SIZE, now_epoch_ms,
-    sort_agent_sessions, split_sessions_active_archived,
+    AgentSession, AgentStatus, InboxFilter, MobileTab, SESSION_PAGE_SIZE, SessionDisplayState,
+    now_epoch_ms, sort_agent_sessions, split_sessions_active_archived,
 };
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, rgba_u8, status_color, with_alpha};
 use crate::ui::icons::{IconName, icon};
+use crate::ui::status_indicator::{
+    display_indicator, status_indicator, working_card_glow, working_dots,
+};
 use crate::ui::{
     CardRim, GlassOpts, PillTone, action_pill, action_pill_icon, content_card, glass_surface,
-    overlay_open, press_fx, project_badge, status_dot,
+    overlay_open, press_fx, project_badge,
 };
+
+fn inbox_visible(state: &AppState, compact: bool) -> impl Fn() -> bool + 'static {
+    let st = state.clone();
+    move || {
+        let tab = st.active_tab.get();
+        tab == MobileTab::Inbox
+            || (compact && tab != MobileTab::Code && tab != MobileTab::Machines)
+    }
+}
 
 fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let id = a.id.clone();
@@ -23,22 +35,50 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let machine_label = machine_name.clone();
     let updated_at = a.updated_at.clone();
     let stale = a.stale;
-    let trailing_label = if compact {
-        if stale {
-            format!("{machine_name} · 缓存")
-        } else {
-            machine_name.clone()
+    let display = {
+        let machines = state.machines.get();
+        let machine = crate::session_status::machine_for_agent(&machines, a);
+        crate::session_status::resolve(a, machine)
+    };
+    let is_working = matches!(display, SessionDisplayState::Working);
+    let is_offline = matches!(
+        display,
+        SessionDisplayState::OfflineCached { .. }
+            | SessionDisplayState::TranscriptError { .. }
+    );
+    let trailing_label = match &display {
+        SessionDisplayState::Reconnecting { .. } => {
+            if compact {
+                format!("{machine_name} · 重连中")
+            } else {
+                "重连中".to_owned()
+            }
         }
-    } else if stale {
-        format!("缓存 · {updated_at}")
-    } else {
-        updated_at.clone()
+        SessionDisplayState::OfflineCached { .. } => {
+            if compact {
+                format!("{machine_name} · 离线缓存")
+            } else {
+                "离线缓存".to_owned()
+            }
+        }
+        _ => {
+            if compact {
+                if stale {
+                    format!("{machine_name} · 缓存")
+                } else {
+                    machine_name.clone()
+                }
+            } else if stale {
+                format!("缓存 · {updated_at}")
+            } else {
+                updated_at.clone()
+            }
+        }
     };
     let badge = a.project_badge.clone();
     let badge_color = crate::ui::badge_color_from_hex(&a.badge_color);
     let status = a.status;
     let pinned = a.pinned;
-    let progress = a.progress;
 
     let is_blocked = matches!(status, AgentStatus::Blocked | AgentStatus::Error);
 
@@ -51,10 +91,12 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let st_pin = state.clone();
     let st_machine_pill = state.clone();
     let st_machine_text = state.clone();
-    let st_progress_track = state.clone();
-    let st_progress_fill = state.clone();
 
-    let rim = if is_blocked {
+    let rim = if is_offline {
+        CardRim::Blocked
+    } else if is_working {
+        CardRim::Working
+    } else if is_blocked {
         CardRim::Blocked
     } else if compact && st_selected.active_agent_id.get_untracked() == id {
         CardRim::Primary
@@ -64,10 +106,12 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
 
     // Assemble header row separately so the pin/machine elements sit inline.
     let mut header_children: Vec<AnyElement> = Vec::new();
-    header_children.push(dynamic({
-        let st = state.clone();
-        move || status_dot(&st, status, 8.0)
-    }));
+    header_children.push(display_indicator(
+        state,
+        display,
+        10.0,
+        inbox_visible(state, compact),
+    ));
     header_children.push(project_badge(&badge, badge_color).into_element());
     header_children.push(
         text(title)
@@ -111,7 +155,7 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
         );
     }
 
-    let mut card_body = view()
+    let card_body = view()
         .gap(if compact { px(6.0) } else { px(8.0) })
         .child(
             view()
@@ -141,6 +185,10 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
                             }
                         }),
                 )
+                .when(is_working, |v| {
+                    let st_dots = state.clone();
+                    v.child(working_dots(&st_dots, 3.0, inbox_visible(state, compact)))
+                })
                 .child(
                     text(trailing_label)
                     .font_family(FONT_MONO)
@@ -150,42 +198,9 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
                 ),
         );
 
-    if status == AgentStatus::Working {
-        if let Some(progress) = progress {
-            let pct = (progress * 100.0).round().clamp(0.0, 100.0);
-            card_body = card_body.child(
-                view()
-                    .w(relative(1.0))
-                    .h(px(3.0))
-                    .mt(px(2.0))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .style_with(move |s| {
-                        let p = st_progress_track.palette.get();
-                        let bg = if p.dark {
-                            rgba_u8(255, 255, 255, 0.08)
-                        } else {
-                            rgba_u8(15, 23, 42, 0.08)
-                        };
-                        s.bg(bg)
-                    })
-                    .child(
-                        view()
-                            .h(relative(1.0))
-                            .rounded_full()
-                            .w(relative(pct / 100.0))
-                            .style_with(move |s| {
-                                let p = st_progress_fill.palette.get();
-                                s.bg(p.working)
-                            }),
-                    ),
-            );
-        }
-    }
-
     let id_press = id.clone();
     let id_long = id.clone();
-    let card = content_card(state, rim, card_body)
+    let mut card = content_card(state, rim, card_body)
         .role(AccessibilityRole::Button)
         .on_press(move || {
             st_press.open_agent(&id_press, crate::models::PanelMode::Chat)
@@ -197,6 +212,11 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
                 st_long.mark_agent_unread(&id_long);
             }
         });
+    if is_working {
+        card = card
+            .relative()
+            .child(working_card_glow(state, inbox_visible(state, compact)));
+    }
 
     let padded = if compact {
         press_fx(card, state, 0.985, 0.92).px(px(12.0)).py(px(10.0))
@@ -221,6 +241,31 @@ fn section_group(
         .iter()
         .map(|a| agent_card(state, a, compact))
         .collect();
+    let working_live = title == "工作中" && {
+        let machines = state.machines.get();
+        items.iter().any(|a| {
+            let machine = crate::session_status::machine_for_agent(&machines, a);
+            matches!(
+                crate::session_status::resolve(a, machine),
+                SessionDisplayState::Working
+            )
+        })
+    };
+    let marker: AnyElement = if working_live {
+        status_indicator(
+            state,
+            AgentStatus::Working,
+            8.0,
+            inbox_visible(state, compact),
+        )
+    } else {
+        view()
+            .w(px(7.0))
+            .h(px(7.0))
+            .rounded_full()
+            .bg(color)
+            .into_element()
+    };
     Some(
         view()
             .gap(px(8.0))
@@ -230,13 +275,7 @@ fn section_group(
                     .items_center()
                     .gap(px(8.0))
                     .px(px(4.0))
-                    .child(
-                        view()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(color),
-                    )
+                    .child(marker)
                     .child(
                         text(format!("{title} · {}", items.len()))
                             .font_weight(FontWeight::MEDIUM)
@@ -259,6 +298,7 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
             let p = st.palette.get();
             let f = st.inbox_filter.get();
             let list = st.agents.get();
+            let _machines = st.machines.get();
             let filtered: Vec<AgentSession> = match f {
                 InboxFilter::Blocked => list
                     .into_iter()

@@ -81,7 +81,8 @@ pub enum ToolStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ThemePref {
     System,
     Dark,
@@ -103,11 +104,123 @@ pub enum BgStyle {
     Graphite,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MotionMode {
     Fluid,
     Snappy,
     Off,
+}
+
+/// Working-state indicator style (mirrors desktop `AgentAnim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentAnim {
+    Arc,
+    Dots,
+    Pulse,
+}
+
+/// Single source of truth for what the session UI should show: connection /
+/// sync states take priority over the last-known agent status, so a stale
+/// cached "working" never animates while the host is reconnecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionDisplayState {
+    Reconnecting {
+        machine_id: String,
+        host: String,
+    },
+    OfflineCached {
+        machine_id: String,
+        host: String,
+        error: Option<String>,
+    },
+    LoadingCache,
+    WaitingTranscript,
+    TranscriptError {
+        title: String,
+        detail: String,
+    },
+    Working,
+    Blocked,
+    Done,
+    Idle,
+    Error,
+}
+
+/// Transcript display density for the session page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionDisplayMode {
+    /// Conversation only; thinking / tool steps collapse into a summary row.
+    Minimal,
+    /// Default: compact thought pill and single-line tool cards.
+    Balanced,
+    /// Full trace: expanded thoughts and inline tool output previews.
+    Detailed,
+}
+
+impl Default for SessionDisplayMode {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+/// Default action for sending while the agent is working (mirrors Paseo's
+/// "Default send" / Codex's steer-vs-queue behavior).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ComposeSendMode {
+    /// Inject immediately into the running turn ("引导").
+    Steer,
+    /// Wait for the current turn to finish, then send automatically.
+    Queue,
+}
+
+impl ComposeSendMode {
+    pub fn alternate(self) -> Self {
+        match self {
+            Self::Steer => Self::Queue,
+            Self::Queue => Self::Steer,
+        }
+    }
+}
+
+/// One locally queued follow-up prompt waiting for the current turn to end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+}
+
+impl SessionDisplayState {
+    pub fn from_agent_status(status: AgentStatus) -> Self {
+        match status {
+            AgentStatus::Working => Self::Working,
+            AgentStatus::Blocked => Self::Blocked,
+            AgentStatus::Done => Self::Done,
+            AgentStatus::Idle => Self::Idle,
+            AgentStatus::Error => Self::Error,
+        }
+    }
+
+    /// Whether the unified session status strip should be shown.
+    pub fn show_strip(&self) -> bool {
+        matches!(
+            self,
+            Self::Working
+                | Self::Reconnecting { .. }
+                | Self::OfflineCached { .. }
+                | Self::LoadingCache
+                | Self::WaitingTranscript
+                | Self::TranscriptError { .. }
+        )
+    }
+
+    /// Whether the compose bar must be read-only while this state is active.
+    pub fn blocks_compose(&self) -> bool {
+        matches!(self, Self::Reconnecting { .. } | Self::OfflineCached { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

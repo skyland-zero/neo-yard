@@ -138,6 +138,43 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 ),
         );
 
+    // --- Host display name ---
+    let st_name_label = state.clone();
+    let st_name_box = state.clone();
+    let st_name_input = state.clone();
+    let name_field = view()
+        .gap(px(6.0))
+        .child(
+            text("主机名称（可选）")
+                .text_size(px(12.0))
+                .text_color(move || st_name_label.palette.get().fg_muted),
+        )
+        .child(
+            view()
+                .px(px(12.0))
+                .h(px(44.0))
+                .justify_center()
+                .rounded(px(radius::FIELD))
+                .bg(move || st_name_box.palette.get().field_bg)
+                .border_1()
+                .border_color(move || st_name_box.palette.get().glass_border)
+                .child(
+                    input()
+                        .value(move || alias.get())
+                        .placeholder("显示名称，如：开发机（默认取主机名）")
+                        .placeholder_color(move || st_name_input.palette.get().fg_dim)
+                        .caret_color(move || st_name_input.palette.get().primary)
+                        .selection_color(move || st_name_input.palette.get().primary)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .auto_correct(false)
+                        .on_change(move |v: &str| alias.set(v.to_owned()))
+                        .text_size(px(14.0))
+                        .text_color(move || st_name_input.palette.get().foreground)
+                        .bg(transparent_black())
+                        .p(px(0.0)),
+                ),
+        );
+
     // --- Port + username ---
     let st_port_label = state.clone();
     let st_port_box = state.clone();
@@ -220,8 +257,6 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let st_adv_label = state.clone();
     let st_adv_arrow = state.clone();
     let st_adv_click = state.clone();
-    let st_alias_box = state.clone();
-    let st_alias_input = state.clone();
     let st_note = state.clone();
     let advanced_section = view()
         .gap(px(8.0))
@@ -235,7 +270,7 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                     .justify_between()
                     .py(px(4.0))
                     .child(
-                        text("高级选项 · 自定义别名 / 主机指纹 (TOFU)")
+                        text("高级选项 · 主机指纹 (TOFU)")
                             .text_size(px(12.5))
                             .text_color(move || st_adv_label.palette.get().fg_secondary),
                     )
@@ -260,35 +295,6 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
             move || {
                 view()
                     .gap(px(8.0))
-                    .child(
-                        view()
-                            .px(px(12.0))
-                            .h(px(42.0))
-                            .justify_center()
-                            .rounded(px(radius::FIELD))
-                            .bg(move || st_alias_box.palette.get().field_bg)
-                            .border_1()
-                            .border_color(move || st_alias_box.palette.get().glass_border)
-                            .child(
-                                input()
-                                    .value(move || alias.get())
-                                    .placeholder("显示别名（可选，默认取主机名）")
-                                    .placeholder_color(move || {
-                                        st_alias_input.palette.get().fg_dim
-                                    })
-                                    .caret_color(move || st_alias_input.palette.get().primary)
-                                    .selection_color(move || {
-                                        st_alias_input.palette.get().primary
-                                    })
-                                    .on_change(move |v: &str| alias.set(v.to_owned()))
-                                    .text_size(px(13.5))
-                                    .text_color(move || {
-                                        st_alias_input.palette.get().foreground
-                                    })
-                                    .bg(transparent_black())
-                                    .p(px(0.0)),
-                            ),
-                    )
                     .child(
                         text("添加后将自动发起 SSH 握手并探测远端 hc / yard-agent；首次连接记录主机 SHA-256 指纹（TOFU），后续变更会强警告阻断。")
                             .text_size(px(11.5))
@@ -349,6 +355,7 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
         .gap(px(14.0))
         .child(key_card)
         .child(address_field)
+        .child(name_field)
         .child(view().flex_row().gap(px(10.0)).child(port_col).child(user_col))
         .child(advanced_section)
         .child(cta)

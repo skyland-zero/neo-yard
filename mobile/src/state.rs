@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use nsh_core::platform::{HttpCache, HttpRequest, Lifecycle, NetworkKind};
 use nsh_core::{LayoutAnimation, LayoutTransition};
@@ -27,6 +27,19 @@ use crate::models::*;
 use crate::theme::{Palette, get_palette, motion_enabled, spring_for};
 
 const MIRROR_CHANNEL_MANIFEST_URL: &str = "https://dl.skyland.bond/latest.json";
+
+/// Fallback display name derived from a host address (`vps.example.com` -> `vps`).
+fn default_host_name(host: &str) -> String {
+    let host = host.trim();
+    if host.is_empty() {
+        return String::new();
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        host.to_owned()
+    } else {
+        host.split('.').next().unwrap_or(host).trim().to_owned()
+    }
+}
 
 /// Fast probe (4 s cap) against the Cloudflare Worker mirror so Android uses the
 /// `mirror` channel when healthy and falls back cleanly to GitHub Releases if the
@@ -101,8 +114,11 @@ pub struct AppState {
 
     pub changed_files: Signal<Vec<ChangedFile>>,
     pub active_diff_file_id: Signal<String>,
-    pub expanded_thoughts: Signal<HashSet<String>>,
-    pub expanded_tools: Signal<HashSet<String>>,
+    /// Explicit per-thought open overrides; otherwise the session display
+    /// mode decides whether a thought is expanded by default.
+    pub thought_overrides: Signal<HashMap<String, bool>>,
+    /// Temporarily expanded step groups in Minimal display mode.
+    pub minimal_expanded_groups: Signal<HashSet<String>>,
 
     pub theme_pref: Signal<ThemePref>,
     pub interface_style: Signal<InterfaceStyle>,
@@ -110,6 +126,22 @@ pub struct AppState {
     pub glass_blur_px: Signal<f32>,
     pub glass_opacity: Signal<f32>,
     pub motion_mode: Signal<MotionMode>,
+    /// Working-state indicator style (弧线 / 三点 / 呼吸).
+    pub agent_anim: Signal<AgentAnim>,
+    /// Default send behavior while an agent is working (引导 / 排队).
+    pub compose_send_mode: Signal<ComposeSendMode>,
+    /// Session transcript display density (极简 / 适中 / 详细).
+    pub session_display_mode: Signal<SessionDisplayMode>,
+    /// Render Assistant Markdown content (off = raw Markdown source).
+    pub render_markdown: Signal<bool>,
+    /// Locally queued follow-up prompts keyed by agent/session id.
+    pub queued_prompts: Signal<HashMap<String, Vec<QueuedPrompt>>>,
+    /// Last automatic queue dispatch instant per agent (guards against stale
+    /// Done snapshots dispatching multiple queued prompts in one turn).
+    pub queue_dispatch_at: Rc<RefCell<HashMap<String, Instant>>>,
+    /// Reactive mirror of `app_lifecycle == Active` used to pause perpetual
+    /// status animations while the app is backgrounded.
+    pub app_active: Signal<bool>,
     pub claude_hooks_enabled: Signal<bool>,
     pub term_font_size: Signal<f32>,
 
@@ -118,6 +150,9 @@ pub struct AppState {
     /// Secondary confirmation before replacing the device SSH identity key.
     pub regen_key_confirm_open: Signal<bool>,
     pub add_host_open: Signal<bool>,
+    pub rename_host_open: Signal<bool>,
+    pub rename_host_id: Signal<String>,
+    pub rename_host_name: Signal<String>,
     pub new_session_open: Signal<bool>,
     pub new_session_host_id: Signal<String>,
     pub detected_agents_by_host:
@@ -949,7 +984,17 @@ impl AppState {
         runtime_available: bool,
         data_dir: Option<PathBuf>,
     ) -> Self {
-        let theme_pref = signal(ThemePref::Light);
+        let persisted = data_dir
+            .as_deref()
+            .map(crate::settings::load)
+            .unwrap_or_default();
+        let theme_pref = signal(persisted.theme_pref);
+        let motion_mode_init = persisted.motion_mode;
+        let agent_anim_init = persisted.agent_anim;
+        let compose_send_mode_init = persisted.compose_send_mode;
+        let session_display_mode_init = persisted.session_display_mode;
+        let render_markdown_init = persisted.render_markdown;
+        let claude_hooks_init = persisted.claude_hooks_enabled;
         let interface_style = signal(InterfaceStyle::Glass);
         let is_dark = computed(move || match theme_pref.get() {
             ThemePref::Dark => true,
@@ -1061,20 +1106,30 @@ impl AppState {
             active_agent_id,
             changed_files,
             active_diff_file_id,
-            expanded_thoughts: signal(HashSet::new()),
-            expanded_tools: signal(HashSet::new()),
+            thought_overrides: signal(HashMap::new()),
+            minimal_expanded_groups: signal(HashSet::new()),
             theme_pref,
             interface_style,
             bg_style: signal(BgStyle::Native),
             glass_blur_px: signal(26.0),
             glass_opacity: signal(68.0),
-            motion_mode: signal(MotionMode::Fluid),
-            claude_hooks_enabled: signal(false),
+            motion_mode: signal(motion_mode_init),
+            agent_anim: signal(agent_anim_init),
+            compose_send_mode: signal(compose_send_mode_init),
+            session_display_mode: signal(session_display_mode_init),
+            render_markdown: signal(render_markdown_init),
+            queued_prompts: signal(HashMap::new()),
+            queue_dispatch_at: Rc::new(RefCell::new(HashMap::new())),
+            app_active: signal(true),
+            claude_hooks_enabled: signal(claude_hooks_init),
             term_font_size: signal(12.0),
             device_pub_key: signal(pubkey),
             device_fingerprint: signal(fingerprint),
             regen_key_confirm_open: signal(false),
             add_host_open: signal(false),
+            rename_host_open: signal(false),
+            rename_host_id: signal(String::new()),
+            rename_host_name: signal(String::new()),
             new_session_open: signal(false),
             new_session_host_id: signal(String::new()),
             detected_agents_by_host: signal(HashMap::new()),
@@ -1634,6 +1689,7 @@ impl AppState {
                         .borrow_mut()
                         .insert(host_id.to_owned(), Instant::now());
                     self.mark_cache_dirty();
+                    self.dispatch_queued_prompts(host_id);
                 } else {
                     self.last_sync
                         .borrow_mut()
@@ -1900,12 +1956,7 @@ impl AppState {
                 changed = true;
             }
             if let Some(tail) = &result.tail {
-                let converted: Vec<ChatItem> = tail
-                    .items
-                    .iter()
-                    .cloned()
-                    .map(core_io::convert_transcript_item)
-                    .collect();
+                let converted: Vec<ChatItem> = core_io::convert_transcript_items(&tail.items);
                 let (chat_diff, chat_mutated) =
                     merge_transcript_items(&mut agent.chat, converted, tail.truncated_reset);
                 changed |= chat_diff;
@@ -2171,6 +2222,59 @@ impl AppState {
             ThemePref::Light => Appearance::Light,
             ThemePref::System => Appearance::System,
         });
+        self.save_settings();
+    }
+
+    pub fn set_motion_mode(&self, mode: MotionMode) {
+        self.motion_mode.set(mode);
+        self.save_settings();
+    }
+
+    pub fn set_agent_anim(&self, anim: AgentAnim) {
+        self.agent_anim.set(anim);
+        self.save_settings();
+    }
+
+    pub fn set_compose_send_mode(&self, mode: ComposeSendMode) {
+        self.compose_send_mode.set(mode);
+        self.save_settings();
+    }
+
+    pub fn set_session_display_mode(&self, mode: SessionDisplayMode) {
+        self.session_display_mode.set(mode);
+        self.save_settings();
+    }
+
+    pub fn set_render_markdown(&self, on: bool) {
+        self.render_markdown.set(on);
+        self.save_settings();
+    }
+
+    pub fn set_claude_hooks_enabled(&self, on: bool) {
+        self.claude_hooks_enabled.set(on);
+        self.save_settings();
+    }
+
+    pub fn save_settings(&self) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        let settings = crate::settings::MobileSettings {
+            theme_pref: self.theme_pref.get_untracked(),
+            motion_mode: self.motion_mode.get_untracked(),
+            agent_anim: self.agent_anim.get_untracked(),
+            compose_send_mode: self.compose_send_mode.get_untracked(),
+            session_display_mode: self.session_display_mode.get_untracked(),
+            render_markdown: self.render_markdown.get_untracked(),
+            claude_hooks_enabled: self.claude_hooks_enabled.get_untracked(),
+        };
+        if self.runtime_available {
+            self.spawn_app(async move {
+                let _ = blocking(move || crate::settings::save(&dir, &settings)).await;
+            });
+        } else {
+            let _ = crate::settings::save(&dir, &settings);
+        }
     }
 
     pub fn open_agent(&self, id: &str, mode: PanelMode) {
@@ -2932,20 +3036,27 @@ impl AppState {
         });
     }
 
-    pub fn toggle_thought(&self, id: &str) {
+    pub fn thought_is_open(&self, id: &str, default_open: bool) -> bool {
+        self.thought_overrides
+            .get()
+            .get(id)
+            .copied()
+            .unwrap_or(default_open)
+    }
+
+    pub fn toggle_thought(&self, id: &str, default_open: bool) {
         let id = id.to_owned();
-        self.expanded_thoughts.update(|set| {
-            if !set.remove(&id) {
-                set.insert(id);
-            }
+        self.thought_overrides.update(|map| {
+            let open = map.get(&id).copied().unwrap_or(default_open);
+            map.insert(id, !open);
         });
     }
 
-    pub fn toggle_tool(&self, id: &str) {
-        let id = id.to_owned();
-        self.expanded_tools.update(|set| {
-            if !set.remove(&id) {
-                set.insert(id);
+    pub fn toggle_minimal_group(&self, key: &str) {
+        let key = key.to_owned();
+        self.minimal_expanded_groups.update(|set| {
+            if !set.remove(&key) {
+                set.insert(key);
             }
         });
     }
@@ -3253,29 +3364,29 @@ impl AppState {
     }
 
     pub fn send_message(&self, text: &str) {
+        let Some(target) = self.active_agent.get_untracked() else {
+            return;
+        };
+        self.send_message_to(target, text, true);
+    }
+
+    /// Immediate send (idle turn start, or "引导" steer while working).
+    pub fn send_message_to(&self, target: AgentSession, text: &str, clear_draft: bool) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
-        let Some(target) = self.active_agent.get_untracked() else {
-            return;
-        };
         if !self.session_is_writable(&target) {
             return;
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let mins = (now / 60) % 1440;
-        let hh = mins / 60;
-        let mm = mins % 60;
         let n = self.next_seq();
         let msg_id = format!("u-{n}");
         let reply_id = format!("r-{}", n + 1);
         let target_id = target.id.clone();
         let trimmed_owned = trimmed.to_owned();
-        let time = format!("{hh:02}:{mm:02}");
+        // Optimistic user messages use the phone's local timezone (same as
+        // transcript timestamps), not UTC.
+        let time = chrono::Local::now().format("%H:%M").to_string();
         let previous_status = target.status;
         let previous_summary = target.summary.clone();
         let previous_updated = target.updated_at.clone();
@@ -3304,7 +3415,9 @@ impl AppState {
             self.mark_session_dirty(&target_id);
             self.mark_cache_dirty();
         }
-        self.compose_draft.set(String::new());
+        if clear_draft {
+            self.compose_draft.set(String::new());
+        }
 
         if let Some((host_id, address)) = live_target(&target) {
             let Some(core) = core_io::core() else {
@@ -3381,6 +3494,209 @@ impl AppState {
         let _ = (target_id, reply_id);
         self.show_toast("当前会话未连接到远端主机");
         return;
+    }
+
+    /// Sends the composer draft using the resolved working-state behavior.
+    /// `alternate` is the long-press action (the opposite of the setting).
+    pub fn submit_composer(&self, text: &str, alternate: bool) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(target) = self.active_agent.get_untracked() else {
+            return;
+        };
+        if !self.session_is_writable(&target) {
+            return;
+        }
+        let display = {
+            let machines = self.machines.get_untracked();
+            let machine = crate::session_status::machine_for_agent(&machines, &target);
+            crate::session_status::resolve(&target, machine)
+        };
+        if display == SessionDisplayState::Working {
+            let mode = self.compose_send_mode.get_untracked();
+            let action = if alternate { mode.alternate() } else { mode };
+            match action {
+                ComposeSendMode::Queue => {
+                    let prompt_id = format!("q-{}", self.next_seq());
+                    self.queued_prompts.update(|map| {
+                        map.entry(target.id.clone()).or_default().push(QueuedPrompt {
+                            id: prompt_id,
+                            text: trimmed.to_owned(),
+                        });
+                    });
+                    self.compose_draft.set(String::new());
+                    self.show_toast("已加入排队，当前回合结束后自动发送");
+                }
+                ComposeSendMode::Steer => {
+                    self.send_message_to(target, trimmed, true);
+                }
+            }
+        } else {
+            self.send_message_to(target, trimmed, true);
+        }
+    }
+
+    pub fn remove_queued_prompt(&self, agent_id: &str, prompt_id: &str) {
+        let mut map = self.queued_prompts.get_untracked();
+        if let Some(list) = map.get_mut(agent_id) {
+            list.retain(|p| p.id != prompt_id);
+            if list.is_empty() {
+                map.remove(agent_id);
+            }
+        }
+        self.queued_prompts.set(map);
+    }
+
+    /// Sends one queued prompt immediately (steer while working, or normal send
+    /// when the turn already ended).
+    pub fn send_queued_prompt_now(&self, agent_id: &str, prompt_id: &str) {
+        let mut map = self.queued_prompts.get_untracked();
+        let mut text: Option<String> = None;
+        if let Some(list) = map.get_mut(agent_id) {
+            if let Some(pos) = list.iter().position(|p| p.id == prompt_id) {
+                text = Some(list.remove(pos).text);
+            }
+            if list.is_empty() {
+                map.remove(agent_id);
+            }
+        }
+        self.queued_prompts.set(map);
+        let Some(text) = text else {
+            return;
+        };
+        let Some(target) = self
+            .agents
+            .get_untracked()
+            .into_iter()
+            .find(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        self.send_message_to(target, &text, false);
+    }
+
+    /// Dispatches the next queued prompt for sessions on `host_id` that have
+    /// finished their current turn (Done / Idle). Blocked sessions wait for
+    /// approval; offline/reconnecting sessions wait for reconnect.
+    fn dispatch_queued_prompts(&self, host_id: &str) {
+        let mut map = self.queued_prompts.get_untracked();
+        if map.is_empty() {
+            return;
+        }
+        let agents = self.agents.get_untracked();
+        let machines = self.machines.get_untracked();
+        let mut next: Vec<(AgentSession, String)> = Vec::new();
+        let now = Instant::now();
+        let mut dispatch_at = self.queue_dispatch_at.borrow_mut();
+        for agent in agents
+            .iter()
+            .filter(|a| a.machine_id.as_deref() == Some(host_id))
+        {
+            let machine = crate::session_status::machine_for_agent(&machines, agent);
+            let display = crate::session_status::resolve(agent, machine);
+            if !matches!(
+                display,
+                SessionDisplayState::Done | SessionDisplayState::Idle
+            ) {
+                continue;
+            }
+            if dispatch_at
+                .get(&agent.id)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(3))
+            {
+                continue;
+            }
+            if let Some(list) = map.get_mut(&agent.id) {
+                if !list.is_empty() {
+                    let prompt = list.remove(0);
+                    dispatch_at.insert(agent.id.clone(), now);
+                    next.push((agent.clone(), prompt.text));
+                }
+            }
+        }
+        drop(dispatch_at);
+        map.retain(|_, v| !v.is_empty());
+        if next.is_empty() {
+            return;
+        }
+        self.queued_prompts.set(map);
+        for (agent, text) in next {
+            self.send_message_to(agent, &text, false);
+        }
+    }
+
+    /// Stops the active agent turn (`terminal.interrupt`, falling back to
+    /// ctrl+c). Keeps queued follow-ups; they dispatch after the turn ends.
+    pub fn stop_active_agent(&self) {
+        let Some(target) = self.active_agent.get_untracked() else {
+            return;
+        };
+        if !self.session_is_writable(&target) {
+            return;
+        }
+        let target_id = target.id.clone();
+        if let Some((host_id, address)) = live_target(&target) {
+            let Some(core) = core_io::core() else {
+                self.show_toast("核心不可用，无法停止任务");
+                return;
+            };
+            self.agents.update(|list| {
+                for a in list.iter_mut() {
+                    if a.id == target_id {
+                        a.summary = "已请求停止…".to_owned();
+                        a.updated_at = "now".to_owned();
+                        a.last_activity_ms = now_epoch_ms();
+                    }
+                }
+            });
+            self.mark_session_dirty(&target_id);
+            self.mark_cache_dirty();
+            self.show_toast("已请求停止当前任务");
+            let host_epoch = self.host_epoch(&host_id);
+            let id_for_apply = target_id.clone();
+            let host_for_err = host_id.clone();
+            let work = move || -> Result<(), String> {
+                let client = core.hc_client_for(Some(&host_id))?;
+                match client.interrupt(&address) {
+                    Ok(_) => Ok(()),
+                    Err(err) => client
+                        .keys_name(&address, "ctrl+c")
+                        .map(|_| ())
+                        .map_err(|fallback| {
+                            format!("{err}; 兜底 ctrl+c 失败：{fallback}")
+                        }),
+                }
+            };
+            self.run_background(work, move |st, result| match result {
+                Ok(()) => {
+                    st.show_toast("已停止");
+                    st.refresh_live_agent(&id_for_apply, false);
+                }
+                Err(err) => {
+                    st.show_toast(format!("停止失败：{err}"));
+                    if is_connection_lost_error(&err)
+                        && st.epoch_is_current(&host_for_err, host_epoch)
+                    {
+                        st.handle_host_transport_loss(&host_for_err, &err, false);
+                    }
+                }
+            });
+            return;
+        }
+        // Demo / preview session.
+        self.agents.update(|list| {
+            for a in list.iter_mut() {
+                if a.id == target_id {
+                    a.status = AgentStatus::Idle;
+                    a.summary = "已停止".to_owned();
+                    a.updated_at = "now".to_owned();
+                    a.last_activity_ms = now_epoch_ms();
+                }
+            }
+        });
+        self.show_toast("已停止");
     }
 
     pub fn respond_approval(&self, allow: bool) {
@@ -3652,16 +3968,7 @@ impl AppState {
             return false;
         }
         let name = if alias.trim().is_empty() {
-            if clean_host.parse::<std::net::IpAddr>().is_ok() {
-                clean_host.to_owned()
-            } else {
-                clean_host
-                    .split('.')
-                    .next()
-                    .unwrap_or(clean_host)
-                    .trim()
-                    .to_owned()
-            }
+            default_host_name(clean_host)
         } else {
             alias.trim().to_owned()
         };
@@ -3733,6 +4040,78 @@ impl AppState {
         self.add_host_open.set(false);
         self.show_toast(format!("已添加主机 {name}（本地预览）"));
         true
+    }
+
+    /// Opens the rename sheet for a saved host, prefilled with its current name.
+    pub fn open_rename_host(&self, id: &str) {
+        let Some(m) = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .find(|m| m.id == id)
+        else {
+            return;
+        };
+        self.rename_host_id.set(m.id);
+        self.rename_host_name.set(m.name);
+        self.rename_host_open.set(true);
+    }
+
+    /// Persists the edited host display name to `hosts.json` and refreshes
+    /// in-memory machine / agent labels. Empty input restores the default name.
+    pub fn save_host_rename(&self) {
+        let id = self.rename_host_id.get_untracked();
+        if id.trim().is_empty() {
+            self.rename_host_open.set(false);
+            return;
+        }
+        let Some(m) = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .find(|m| m.id == id)
+        else {
+            self.rename_host_open.set(false);
+            return;
+        };
+        let raw = self.rename_host_name.get_untracked();
+        let trimmed = raw.trim();
+        let new_name = if trimmed.is_empty() {
+            default_host_name(&m.host)
+        } else {
+            trimmed.to_owned()
+        };
+        if new_name.is_empty() || new_name == m.name {
+            self.rename_host_open.set(false);
+            return;
+        }
+        let old_name = m.name.clone();
+        if self.core_status.core_available
+            && let Some(core) = core_io::core()
+            && let Some(mut cfg) = core.hosts().get(&id)
+        {
+            cfg.name = new_name.clone();
+            if let Err(err) = core.hosts().update(cfg) {
+                self.show_toast(format!("保存主机名称失败：{err}"));
+                return;
+            }
+        }
+        self.machines.update(|list| {
+            for m in list.iter_mut() {
+                if m.id == id {
+                    m.name = new_name.clone();
+                }
+            }
+        });
+        self.agents.update(|list| {
+            for a in list.iter_mut() {
+                if a.machine_id.as_deref() == Some(id.as_str()) || a.machine_name == old_name {
+                    a.machine_name = new_name.clone();
+                }
+            }
+        });
+        self.rename_host_open.set(false);
+        self.show_toast(format!("已保存主机名称：{new_name}"));
     }
 
     pub fn delete_host(&self, id: &str) {
@@ -4077,6 +4456,7 @@ impl AppState {
         wake: u32,
     ) {
         let prev_lifecycle = self.app_lifecycle.replace(lifecycle);
+        self.app_active.set(lifecycle == Lifecycle::Active);
         let prev_online = self.network_online.replace(online);
         let prev_kind = self.network_kind.replace(kind);
         let prev_wake = self.last_wake_count.replace(wake);
@@ -4311,6 +4691,7 @@ impl AppState {
         self.event_versions
             .borrow_mut()
             .insert(host_id.to_owned(), version);
+        self.dispatch_queued_prompts(host_id);
         self.mark_cache_dirty();
         if let Some((target_host, address)) = self.terminal_target.borrow().clone()
             && target_host == host_id
@@ -4696,6 +5077,7 @@ impl AppState {
                         .borrow_mut()
                         .insert(host_for_apply.clone(), Instant::now());
                     st.mark_cache_dirty();
+                    st.dispatch_queued_prompts(&host_for_apply);
                     st.start_event_stream(&host_for_apply, epoch);
                     if announce {
                         st.show_toast(format!(
@@ -5139,6 +5521,121 @@ mod tests {
         let _entered = rt.enter();
         let (_owner, state) = create_root(AppState::test_new);
         f(state)
+    }
+
+    #[test]
+    fn submit_composer_queues_or_steers_while_working() {
+        with_state(|s| {
+            let agent_id = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.saved)
+                .map(|_| ())
+                .and_then(|_| s.agents.get_untracked().into_iter().next())
+                .map(|a| a.id)
+                .unwrap_or_default();
+            let id = if agent_id.is_empty() {
+                s.agents
+                    .get_untracked()
+                    .into_iter()
+                    .next()
+                    .expect("preview agent")
+                    .id
+            } else {
+                agent_id
+            };
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    if a.id == id {
+                        a.status = AgentStatus::Working;
+                        a.is_live = false;
+                    }
+                }
+            });
+            s.set_compose_send_mode(ComposeSendMode::Queue);
+            s.compose_draft.set("follow up".to_owned());
+            s.submit_composer("follow up", false);
+            assert!(s.compose_draft.get_untracked().is_empty());
+            let queued = s
+                .queued_prompts
+                .get_untracked()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].text, "follow up");
+            let chat_len_before = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == id)
+                .map(|a| a.chat.len())
+                .unwrap_or(0);
+
+            // Long-press alternate action steers immediately instead of queueing.
+            s.compose_draft.set("steer now".to_owned());
+            s.submit_composer("steer now", true);
+            assert!(s.compose_draft.get_untracked().is_empty());
+            assert_eq!(
+                s.queued_prompts
+                    .get_untracked()
+                    .get(&id)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                1
+            );
+            let chat_len_after = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == id)
+                .map(|a| a.chat.len())
+                .unwrap_or(0);
+            assert_eq!(chat_len_after, chat_len_before + 1);
+
+            let prompt_id = s.queued_prompts.get_untracked()[&id][0].id.clone();
+            s.remove_queued_prompt(&id, &prompt_id);
+            assert!(s.queued_prompts.get_untracked().is_empty());
+        });
+    }
+
+    #[test]
+    fn rename_host_updates_machine_and_restores_default_when_empty() {
+        with_state(|s| {
+            let machine = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .next()
+                .expect("machine");
+            let id = machine.id.clone();
+            s.open_rename_host(&id);
+            assert!(s.rename_host_open.get_untracked());
+            assert_eq!(s.rename_host_name.get_untracked(), machine.name);
+
+            s.rename_host_name.set("开发机".to_owned());
+            s.save_host_rename();
+            assert!(!s.rename_host_open.get_untracked());
+            let updated = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap();
+            assert_eq!(updated.name, "开发机");
+
+            s.open_rename_host(&id);
+            s.rename_host_name.set(String::new());
+            s.save_host_rename();
+            let restored = s
+                .machines
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap();
+            assert_eq!(restored.name, default_host_name(&machine.host));
+        });
     }
 
     #[test]

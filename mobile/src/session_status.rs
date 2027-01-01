@@ -1,0 +1,150 @@
+//! Session display-state resolver shared by the Agent panel, Inbox cards,
+//! drawer, top bar and compose bar.
+//!
+//! Connection / sync states take priority over the last-known agent status:
+//! while reconnecting or showing an offline cache we cannot know whether the
+//! agent is actually working, so `Working` only appears once the session is
+//! connected and its transcript is attached.
+
+use crate::models::{
+    AgentSession, Machine, SessionDisplayState, TranscriptStatus,
+};
+use crate::state::AppState;
+
+pub fn machine_for_agent<'a>(
+    machines: &'a [Machine],
+    agent: &AgentSession,
+) -> Option<&'a Machine> {
+    agent
+        .machine_id
+        .as_deref()
+        .and_then(|id| machines.iter().find(|m| m.id == id))
+}
+
+pub fn resolve(agent: &AgentSession, machine: Option<&Machine>) -> SessionDisplayState {
+    if !agent.is_live {
+        return SessionDisplayState::from_agent_status(agent.status);
+    }
+    let host = machine.map(|m| m.name.clone()).unwrap_or_default();
+    let machine_id = machine.map(|m| m.id.clone()).unwrap_or_default();
+    if let Some(m) = machine {
+        if m.connecting {
+            return SessionDisplayState::Reconnecting {
+                machine_id,
+                host: m.name.clone(),
+            };
+        }
+    }
+    if !agent.cache_hydrated {
+        return SessionDisplayState::LoadingCache;
+    }
+    if agent.stale {
+        if let Some(m) = machine {
+            if !m.online {
+                return SessionDisplayState::OfflineCached {
+                    machine_id,
+                    host: m.name.clone(),
+                    error: m.last_error.clone(),
+                };
+            }
+        }
+        return SessionDisplayState::Reconnecting { machine_id, host };
+    }
+    match &agent.transcript_status {
+        TranscriptStatus::Found => SessionDisplayState::from_agent_status(agent.status),
+        TranscriptStatus::Pending | TranscriptStatus::Waiting => {
+            SessionDisplayState::WaitingTranscript
+        }
+        TranscriptStatus::Unavailable(err) => SessionDisplayState::TranscriptError {
+            title: "远端 yard-agent 不可用".to_owned(),
+            detail: format!(
+                "{} · 自动重试中，已降级读取终端实时文本。",
+                short_reason(err)
+            ),
+        },
+        TranscriptStatus::TransportLost(_) => {
+            SessionDisplayState::Reconnecting { machine_id, host }
+        }
+        TranscriptStatus::ReadFailed(err) => SessionDisplayState::TranscriptError {
+            title: "读取对话日志失败，重试中".to_owned(),
+            detail: format!("已保留上次同步的内容 · {}", short_reason(err)),
+        },
+    }
+}
+
+/// Reactive read of the currently active session's display state.
+pub fn active_session_display(state: &AppState) -> Option<SessionDisplayState> {
+    let agent = state.active_agent.get()?;
+    let machines = state.machines.get();
+    let machine = machine_for_agent(&machines, &agent);
+    Some(resolve(&agent, machine))
+}
+
+pub fn short_reason(err: &str) -> String {
+    let trimmed = err.trim();
+    let mut out: String = trimmed.chars().take(120).collect();
+    if trimmed.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AgentStatus, initial_agents, initial_machines};
+
+    fn sample() -> (AgentSession, Machine) {
+        let mut agent = initial_agents().into_iter().next().expect("agent");
+        let mut machine = initial_machines().into_iter().next().expect("machine");
+        agent.is_live = true;
+        agent.cache_hydrated = true;
+        agent.stale = false;
+        agent.status = AgentStatus::Working;
+        agent.transcript_status = TranscriptStatus::Found;
+        agent.machine_id = Some(machine.id.clone());
+        machine.connecting = false;
+        machine.online = true;
+        machine.saved = true;
+        machine.last_error = None;
+        (agent, machine)
+    }
+
+    #[test]
+    fn reconnect_and_offline_override_last_known_working_status() {
+        let (mut agent, mut machine) = sample();
+        machine.connecting = true;
+        assert!(matches!(
+            resolve(&agent, Some(&machine)),
+            SessionDisplayState::Reconnecting { .. }
+        ));
+
+        machine.connecting = false;
+        machine.online = false;
+        agent.stale = true;
+        let offline = resolve(&agent, Some(&machine));
+        assert!(matches!(offline, SessionDisplayState::OfflineCached { .. }));
+        assert!(offline.blocks_compose());
+        assert!(offline.show_strip());
+
+        machine.online = true;
+        assert!(matches!(
+            resolve(&agent, Some(&machine)),
+            SessionDisplayState::Reconnecting { .. }
+        ));
+    }
+
+    #[test]
+    fn working_only_resolves_when_connected_and_transcript_found() {
+        let (mut agent, machine) = sample();
+        assert_eq!(resolve(&agent, Some(&machine)), SessionDisplayState::Working);
+
+        agent.transcript_status = TranscriptStatus::Waiting;
+        assert_eq!(
+            resolve(&agent, Some(&machine)),
+            SessionDisplayState::WaitingTranscript
+        );
+        assert!(!SessionDisplayState::WaitingTranscript.blocks_compose());
+        assert!(SessionDisplayState::Working.show_strip());
+    }
+}

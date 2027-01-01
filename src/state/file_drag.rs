@@ -309,7 +309,8 @@ pub fn handle_file_drag_up(state: AppState) {
         if crate::native::terminal::paste_to_session(&zone.session_id, &formatted) {
             state.select_group(&zone.group_id);
             if drag.host_id != zone.host_id {
-                state.flash_status(format!("已插入 {} 路径（跨主机）", drag.host_id));
+                let host = state.host_display_name_untracked(&drag.host_id);
+                state.flash_status(format!("已插入 {host} 路径（跨主机）"));
             }
         }
     }
