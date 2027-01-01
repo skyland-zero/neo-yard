@@ -205,27 +205,6 @@ pub fn compose_bar(state: &AppState) -> View {
         .bg(transparent_black())
         .p(px(0.0));
 
-    // Keep the compose input focused when the Android IME animates in: the
-    // keyboard-height commit can move the dock and drop native focus. Only
-    // restore it on the 0 -> visible transition for the Chat pane itself.
-    {
-        let st_focus = state.clone();
-        let focus_ref = input_ref;
-        let prev_kb = std::rc::Rc::new(std::cell::Cell::new(-1.0_f32));
-        effect(move || {
-            let h = keyboard_height().0;
-            let prev = prev_kb.replace(h);
-            if h > 0.0
-                && prev <= 0.0
-                && st_focus.active_tab.get() == crate::models::MobileTab::Agent
-                && st_focus.panel_mode.get() == PanelMode::Chat
-                && !overlay_open(&st_focus)
-            {
-                focus_ref.focus();
-            }
-        });
-    }
-
     let send = press_fx(
         view()
             .role(AccessibilityRole::Button)

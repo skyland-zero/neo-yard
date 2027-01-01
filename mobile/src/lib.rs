@@ -213,6 +213,27 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    // Opening a drawer / sheet / dialog hides the IME so it never stays up
+    // behind the overlay. Only on the closed -> open edge: inputs inside an
+    // open sheet (terminal compose, add host, commit message…) must be able to
+    // raise the keyboard again.
+    {
+        let st = state.clone();
+        let was_open = std::rc::Rc::new(std::cell::Cell::new(false));
+        let was_open_effect = was_open.clone();
+        effect(move || {
+            let open = crate::ui::overlay_open(&st);
+            let was = was_open_effect.replace(open);
+            if open
+                && !was
+                && nsh_core::element::try_os().is_some()
+                && keyboard_height().0 > 0.0
+            {
+                dismiss_keyboard();
+            }
+        });
+    }
+
     // Keep system color scheme (DWM Mica Alt + nsh/base editor/diff themes)
     // in sync with the theme preference.
     {

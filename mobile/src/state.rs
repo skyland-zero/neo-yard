@@ -1438,6 +1438,13 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
     result
 }
 
+/// Hides the software keyboard when it is up and an engine exists to ask.
+fn dismiss_ime_if_visible() {
+    if nsh_core::element::try_os().is_some() && keyboard_height().0 > 0.0 {
+        dismiss_keyboard();
+    }
+}
+
 impl AppState {
     pub fn new() -> Self {
         let handle = core_io::handle();
@@ -3784,6 +3791,11 @@ impl AppState {
         if self.panel_mode.get_untracked() == mode {
             return;
         }
+        // Switching between Chat and Terminal must not leave the IME up over
+        // the pane that just appeared.
+        if self.runtime_available {
+            dismiss_keyboard();
+        }
         let motion = self.motion_mode.get_untracked();
         if motion_enabled(motion) {
             let tr = LayoutTransition::spring(spring_for(motion, "snappy"));
@@ -5491,6 +5503,10 @@ impl AppState {
         } else {
             self.send_message_to(target, trimmed, true);
         }
+        // The agent's answer is what the user reads next, not the composer:
+        // hide the IME so the transcript takes the full screen. Tapping the
+        // input again reopens it.
+        dismiss_ime_if_visible();
     }
 
     pub fn remove_queued_prompt(&self, agent_id: &str, prompt_id: &str) {
@@ -5530,6 +5546,7 @@ impl AppState {
             return;
         };
         self.send_message_to(target, &text, false);
+        dismiss_ime_if_visible();
     }
 
     /// Dispatches the next queued prompt for sessions on `host_id` that have

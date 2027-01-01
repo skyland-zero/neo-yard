@@ -1794,11 +1794,10 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     })
     .content_padding_top(px(0.0))
     .content_padding_bottom(move || {
-        let visible = st_dock_pb.panel_mode.get() == PanelMode::Chat
-            && (st_dock_pb.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
-        let kb = if visible { keyboard_height().0 } else { 0.0 };
+        // The chat pane clears the keyboard itself (native keyboard layout
+        // animation); this only reserves room for the floating dock.
         // `agent_dock_h` excludes `bottom_dock`'s `pb(10.0)`, so `+ 30.0` leaves ~20pt above the composer.
-        px((st_dock_pb.agent_dock_h.get() + kb + 30.0).max(108.0))
+        px((st_dock_pb.agent_dock_h.get() + 30.0).max(108.0))
     })
     .content_padding_x(px(0.0))
     .row_gap(move || {
@@ -1828,41 +1827,11 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         }
     });
 
-    // Keep the newest message clear of the raised composer once the keyboard
-    // opens (chat_pane stays full height instead of resizing per IME frame).
-    {
-        let st_kb = state.clone();
-        let prev_kb = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
-        let kb_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
-        effect(move || {
-            let visible = st_kb.panel_mode.get() == PanelMode::Chat
-                && (st_kb.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
-            if !visible {
-                prev_kb.set(0.0);
-                return;
-            }
-            let h = keyboard_height().0;
-            let prev = prev_kb.replace(h);
-            if prev <= 0.0 && h > 0.0 {
-                let g = kb_seq.get().wrapping_add(1);
-                kb_seq.set(g);
-                let seq_ref = kb_seq.clone();
-                list_ref.scroll_to_end(false);
-                spawn(async move {
-                    timer(std::time::Duration::from_millis(80)).await;
-                    if seq_ref.get() == g {
-                        list_ref.scroll_to_end(false);
-                    }
-                });
-            }
-        });
-    }
-
-    // Explicitly jump past the newly inserted message AND the updated dock/status
-    // pill height whenever the user sends a message (even if previously scrolled up).
+    // Explicitly jump past the newly inserted message whenever the user sends
+    // one (even if previously scrolled up). The updated dock height is
+    // followed by `follow_end` once the list rests at its end.
     {
         let st_send = state.clone();
-        let send_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let last_seq = std::rc::Rc::new(std::cell::Cell::new(
             st_send.chat_scroll_to_end_seq.get_untracked(),
         ));
@@ -1878,20 +1847,7 @@ pub fn chat_view(state: &AppState) -> AnyElement {
             if !visible {
                 return;
             }
-            let g = send_gen.get().wrapping_add(1);
-            send_gen.set(g);
-            let gen_ref = send_gen.clone();
             list_ref.scroll_to_end(false);
-            spawn(async move {
-                timer(std::time::Duration::from_millis(60)).await;
-                if gen_ref.get() == g {
-                    list_ref.scroll_to_end(false);
-                }
-                timer(std::time::Duration::from_millis(180)).await;
-                if gen_ref.get() == g {
-                    list_ref.scroll_to_end(false);
-                }
-            });
         });
     }
 

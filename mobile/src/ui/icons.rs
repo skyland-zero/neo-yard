@@ -37,6 +37,7 @@ pub enum IconName {
     Pencil,
     Folder,
     Search,
+    Chat,
 }
 
 fn svg_path(name: IconName) -> &'static str {
@@ -68,6 +69,7 @@ fn svg_path(name: IconName) -> &'static str {
         IconName::Folder => r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
         IconName::Pencil => r#"<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>"#,
         IconName::Search => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
+        IconName::Chat => r#"<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>"#,
     }
 }
 
@@ -174,7 +176,7 @@ pub fn icon_static_sw(name: IconName, size: f32, sw: f32, color: Hsla) -> View {
 mod tests {
     use super::*;
 
-    const ALL_ICONS: [IconName; 24] = [
+    const ALL_ICONS: [IconName; 25] = [
         IconName::Sidebar,
         IconName::Inbox,
         IconName::Terminal,
@@ -199,6 +201,7 @@ mod tests {
         IconName::Pencil,
         IconName::Folder,
         IconName::Search,
+        IconName::Chat,
     ];
 
     #[test]

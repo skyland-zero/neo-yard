@@ -13,18 +13,26 @@ use crate::models::{
 };
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
-    spring_for, with_alpha,
+    FONT_MONO, HOVER_MS, keyboard_lift, motion_enabled, radius, rgba_u8, scaled_ms, spring_for,
+    with_alpha,
 };
 use crate::ui::compose::{approval_bar, compose_bar, key_strip};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
-    GlassFill, GlassOpts, PillTone, action_pill, box_shadow, glass_button, glass_surface,
-    is_tablet, overlay_open, press_fx, project_badge,
+    GlassOpts, GlassTint, PillTone, action_pill, glass_button, glass_surface, is_tablet,
+    overlay_open, press_fx, project_badge,
 };
 use crate::views::chat::chat_view;
 use crate::views::terminal::terminal_view;
+
+/// The other side of the Chat <-> Terminal toggle.
+fn toggled_panel_mode(mode: PanelMode) -> PanelMode {
+    match mode {
+        PanelMode::Chat => PanelMode::Terminal,
+        PanelMode::Terminal => PanelMode::Chat,
+    }
+}
 
 /// Horizontal 1-tap quick switcher for tabs in the active project (no duplicate
 /// project badge — the top bar already displays it). Long-pressing a chip opens
@@ -645,137 +653,77 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     .flex_row()
     .items_center();
 
-    // [对话 | 终端] segmented lens (recessed glass track + elevated centered thumb)
-    let st_lens = state.clone();
-    let lens_thumb = view()
-        .absolute()
-        .left_0()
-        .top_0()
-        .w(px(44.0))
-        .h(px(32.0))
-        .rounded_full()
-        .pointer_events(PointerEvents::None)
-        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 44.0]))
-        .style_with(move |s| {
-            let p = st_lens.palette.get();
-            let glass = st_lens.glass_on.get();
-            let bg = if p.dark {
-                rgba_u8(255, 255, 255, 0.20)
-            } else if glass {
-                rgba_u8(255, 255, 255, 0.94)
-            } else {
-                p.solid_card
-            };
-            let border = if p.dark {
-                rgba_u8(255, 255, 255, 0.16)
-            } else {
-                rgba_u8(15, 23, 42, 0.08)
-            };
-            let shadow = if allow_box_shadows() {
-                vec![box_shadow(
-                    0.0,
-                    1.0,
-                    4.0,
-                    0.0,
-                    rgba_u8(0, 0, 0, if p.dark { 0.28 } else { 0.12 }),
-                    false,
-                )]
-            } else {
-                Vec::new()
-            };
-            s.bg(bg).border_1().border_color(border).shadow(shadow)
-        });
-
-    let st_chat_press = state.clone();
-    let st_chat_text = state.clone();
-    let st_term_press = state.clone();
-    let st_term_text = state.clone();
-
-    let chat_btn = press_fx(
-        view()
-            .role(AccessibilityRole::Button)
-            .label("对话")
-            .items_center()
-            .justify_center()
-            .w(px(44.0))
-            .h(px(32.0))
-            .rounded_full()
-            .on_press(move || st_chat_press.set_panel_mode(PanelMode::Chat))
-            .child(
-                text("对话")
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(move || {
-                        let p = st_chat_text.palette.get();
-                        if st_chat_text.panel_mode.get() == PanelMode::Chat {
-                            p.primary
-                        } else {
-                            p.fg_muted
-                        }
-                    }),
-            ),
-        state,
-        0.95,
-        1.0,
-    );
-    let term_btn = press_fx(
-        view()
-            .role(AccessibilityRole::Button)
-            .label("终端")
-            .items_center()
-            .justify_center()
-            .w(px(44.0))
-            .h(px(32.0))
-            .rounded_full()
-            .on_press(move || st_term_press.set_panel_mode(PanelMode::Terminal))
-            .child(
-                text("终端")
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(move || {
-                        let p = st_term_text.palette.get();
-                        if st_term_text.panel_mode.get() == PanelMode::Terminal {
-                            p.primary
-                        } else {
-                            p.fg_muted
-                        }
-                    }),
-            ),
-        state,
-        0.95,
-        1.0,
-    );
-
-    let st_frost_seg = state.clone();
-    let segmented = glass_surface(
+    // Single glass toggle button: the icon shows the mode a tap switches to
+    // (terminal while in Chat, chat bubble while in Terminal), saving ~56pt in
+    // the top bar compared with the old [对话 | 终端] segmented capsule.
+    let st_mode_press = state.clone();
+    let st_mode_label = state.clone();
+    let st_frost_mode = state.clone();
+    let st_icon_term = state.clone();
+    let st_icon_chat = state.clone();
+    let mode_icon = 17.0;
+    let mode_button = glass_surface(
         state,
         GlassOpts::new(radius::FULL)
             .strong()
             .interactive()
-            .fill(GlassFill::Trough)
+            .tint(GlassTint::Secondary)
             .frosted(move || {
-                (st_frost_seg.active_tab.get() == crate::models::MobileTab::Agent
+                (st_frost_mode.active_tab.get() == crate::models::MobileTab::Agent
                     || is_tablet())
-                    && !overlay_open(&st_frost_seg)
+                    && !overlay_open(&st_frost_mode)
             }),
         view()
             .relative()
-            .w(px(88.0))
-            .h(px(32.0))
-            .flex_row()
+            .w(px(38.0))
+            .h(px(38.0))
             .items_center()
-            .child(lens_thumb)
-            .child(chat_btn)
-            .child(term_btn),
+            .justify_center()
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
+                    .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.72]))
+                    .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, -6.0]))
+                    .child(icon(IconName::Terminal, mode_icon, move || {
+                        st_icon_term.palette.get().foreground
+                    })),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
+                    .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.72, 1.0]))
+                    .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[6.0, 0.0]))
+                    .child(icon(IconName::Chat, mode_icon, move || {
+                        st_icon_chat.palette.get().foreground
+                    })),
+            ),
     )
-    .w(px(94.0))
+    .w(px(38.0))
     .h(px(38.0))
-    .p(px(3.0))
-    .items_center()
-    .justify_center()
-    .flex_shrink_0();
+    .flex_shrink_0()
+    .role(AccessibilityRole::Button)
+    .label(move || {
+        if st_mode_label.panel_mode.get() == PanelMode::Chat {
+            "切换到终端"
+        } else {
+            "切换到对话"
+        }
+    })
+    .on_press(move || {
+        let next = toggled_panel_mode(st_mode_press.panel_mode.get_untracked());
+        st_mode_press.set_panel_mode(next);
+    });
+    let mode_button = press_fx(mode_button, state, 0.92, 1.0);
 
     // Animated Aa font-size pill (width animates via animate_layout).
     let st_aa_width = state.clone();
@@ -839,7 +787,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         );
     }
     top_row_children.push(session_pill.into_element());
-    top_row_children.push(segmented.into_element());
+    top_row_children.push(mode_button.into_element());
     top_row_children.push(aa_pill.into_element());
 
     let top_bar = view()
@@ -864,14 +812,25 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         );
 
     // --- Chat / Terminal panes ---
-    // Keep `chat_pane` at a fixed full height (no per-frame container `mover`
-    // relayout during Android IME animations); `chat_view` adds the settled
-    // keyboard inset once to `content_padding_bottom` while `bottom_dock`
-    // rides the keyboard smoothly via `.mb_keyboard()`.
+    // The chat viewport itself clears the software keyboard through its bottom
+    // padding (the same derived keyboard height the dock uses, so both follow
+    // the IME with one native keyboard layout animation). The list only
+    // reserves room for the floating dock via `content_padding_bottom`.
     let st_chat_pe = state.clone();
+    let st_chat_kb = state.clone();
     let chat_pane = view()
         .absolute()
         .inset_0()
+        .pb(move || {
+            if st_chat_kb.panel_mode.get() == PanelMode::Chat {
+                px(keyboard_lift(
+                    keyboard_height().0,
+                    safe_area().bottom.0,
+                ))
+            } else {
+                px(0.0)
+            }
+        })
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, -28.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.985]))
@@ -899,7 +858,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .inset_0()
         .pb(move || {
             let kb = if st_term_kb.panel_mode.get() == PanelMode::Terminal {
-                keyboard_height().0
+                keyboard_lift(keyboard_height().0, safe_area().bottom.0)
             } else {
                 0.0
             };
@@ -993,7 +952,12 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .left_0()
         .right_0()
         .bottom_0()
-        .mb_keyboard()
+        .mb(move || {
+            px(keyboard_lift(
+                keyboard_height().0,
+                safe_area().bottom.0,
+            ))
+        })
         .px(px(14.0))
         .pb(px(10.0))
         .z_index(20)
@@ -1038,4 +1002,15 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .child(top_bar)
         .child(quick_tab_strip(state, anim, tablet))
         .child(bottom_dock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_toggle_switches_between_chat_and_terminal() {
+        assert_eq!(toggled_panel_mode(PanelMode::Chat), PanelMode::Terminal);
+        assert_eq!(toggled_panel_mode(PanelMode::Terminal), PanelMode::Chat);
+    }
 }

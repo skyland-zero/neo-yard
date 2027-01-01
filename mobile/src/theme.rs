@@ -161,6 +161,14 @@ pub fn supports_native_glass() -> bool {
     current_glass_platform() == GlassPlatform::Liquid
 }
 
+/// How far a bottom-anchored dock or the chat viewport must rise to clear the
+/// software keyboard. Android's IME inset already covers the navigation bar
+/// area the root pads by `safe_area().bottom`, so discount it once instead of
+/// lifting twice.
+pub fn keyboard_lift(keyboard: f32, safe_bottom: f32) -> f32 {
+    (keyboard - safe_bottom).max(0.0)
+}
+
 /// Whether multi-layer box shadows (well, any boxShadow except the one hero
 /// surface's single drop) are allowed. Android skips them to keep 120 FPS.
 pub fn allow_box_shadows() -> bool {
@@ -567,5 +575,13 @@ mod tests {
         assert_eq!(glass_platform("android", 26), Opaque);
         assert_eq!(glass_platform("linux", 0), Opaque);
         assert_eq!(glass_platform("", 0), Opaque);
+    }
+
+    #[test]
+    fn keyboard_lift_discounts_the_safe_area_once() {
+        assert_eq!(keyboard_lift(0.0, 24.0), 0.0);
+        assert_eq!(keyboard_lift(300.0, 24.0), 276.0);
+        assert_eq!(keyboard_lift(24.0, 24.0), 0.0);
+        assert_eq!(keyboard_lift(10.0, 24.0), 0.0);
     }
 }
