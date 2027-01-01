@@ -547,6 +547,65 @@ impl AgentCliKind {
     }
 }
 
+fn picker_command_spec(kind: AgentCliKind) -> CliCommandSpec {
+    let command = kind.picker_command();
+    CliCommandSpec {
+        id: "model",
+        label: if kind == AgentCliKind::OpenCode {
+            "模型列表"
+        } else {
+            "切换模型"
+        },
+        command,
+        description: "打开 CLI 的模型选择器",
+        reveals_terminal: true,
+        accepts_arg: false,
+        destructive: false,
+    }
+}
+
+/// Inline slash-command suggestions for the current draft. Only the first
+/// token is completed (`/com` -> `/compact`); once whitespace is typed the
+/// CLI is in argument mode and suggestions hide.
+pub fn slash_command_suggestions(
+    kind: Option<AgentCliKind>,
+    draft: &str,
+) -> Vec<CliCommandSpec> {
+    let Some(kind) = kind else {
+        return Vec::new();
+    };
+    let trimmed = draft.trim_start();
+    if !trimmed.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let query = trimmed.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut push = |spec: CliCommandSpec| {
+        if spec.command.to_ascii_lowercase().starts_with(&query)
+            && !out
+                .iter()
+                .any(|s: &CliCommandSpec| s.command.eq_ignore_ascii_case(spec.command))
+        {
+            out.push(spec);
+        }
+    };
+    for spec in kind.quick_commands() {
+        push(*spec);
+    }
+    push(picker_command_spec(kind));
+    out
+}
+
+/// Text inserted into a compose input when a slash-command suggestion is
+/// tapped. Commands that accept an inline argument get a trailing space.
+pub fn slash_command_fill_text(spec: &CliCommandSpec) -> String {
+    if spec.accepts_arg {
+        format!("{} ", spec.command)
+    } else {
+        spec.command.to_owned()
+    }
+}
+
 /// Build a `/compact` (or `/compact <focus>`) command from a CLI spec.
 pub fn build_compact_command(spec: &CliCommandSpec, focus: &str) -> Option<String> {
     let base = spec.command.trim();
@@ -956,6 +1015,15 @@ impl AgentSession {
             stale: self.stale,
             cache_hydrated: false,
         }
+    }
+
+    /// Lightweight clone for live runtime consumers (active-session memo,
+    /// list summaries): keeps every metadata field but drops the heavy
+    /// chat/terminal transcripts, which are read per-session on demand.
+    pub fn runtime_clone(&self) -> Self {
+        let mut cloned = self.metadata_clone();
+        cloned.cache_hydrated = self.cache_hydrated;
+        cloned
     }
 }
 
@@ -1618,6 +1686,23 @@ mod tests {
 
         let codex_compact = AgentCliKind::Codex.compact_command().expect("codex compact");
         assert_eq!(build_compact_command(codex_compact, "ignored"), Some("/compact".into()));
+        let claude_specs = slash_command_suggestions(Some(AgentCliKind::Claude), "/com");
+        assert_eq!(claude_specs.len(), 1);
+        assert_eq!(claude_specs[0].command, "/compact");
+        assert_eq!(claude_specs[0].accepts_arg, true);
+        assert_eq!(
+            slash_command_fill_text(&claude_specs[0]),
+            "/compact "
+        );
+        let codex_specs = slash_command_suggestions(Some(AgentCliKind::Codex), "/com");
+        assert_eq!(codex_specs[0].command, "/compact");
+        assert_eq!(slash_command_fill_text(&codex_specs[0]), "/compact");
+        assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "hello").is_empty());
+        assert!(slash_command_suggestions(Some(AgentCliKind::Claude), "/compact focus").is_empty());
+        assert!(slash_command_suggestions(None, "/com").is_empty());
+        let all = slash_command_suggestions(Some(AgentCliKind::Claude), "/");
+        assert!(all.iter().any(|s| s.command == "/compact"));
+        assert!(all.iter().any(|s| s.command == "/model"));
         assert!(AgentCliKind::Antigravity.compact_command().is_none());
     }
 }

@@ -519,12 +519,12 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     let st_term_pb_key = key_wrap_h;
 
     let st_term_pe = state.clone();
+    // The terminal island fills the whole panel (floating top bar sits over
+    // its background). Its content stops above the key strip + IME inset.
     let terminal_pane = view()
         .absolute()
         .inset_0()
-        .pt(px(62.0))
-        .pb(move || px(st_term_pb_key.get() + 8.0))
-        .mb_keyboard()
+        .pb(move || px(st_term_pb_key.get() + 10.0 + keyboard_height().0))
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
         .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))

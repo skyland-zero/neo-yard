@@ -17,10 +17,12 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::models::{
-    AgentSession, PanelMode, SessionDisplayState, TerminalStatus, TermTone,
+    AgentSession, MobileTab, PanelMode, SessionDisplayState, TerminalStatus, TermTone,
+    slash_command_fill_text,
 };
 use crate::state::{AppState, live_target};
 use crate::theme::{FONT_MONO, motion_enabled, radius, with_alpha};
+use crate::ui::compose::slash_suggestion_bar;
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
     GlassOpts, PillTone, action_pill, bottom_sheet_sized, glass_surface, press_fx,
@@ -168,7 +170,9 @@ fn legacy_transcript(state: &AppState, agent: &AgentSession) -> View {
         .absolute()
         .inset_0()
         .gap(px(2.0))
-        .p(px(14.0))
+        .px(px(0.0))
+        .pt(px(46.0))
+        .pb(px(4.0))
         .style_with(move |s| s.bg(st_bg.palette.get().island))
         .child(
             scroll()
@@ -290,6 +294,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
     let st_blink = state.clone();
     let st_data = state.clone();
     let st_resize = state.clone();
+    let st_composing = state.clone();
 
     let term_ref = component_ref::<Terminal>();
     let term_el = terminal()
@@ -302,6 +307,15 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
             Points((st_lh.term_font_size.get().max(8.0) * 1.55).round())
         })
         .cursor_blink(move || motion_enabled(st_blink.motion_mode.get()))
+        // Slash-command prefix only: let an IME's composing letters reach the
+        // terminal live so `/com` suggestions filter and clear cleanly. Once
+        // whitespace is typed, switch back to commit-only composition so
+        // Chinese pinyin input is not sent as raw letters.
+        .send_composing(move || {
+            let draft = st_composing.terminal_line_draft.get();
+            let trimmed = draft.trim_start();
+            trimmed.starts_with('/') && !trimmed.chars().any(char::is_whitespace)
+        })
         .palette(move || Some(terminal_palette(&st_pal.palette.get())))
         .read_only(move || {
             !matches!(st_ro.terminal_status.get(), TerminalStatus::Attached)
@@ -359,16 +373,19 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         let st_feed = state.clone();
         let reset_seen = Rc::new(Cell::new(0u64));
         let focus_seen = Rc::new(Cell::new(0u64));
+        let clear_input_seen = Rc::new(Cell::new(0u64));
         effect(move || {
             let _feed = st_feed.terminal_feed_seq.get();
             let reset = st_feed.terminal_reset_seq.get();
             let focus = st_feed.terminal_focus_seq.get();
+            let clear_input = st_feed.terminal_clear_input_seq.get();
             let Some(api) = term_ref.api::<TerminalApi>() else {
                 return;
             };
             if reset != reset_seen.get() {
                 reset_seen.set(reset);
                 api.reset();
+                api.clear_input();
                 st_feed.terminal_clear_pending.set(false);
                 st_feed.terminal_paste_mode.borrow_mut().reset();
             }
@@ -389,6 +406,10 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                     api.write_bytes(&bytes);
                     session.credit(bytes.len());
                 }
+            }
+            if clear_input != clear_input_seen.get() {
+                clear_input_seen.set(clear_input);
+                api.clear_input();
             }
             if focus != focus_seen.get() {
                 focus_seen.set(focus);
@@ -414,7 +435,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(8.0))
+                    .top(px(52.0))
                     .items_center()
                     .pointer_events(PointerEvents::BoxNone)
                     .child(reconnecting_pill(&st_overlay)),
@@ -446,8 +467,48 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         }
     });
 
+    // Inline slash-command suggestions overlay above the key strip; the
+    // terminal grid stays full-height (top bar floats over the island bg).
+    let st_sugg_draft = state.clone();
+    let st_sugg_pick = state.clone();
+    let suggestions = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(8.0))
+        .px(px(10.0))
+        .z_index(5)
+        .pointer_events(PointerEvents::BoxNone)
+        .child(slash_suggestion_bar(
+            state,
+            move || {
+                let visible = st_sugg_draft.panel_mode.get() == PanelMode::Terminal
+                    && (st_sugg_draft.active_tab.get() == MobileTab::Agent
+                        || window().width.0 >= 700.0);
+                if !visible {
+                    return String::new();
+                }
+                let draft = st_sugg_draft.terminal_line_draft.get();
+                let trimmed = draft.trim_start();
+                if trimmed.starts_with('/') {
+                    draft
+                } else if trimmed.is_empty() && keyboard_height().0 > 0.0 {
+                    // While an IME is still composing `/com`, the terminal has
+                    // not received the text yet: show all CLI commands so
+                    // `/compact` is still one tap away.
+                    "/".to_owned()
+                } else {
+                    String::new()
+                }
+            },
+            move |spec| {
+                st_sugg_pick.apply_terminal_suggestion(spec.command, spec.accepts_arg)
+            },
+        ));
+
     let st_bg = state.clone();
-    let mut container = view()
+    let top_inset = if embedded { 48.0 } else { 46.0 };
+    let container = view()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
@@ -456,15 +517,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         .flex_col()
         .style_with(move |s| {
             let p = st_bg.palette.get();
-            if embedded {
-                s.bg(p.island)
-            } else {
-                s.bg(p.island)
-                    .rounded(px(radius::CARD))
-                    .border_1()
-                    .border_color(p.glass_border)
-                    .shadow(Vec::new())
-            }
+            s.bg(p.island)
         })
         .child(
             view()
@@ -472,14 +525,11 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .flex_col()
-                .p(px(6.0))
+                .pt(px(top_inset))
                 .child(term_el),
         )
+        .child(suggestions)
         .child(overlay);
-
-    if !embedded {
-        container = container.mx(px(14.0));
-    }
 
     container
 }
@@ -496,9 +546,13 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
     let st_send = state.clone();
     let st_close = state.clone();
     let st_hint = state.clone();
+    let st_sugg = state.clone();
+    let st_sugg_pick = state.clone();
+    let input_ref = element_ref();
 
     let input_el = input()
         .multiline(true)
+        .element_ref(&input_ref)
         .value(move || st_input_value.active_terminal_compose_draft())
         .placeholder("输入要发送到当前终端的内容…")
         .placeholder_color(move || st_ph.palette.get().fg_dim)
@@ -527,6 +581,15 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
             s.bg(p.field_bg).border_color(p.glass_border)
         })
         .child(input_el);
+
+    let suggestion_row = slash_suggestion_bar(
+        state,
+        move || st_sugg.active_terminal_compose_draft(),
+        move |spec| {
+            st_sugg_pick.set_active_terminal_compose_draft(&slash_command_fill_text(&spec));
+            input_ref.focus();
+        },
+    );
 
     let hint = text("整段文字会作为一次粘贴，再按 Enter 送入终端；不会写入 Chat 记录。")
         .text_size(px(11.5))
@@ -563,6 +626,11 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
         progress,
         "输入到终端",
         0.52,
-        view().gap(px(12.0)).child(field).child(hint).child(actions),
+        view()
+            .gap(px(12.0))
+            .child(suggestion_row)
+            .child(field)
+            .child(hint)
+            .child(actions),
     )
 }

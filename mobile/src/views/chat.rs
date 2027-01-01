@@ -1057,21 +1057,29 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     let st_rows = state.clone();
     let chat_rows = computed(move || {
         let id = st_rows.active_agent_id.get();
-        let list = st_rows.agents.get();
-        // Never fall back to another session's chat: an empty/missing active
-        // id must render an empty transcript, not leak a different session.
-        let agent = list.iter().find(|a| a.id == id);
-        let agent_id = agent.map(|a| a.id.clone()).unwrap_or_default();
-        let items = agent.map(|a| a.chat.clone()).unwrap_or_default();
         let mode = st_rows.session_display_mode.get();
         let render_md = st_rows.render_markdown.get();
+        // On phone the chat pane stays mounted behind other tabs; skip
+        // rebuilding/scanning the transcript while it is not visible.
+        if st_rows.active_tab.get() != MobileTab::Agent && window().width.0 < 700.0 {
+            return (String::new(), mode, render_md, Vec::new());
+        }
+        // Never fall back to another session's chat: an empty/missing active
+        // id must render an empty transcript, not leak a different session.
+        let (agent_id, items) = st_rows.agents.with(|list| {
+            list.iter()
+                .find(|a| a.id == id)
+                .map(|a| (a.id.clone(), a.chat.clone()))
+                .unwrap_or_default()
+        });
         let prefix = format!("{agent_id}\u{1f}");
         let expanded: HashSet<String> = st_rows
             .minimal_expanded_groups
-            .get()
-            .into_iter()
-            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
-            .collect();
+            .with(|set| {
+                set.iter()
+                    .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
+                    .collect()
+            });
         let rows = build_chat_rows(items, mode, &expanded);
         (agent_id, mode, render_md, rows)
     });
@@ -1148,14 +1156,16 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         let Some(display) = strip_snapshot.get() else {
             return view().into_element();
         };
-        session_status_strip(&st_strip, &display, &strip_progress_view).into_element()
+        view()
+            .px(px(12.0))
+            .pb(px(6.0))
+            .child(session_status_strip(&st_strip, &display, &strip_progress_view))
+            .into_element()
     });
 
     let st_list = state.clone();
-    let st_pad_x = state.clone();
     let st_gap = state.clone();
     let list_ref = element_ref();
-    let st_follow = state.clone();
     let rows = nsh_core::element::list(
         move || chat_rows.with(|(_, _, _, rows)| rows.len()),
         move |at: Position| {
@@ -1204,20 +1214,23 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     })
     .estimated_item_size(px(96.0))
     .initial_scroll_at_end()
-    .follow_end(px(48.0))
-    .follow_end_animated(move || motion_enabled(st_follow.motion_mode.get()))
+    // Follow content growth immediately (no animated catch-up, which made
+    // streaming output visibly slide back to earlier rows) and keep rows
+    // scrolling underneath the floating top bar.
+    .follow_end(px(96.0))
     .scrollbar(false)
     .flex_1()
-    .content_padding_top(px(6.0))
-    .content_padding_bottom(px(230.0))
-    .content_padding_x(move || {
-        let st = st_pad_x.clone();
-        px(match st.session_display_mode.get() {
-            SessionDisplayMode::Minimal => 12.0,
-            SessionDisplayMode::Balanced => 14.0,
-            SessionDisplayMode::Detailed => 16.0,
-        })
+    .content_inset(EdgeInsets {
+        // Top bar is 8pt (phone) / 10pt (tablet) + 38pt tall; content starts
+        // right under it and scrolls underneath the floating bar.
+        top: px(if window().width.0 >= 700.0 { 48.0 } else { 46.0 }),
+        right: px(0.0),
+        bottom: px(0.0),
+        left: px(0.0),
     })
+    .content_padding_top(px(0.0))
+    .content_padding_bottom(px(230.0))
+    .content_padding_x(px(0.0))
     .row_gap(move || {
         let st = st_gap.clone();
         px(match st.session_display_mode.get() {
@@ -1227,6 +1240,7 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         })
     })
     .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+    .header(strip_slot)
     .element_ref(&list_ref);
 
     // Jump to the newest message when switching sessions or when the active
@@ -1249,13 +1263,6 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
-        .child(
-            view()
-                .pt(px(58.0))
-                .px(px(14.0))
-                .flex_shrink_0()
-                .child(strip_slot),
-        )
         .child(rows)
         .into_element()
 }

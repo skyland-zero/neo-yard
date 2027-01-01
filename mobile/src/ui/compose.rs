@@ -4,17 +4,167 @@
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::models::{PanelMode, SessionDisplayState};
+use crate::models::{
+    AgentCliKind, CliCommandSpec, PanelMode, SessionDisplayState, slash_command_fill_text,
+    slash_command_suggestions,
+};
 use crate::session_status;
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, allow_box_shadows, radius, rgba_u8, scaled_ms, with_alpha,
+    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
+    spring_for, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
     GlassOpts, PillTone, Tint, action_pill, box_shadow, glass_surface, is_tablet, overlay_open,
     press_fx,
 };
+
+/// Inline slash-command suggestions shared by Chat compose, Terminal compose
+/// and direct Terminal input. Filters against the draft's first token and
+/// animates in/out using the Liquid Glass tokens.
+pub fn slash_suggestion_bar(
+    state: &AppState,
+    draft: impl Fn() -> String + 'static,
+    on_pick: impl Fn(CliCommandSpec) + 'static,
+) -> View {
+    let st_kind = state.clone();
+    let progress = animated_value(0.0);
+    let mounted = signal(false);
+    let specs_sig: Signal<Vec<CliCommandSpec>> = signal(Vec::new());
+    {
+        let st = state.clone();
+        let p = progress.clone();
+        let m = mounted;
+        let snap = specs_sig;
+        let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        effect(move || {
+            let text = draft();
+            let trimmed = text.trim_start();
+            let wanted = if trimmed.starts_with('/') {
+                let kind = st.active_agent.with(|agent| {
+                    agent
+                        .as_ref()
+                        .and_then(|a| AgentCliKind::from_hint(a.app_hint.as_deref()))
+                });
+                slash_command_suggestions(kind, &text)
+            } else {
+                Vec::new()
+            };
+            if wanted.is_empty() && !m.get_untracked() {
+                return;
+            }
+            let mode = st_kind.motion_mode.get_untracked();
+            let anim = motion_enabled(mode);
+            let g = seq.get().wrapping_add(1);
+            seq.set(g);
+            let seq_ref = seq.clone();
+            let p_run = p.clone();
+            spawn(async move {
+                if seq_ref.get() != g {
+                    return;
+                }
+                if !wanted.is_empty() {
+                    let was = m.get_untracked();
+                    snap.set(wanted);
+                    m.set(true);
+                    if !was {
+                        if anim {
+                            p_run.set(0.0);
+                            p_run.spring(1.0, spring_for(mode, "snappy"));
+                        } else {
+                            p_run.set(1.0);
+                        }
+                    } else if !anim {
+                        p_run.set(1.0);
+                    }
+                } else if anim {
+                    p_run.spring(0.0, spring_for(mode, "snappy"));
+                    timer(std::time::Duration::from_millis(140)).await;
+                    if seq_ref.get() == g {
+                        m.set(false);
+                        snap.set(Vec::new());
+                    }
+                } else {
+                    p_run.set(0.0);
+                    m.set(false);
+                    snap.set(Vec::new());
+                }
+            });
+        });
+    }
+    let st_bg = state.clone();
+    let st_cmd = state.clone();
+    let st_lbl = state.clone();
+    let st_act = state.clone();
+    let on_pick = std::rc::Rc::new(on_pick);
+    let bar = dynamic(move || -> AnyElement {
+        if !mounted.get() {
+            return view().into_element();
+        }
+        let specs = specs_sig.get();
+        if specs.is_empty() {
+            return view().into_element();
+        }
+        let mut row = view().flex_row().items_center().gap(px(6.0));
+        for spec in specs {
+            let st_chip = st_bg.clone();
+            let st_command = st_cmd.clone();
+            let st_label = st_lbl.clone();
+            let st_press = st_act.clone();
+            let pick = on_pick.clone();
+            let chip = view()
+                .role(AccessibilityRole::Button)
+                .label(format!("{} {}", spec.command, spec.label))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded_full()
+                .border_1()
+                .on_press(move || pick(spec))
+                .style_with(move |s| {
+                    let p = st_chip.palette.get();
+                    s.bg(p.solid_card)
+                        .border_color(with_alpha(p.primary, 0.34))
+                })
+                .transition()
+                .duration(move || scaled_ms(st_press.motion_mode.get(), HOVER_MS))
+                .ease_bezier(0.22, 1.0, 0.36, 1.0)
+                .active(|s| s.scale(0.94).opacity(0.9))
+                .child(
+                    text(spec.command)
+                        .font_family(FONT_MONO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(11.5))
+                        .text_color(move || st_command.palette.get().primary),
+                )
+                .child(
+                    text(spec.label)
+                        .text_size(px(11.0))
+                        .text_color(move || st_label.palette.get().fg_muted),
+                );
+            row = row.child(chip);
+        }
+        view()
+            .pb(px(6.0))
+            .child(
+                scroll()
+                    .horizontal()
+                    .scrollbar(false)
+                    .keyboard_taps(KeyboardTaps::Handled)
+                    .child(row),
+            )
+            .into_element()
+    });
+    view()
+        .w(relative(1.0))
+        .flex_shrink_0()
+        .bind_opacity(&progress)
+        .bind_translate_y(&progress.interpolate(&[0.0, 1.0], &[6.0, 0.0]))
+        .child(bar)
+}
 
 pub fn compose_bar(state: &AppState) -> View {
     let st_input = state.clone();
@@ -258,6 +408,17 @@ pub fn compose_bar(state: &AppState) -> View {
         col.into_element()
     });
 
+    let st_sugg = state.clone();
+    let st_sugg_pick = state.clone();
+    let suggestion_row = slash_suggestion_bar(
+        state,
+        move || st_sugg.active_compose_draft(),
+        move |spec| {
+            st_sugg_pick.set_active_compose_draft(&slash_command_fill_text(&spec));
+            input_ref.focus();
+        },
+    );
+
     let opts = GlassOpts::new(radius::COMPOSE)
         .strong()
         .interactive()
@@ -277,6 +438,7 @@ pub fn compose_bar(state: &AppState) -> View {
         opts,
         view()
             .flex_col()
+            .child(suggestion_row)
             .child(queue_row)
             .child(
                 view()

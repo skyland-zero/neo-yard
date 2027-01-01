@@ -69,11 +69,10 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     let badge = a.project_badge.clone();
     let badge_color = crate::ui::badge_color_from_hex(&a.badge_color);
     let status = a.status;
-    let display = {
-        let machines = state.machines.get();
-        let machine = crate::session_status::machine_for_agent(&machines, a);
+    let display = state.machines.with(|machines| {
+        let machine = crate::session_status::machine_for_agent(machines, a);
         crate::session_status::resolve_summary(a, machine)
-    };
+    });
 
     let st_press = state.clone();
     let st_style = state.clone();
@@ -416,8 +415,13 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         .scrollbar(false)
         .child(
             view().gap(px(8.0)).pb(px(8.0)).child(dynamic(move || {
+                if !st_list.drawer_open.get() {
+                    return view();
+                }
                 let f = filter.get();
-                let all = st_list.agents.get();
+                let all: Vec<AgentSession> = st_list
+                    .agents
+                    .with(|list| list.iter().map(AgentSession::metadata_clone).collect());
                 let filtered: Vec<AgentSession> = match f {
                     InboxFilter::Blocked => all
                         .into_iter()

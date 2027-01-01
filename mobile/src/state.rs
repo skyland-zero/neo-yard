@@ -189,6 +189,12 @@ pub struct AppState {
     pub terminal_reset_seq: Signal<u64>,
     /// Bumped when the terminal view should take keyboard focus (compose closed).
     pub terminal_focus_seq: Signal<u64>,
+    /// Bumped when the terminal's hidden input should be emptied without
+    /// sending its text (after accepting a slash-command suggestion).
+    pub terminal_clear_input_seq: Signal<u64>,
+    /// Shadow copy of the current terminal input line (for inline slash
+    /// command suggestions). Reset on Enter / session changes.
+    pub terminal_line_draft: Signal<String>,
     /// Secondary compose sheet for long terminal replies.
     pub terminal_compose_open: Signal<bool>,
     /// Per-session terminal compose drafts keyed by session id.
@@ -246,6 +252,8 @@ pub struct AppState {
     /// Last transcript-match retry time per session (throttles re-matching
     /// while a new session's `.jsonl` file is not created yet).
     pub live_match_retry: Rc<RefCell<HashMap<String, Instant>>>,
+    /// Consecutive transcript-match retries per session (exponential backoff).
+    pub live_match_attempts: Rc<RefCell<HashMap<String, u32>>>,
     /// Consecutive transcript tail read failures per session. Transient
     /// failures keep the last good transcript instead of flashing an error.
     pub transcript_read_failures: Rc<RefCell<HashMap<String, u32>>>,
@@ -454,6 +462,44 @@ impl BracketedPasteTracker {
     }
 }
 
+/// Update the shadow terminal input line from user-typed bytes so inline
+/// slash-command suggestions can track `/prefix` without touching the VT
+/// emulator. Escape sequences invalidate the line (cursor movement, arrows,
+/// bracketed paste), as do Enter and control keys.
+fn advance_terminal_line_draft(draft: &mut String, input: &str) {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                match chars.next() {
+                    Some('[') => {
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some('O') => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+                draft.clear();
+            }
+            '\r' | '\n' | '\x03' | '\x15' => draft.clear(),
+            '\x7f' | '\x08' => {
+                draft.pop();
+            }
+            c if c.is_control() => {}
+            c => {
+                if draft.chars().count() < 256 {
+                    draft.push(c);
+                }
+            }
+        }
+    }
+}
+
 /// Apply pending Ctrl/Alt latches to raw terminal input bytes.
 ///
 /// ASCII control characters map the way a terminal expects (`Ctrl+C` → 0x03,
@@ -552,7 +598,6 @@ struct LiveRefreshRequest {
     agent_id: String,
     host_id: String,
     host_epoch: u64,
-    address: String,
     cwd: String,
     app_hint: Option<String>,
     pid_hint: Option<u32>,
@@ -563,7 +608,6 @@ struct LiveRefreshRequest {
     /// Transcript paths already owned by other live sessions on the same host.
     claimed_paths: HashSet<String>,
     allow_match: bool,
-    read_terminal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -888,23 +932,14 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
         terminal_err: None,
     };
 
-    // In Terminal mode read terminal text first (takes ~6ms via `hc connect`)
-    // so the Terminal view never stalls behind `yard-agent` transcript
-    // matching. Chat mode skips this round-trip on first open: it only falls
-    // back to terminal text when transcript matching/tailing fails.
-    if request.read_terminal {
-        match core.hc_client_for(Some(&request.host_id)) {
-            Ok(client) => match client.read_text(&request.address) {
-                Ok(text) => result.terminal_text = Some(text),
-                Err(err) => result.terminal_err = Some(err),
-            },
-            Err(err) => result.terminal_err = Some(err),
-        }
-    }
-
     let try_tail = |path: &str, cursor: Option<&TranscriptCursor>| {
         core.transcript_tail(Some(&request.host_id), path, cursor, Some(200))
     };
+    let hint_norm = normalize_agent_hint(request.app_hint.as_deref());
+    let is_shell = matches!(
+        hint_norm.as_str(),
+        "bash" | "sh" | "zsh" | "fish" | "pwsh" | "pwsh.exe" | "powershell" | "cmd" | "cmd.exe"
+    );
 
     let existing_path = request
         .transcript_path
@@ -919,7 +954,11 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
         || (request.allow_match && request.transcript_started_ms.is_none());
     let mut chosen_path: Option<String> = existing_path.clone();
     let mut chosen_started_ms = request.transcript_started_ms;
-    if need_match {
+    if need_match && is_shell {
+        if existing_path.is_none() {
+            result.transcript_failure = Some(TranscriptFailure::NoMatch);
+        }
+    } else if need_match {
         match core.transcript_match(
             Some(&request.host_id),
             &request.cwd,
@@ -1019,18 +1058,6 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
         }
     }
 
-    if result.terminal_text.is_none()
-        && result.terminal_err.is_none()
-        && result.tail.is_none()
-    {
-        match core.hc_client_for(Some(&request.host_id)) {
-            Ok(client) => match client.read_text(&request.address) {
-                Ok(text) => result.terminal_text = Some(text),
-                Err(err) => result.terminal_err = Some(err),
-            },
-            Err(err) => result.terminal_err = Some(err),
-        }
-    }
     result
 }
 
@@ -1177,8 +1204,15 @@ impl AppState {
 
         let active_agent = computed(move || {
             let id = active_agent_id.get();
-            let list = agents.get();
-            list.iter().find(|a| a.id == id).cloned()
+            agents.with(|list| {
+                list.iter().find(|a| a.id == id).map(|a| {
+                    if a.is_live {
+                        a.runtime_clone()
+                    } else {
+                        a.clone()
+                    }
+                })
+            })
         });
         let changed_files: Signal<Vec<ChangedFile>> = signal(Vec::new());
         let active_diff_file_id = signal(String::new());
@@ -1270,6 +1304,8 @@ impl AppState {
             terminal_feed_seq: signal(0),
             terminal_reset_seq: signal(0),
             terminal_focus_seq: signal(0),
+            terminal_clear_input_seq: signal(0),
+            terminal_line_draft: signal(String::new()),
             terminal_compose_open: signal(false),
             terminal_compose_drafts: signal(HashMap::new()),
             terminal_session: Rc::new(RefCell::new(None)),
@@ -1302,6 +1338,7 @@ impl AppState {
             transcript_watch_supported: Rc::new(RefCell::new(HashMap::new())),
             transcript_watch_retry_at: Rc::new(RefCell::new(None)),
             live_match_retry: Rc::new(RefCell::new(HashMap::new())),
+            live_match_attempts: Rc::new(RefCell::new(HashMap::new())),
             transcript_read_failures: Rc::new(RefCell::new(HashMap::new())),
             model_list_gen: Rc::new(Cell::new(0)),
             chat_anim_agent: Rc::new(RefCell::new(String::new())),
@@ -1490,6 +1527,12 @@ impl AppState {
             .borrow_mut()
             .retain(|id| !removed_set.contains(id));
         self.transcript_read_failures
+            .borrow_mut()
+            .retain(|id, _| !removed_set.contains(id));
+        self.live_match_retry
+            .borrow_mut()
+            .retain(|id, _| !removed_set.contains(id));
+        self.live_match_attempts
             .borrow_mut()
             .retain(|id, _| !removed_set.contains(id));
         if let Some(dir) = self.data_dir.clone() {
@@ -2076,16 +2119,50 @@ impl AppState {
         if !self.epoch_is_current(&result.host_id, result.host_epoch) {
             return;
         }
-        let Some(original) = self
-            .agents
-            .with_untracked(|list| list.iter().find(|a| a.id == result.agent_id).cloned())
-        else {
+        let Some(meta) = self.agents.with_untracked(|list| {
+            list.iter()
+                .find(|a| a.id == result.agent_id)
+                .map(AgentSession::runtime_clone)
+        }) else {
             return;
         };
-        if !original.is_live {
+        if !meta.is_live {
             return;
         }
-        let mut agent = original;
+        let incoming_path = result
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let transcript_conflict = incoming_path.is_some_and(|path| {
+            self.agents.with_untracked(|list| {
+                list.iter().any(|other| {
+                    other.id != result.agent_id
+                        && other.is_live
+                        && other.machine_id.as_deref() == Some(result.host_id.as_str())
+                        && other.transcript_path.as_deref().map(str::trim) == Some(path)
+                })
+            })
+        });
+        // Only clone the full session (chat/terminal history) when this
+        // refresh can actually mutate transcript content or terminal lines.
+        // Idle polls with empty tails stay metadata-only.
+        let full_clone_needed = transcript_conflict
+            || incoming_path.is_some_and(|path| meta.transcript_path.as_deref() != Some(path))
+            || result
+                .tail
+                .as_ref()
+                .is_some_and(|tail| !tail.items.is_empty() || tail.truncated_reset)
+            || result.terminal_text.is_some()
+            || result.terminal_err.is_some();
+        let preserve_content = !full_clone_needed;
+        let mut agent = if full_clone_needed {
+            self.agents
+                .with_untracked(|list| list.iter().find(|a| a.id == result.agent_id).cloned())
+                .unwrap_or(meta)
+        } else {
+            meta
+        };
         let host_id = result.host_id.clone();
         let mut changed = false;
         let mut chat_changed = false;
@@ -2099,22 +2176,6 @@ impl AppState {
         let old_context_usage = agent.context_usage.clone();
         let mut transcript_binding_changed = false;
 
-        let mut transcript_conflict = false;
-        if let Some(path) = result
-            .transcript_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-        {
-            transcript_conflict = self.agents.with_untracked(|list| {
-                list.iter().any(|other| {
-                    other.id != result.agent_id
-                        && other.is_live
-                        && other.machine_id.as_deref() == Some(result.host_id.as_str())
-                        && other.transcript_path.as_deref().map(str::trim) == Some(path)
-                })
-            });
-        }
         if transcript_conflict {
             // Another live session already owns this transcript. Never share
             // one conversation across two sessions: drop the duplicate binding
@@ -2211,6 +2272,7 @@ impl AppState {
 
         if !transcript_conflict && result.tail.is_some() {
             self.reset_transcript_read_failures(&result.agent_id);
+            self.live_match_attempts.borrow_mut().remove(&result.agent_id);
         }
         if !transcript_conflict && let Some(failure) = &result.transcript_failure {
             let watch_active = self.transcript_watch_handle.borrow().is_some()
@@ -2318,9 +2380,21 @@ impl AppState {
                 || agent.context_usage != old_context_usage;
             let id = agent.id.clone();
             let id_for_update = id.clone();
+            debug_assert!(
+                !preserve_content || (!chat_changed && !terminal_changed),
+                "metadata-only refresh must not mutate chat/terminal"
+            );
             self.agents.update(|list| {
                 if let Some(slot) = list.iter_mut().find(|a| a.id == id_for_update) {
-                    *slot = agent;
+                    if preserve_content {
+                        let chat = std::mem::take(&mut slot.chat);
+                        let terminal = std::mem::take(&mut slot.terminal);
+                        *slot = agent;
+                        slot.chat = chat;
+                        slot.terminal = terminal;
+                    } else {
+                        *slot = agent;
+                    }
                 }
             });
             if metadata_changed {
@@ -2353,11 +2427,15 @@ impl AppState {
     pub fn refresh_live_agent(&self, agent_id: &str, allow_match: bool) {
         let Some(agent) = self
             .agents
-            .with_untracked(|list| list.iter().find(|a| a.id == agent_id).cloned())
+            .with_untracked(|list| {
+                list.iter()
+                    .find(|a| a.id == agent_id)
+                    .map(AgentSession::runtime_clone)
+            })
         else {
             return;
         };
-        let Some((host_id, address)) = live_target(&agent) else {
+        let Some((host_id, _address)) = live_target(&agent) else {
             return;
         };
         // While a host is offline/connecting the session is shown from cache
@@ -2382,17 +2460,30 @@ impl AppState {
             return;
         }
         // A new agent session may not have written its `.jsonl` file when the
-        // first match runs. Retry matching occasionally (and on the next poll
-        // after a failure) so a newly created session picks up its transcript.
+        // first match runs. Retry matching with exponential backoff so a
+        // shell/session without a transcript never scans remote dirs hot.
         let mut allow_match = allow_match;
+        if allow_match {
+            self.live_match_attempts.borrow_mut().remove(agent_id);
+        }
         if !allow_match && agent.transcript_path.is_none() && agent.transcript_checked {
             let now = Instant::now();
+            let attempt = self
+                .live_match_attempts
+                .borrow()
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0);
+            let delay_secs = (4u64 << attempt.min(4)).min(60);
             let mut retries = self.live_match_retry.borrow_mut();
             let due = retries
                 .get(agent_id)
-                .is_none_or(|last| now.duration_since(*last) >= Duration::from_secs(4));
+                .is_none_or(|last| now.duration_since(*last) >= Duration::from_secs(delay_secs));
             if due {
                 retries.insert(agent_id.to_owned(), now);
+                self.live_match_attempts
+                    .borrow_mut()
+                    .insert(agent_id.to_owned(), attempt.saturating_add(1));
                 allow_match = true;
             }
         }
@@ -2418,7 +2509,6 @@ impl AppState {
             agent_id: agent_id.to_owned(),
             host_id,
             host_epoch,
-            address,
             cwd: agent.cwd.clone(),
             app_hint: agent.app_hint.clone(),
             pid_hint: agent.pid_hint,
@@ -2428,9 +2518,6 @@ impl AppState {
             transcript_started_ms: agent.transcript_started_ms,
             claimed_paths,
             allow_match,
-            // Terminal mode is driven by the live attach stream; the
-            // `terminal.read` snapshot is only a Chat transcript fallback.
-            read_terminal: false,
         };
         let apply_id = agent_id.to_owned();
         if !self.runtime_available {
@@ -2499,12 +2586,11 @@ impl AppState {
         {
             return;
         }
-        let Some(agent) = self
-            .agents
-            .get_untracked()
-            .into_iter()
-            .find(|a| a.id == agent_id)
-        else {
+        let Some(agent) = self.agents.with_untracked(|list| {
+            list.iter()
+                .find(|a| a.id == agent_id)
+                .map(AgentSession::runtime_clone)
+        }) else {
             return;
         };
         if !agent.is_live || agent.stale {
@@ -2704,15 +2790,25 @@ impl AppState {
                 // a slow safety reconciliation. Otherwise use adaptive polling
                 // (fast while Working in Chat, relaxed when idle).
                 let watch_active = st.transcript_watch_handle.borrow().is_some();
+                let (working, has_transcript) = st.agents.with_untracked(|list| {
+                    list.iter()
+                        .find(|a| a.id == id)
+                        .map(|a| (a.status == AgentStatus::Working, a.transcript_path.is_some()))
+                        .unwrap_or((false, false))
+                });
                 let delay_ms = if watch_active {
                     8000
                 } else if st.panel_mode.get_untracked() == PanelMode::Chat {
-                    let working = st
-                        .agents
-                        .get_untracked()
-                        .iter()
-                        .any(|a| a.id == id && a.status == AgentStatus::Working);
-                    if working { 250 } else { 1200 }
+                    // Poll fast only when there is a transcript to tail; a
+                    // session waiting for its first match backs off instead
+                    // of hammering remote RPCs every 250ms.
+                    if working && has_transcript {
+                        250
+                    } else if working {
+                        1200
+                    } else {
+                        1500
+                    }
                 } else {
                     1200
                 };
@@ -2728,9 +2824,7 @@ impl AppState {
                 }
                 let still_live = st
                     .agents
-                    .get_untracked()
-                    .iter()
-                    .any(|a| a.id == id && a.is_live);
+                    .with_untracked(|list| list.iter().any(|a| a.id == id && a.is_live));
                 if !still_live {
                     break;
                 }
@@ -2829,6 +2923,7 @@ impl AppState {
         }
         self.close_terminal_session();
         self.stop_transcript_watch();
+        self.clear_terminal_line_draft();
         self.terminal_compose_open.set(false);
         self.detail_drawer_open.set(false);
         self.detail_drawer_item.set(None);
@@ -2939,6 +3034,7 @@ impl AppState {
     /// Detach the current terminal stream and reset terminal UI state. Safe to
     /// call when no attachment exists; invalidates in-flight attaches.
     pub fn close_terminal_session(&self) {
+        self.clear_terminal_line_draft();
         self.terminal_attach_gen
             .set(self.terminal_attach_gen.get().wrapping_add(1));
         self.terminal_feed_gen
@@ -3289,10 +3385,11 @@ impl AppState {
                 {
                     break;
                 }
-                if session.pending_len() > 0 {
+                let (pending, state) = session.poll_snapshot();
+                if pending > 0 {
                     st.terminal_feed_seq.update(|n| *n = n.wrapping_add(1));
                 }
-                match session.state() {
+                match state {
                     TerminalStreamState::Open => {}
                     TerminalStreamState::Closed { reason } => {
                         st.terminal_status.set(TerminalStatus::Ended(reason));
@@ -3387,13 +3484,63 @@ impl AppState {
         let ctrl = self.ctrl_latched.get_untracked();
         let alt = self.alt_latched.get_untracked();
         if !ctrl && !alt {
+            self.track_terminal_input(data);
             session.write(data);
             return;
         }
         self.ctrl_latched.set(false);
         self.alt_latched.set(false);
+        self.clear_terminal_line_draft();
         let bytes = apply_terminal_latches(data, ctrl, alt);
         session.write(&bytes);
+    }
+
+    fn track_terminal_input(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(data);
+        let mut draft = self.terminal_line_draft.get_untracked();
+        advance_terminal_line_draft(&mut draft, &text);
+        if self.terminal_line_draft.get_untracked() != draft {
+            self.terminal_line_draft.set(draft);
+        }
+    }
+
+    pub fn clear_terminal_line_draft(&self) {
+        if !self.terminal_line_draft.get_untracked().is_empty() {
+            self.terminal_line_draft.set(String::new());
+        }
+    }
+
+    /// Accept an inline slash-command suggestion in Terminal mode: replace the
+    /// tracked `/prefix` (if committed) with the full command, clear the
+    /// hidden terminal input so its composition state matches, and keep focus.
+    pub fn apply_terminal_suggestion(&self, command: &str, accepts_arg: bool) {
+        let command = command.trim();
+        if !command.starts_with('/') || command.chars().any(char::is_control) {
+            return;
+        }
+        let Some(session) = self.terminal_session.borrow().clone() else {
+            self.show_toast("终端尚未连接");
+            return;
+        };
+        let draft = self.terminal_line_draft.get_untracked();
+        let replace = draft.trim_start().starts_with('/')
+            && !draft.chars().any(char::is_whitespace);
+        let mut bytes = Vec::new();
+        if replace {
+            bytes.extend(std::iter::repeat_n(0x7f_u8, draft.chars().count()));
+        }
+        bytes.extend_from_slice(command.as_bytes());
+        if accepts_arg {
+            bytes.push(b' ');
+        }
+        session.write(&bytes);
+        self.terminal_line_draft.set(String::new());
+        self.terminal_clear_input_seq
+            .update(|n| *n = n.wrapping_add(1));
+        self.terminal_focus_seq.update(|n| *n = n.wrapping_add(1));
     }
 
     /// Feed emulator-generated query replies (DA/DSR/color queries) directly
@@ -3439,6 +3586,7 @@ impl AppState {
         if text.is_empty() {
             return;
         }
+        self.clear_terminal_line_draft();
         let Some(session) = self.terminal_session.borrow().clone() else {
             self.show_toast("终端尚未连接");
             return;
@@ -3506,6 +3654,7 @@ impl AppState {
         };
         self.terminal_compose_open.set(false);
         self.clear_terminal_compose_draft_for(&target_id);
+        self.clear_terminal_line_draft();
         self.terminal_focus_seq
             .update(|n| *n = n.wrapping_add(1));
         self.run_background(work, move |st, result| {
@@ -4603,9 +4752,11 @@ impl AppState {
         if key == "粘贴" {
             self.ctrl_latched.set(false);
             self.alt_latched.set(false);
+            self.clear_terminal_line_draft();
             self.paste_into_terminal();
             return;
         }
+        self.clear_terminal_line_draft();
         let Some(target) = self.active_agent.get_untracked() else {
             return;
         };
@@ -7015,6 +7166,91 @@ mod tests {
             s.open_agent("a2", PanelMode::Chat);
             assert_eq!(s.active_compose_draft_now(), "draft for a2");
             assert_eq!(s.active_terminal_compose_draft_now(), "term a2");
+        });
+    }
+
+    #[test]
+    fn terminal_line_draft_tracks_slash_commands_and_controls() {
+        let mut draft = String::new();
+        advance_terminal_line_draft(&mut draft, "/com");
+        assert_eq!(draft, "/com");
+        advance_terminal_line_draft(&mut draft, "\x7f");
+        assert_eq!(draft, "/co");
+        advance_terminal_line_draft(&mut draft, "m");
+        assert_eq!(draft, "/com");
+        advance_terminal_line_draft(&mut draft, "\r");
+        assert!(draft.is_empty());
+        advance_terminal_line_draft(&mut draft, "/compact");
+        // Cursor movement invalidates the shadow line.
+        advance_terminal_line_draft(&mut draft, "\x1b[A");
+        assert!(draft.is_empty());
+        advance_terminal_line_draft(&mut draft, "abc");
+        advance_terminal_line_draft(&mut draft, "\x03");
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn runtime_clone_drops_transcripts_but_keeps_live_metadata() {
+        with_state(|s| {
+            let mut agent = s.agents.get_untracked().into_iter().next().unwrap();
+            agent.is_live = true;
+            agent.cache_hydrated = true;
+            agent.transcript_status = TranscriptStatus::Found;
+            agent.transcript_path = Some("/tmp/s.jsonl".into());
+            agent.transcript_started_ms = Some(123);
+            let light = agent.runtime_clone();
+            assert_eq!(light.id, agent.id);
+            assert_eq!(light.status, agent.status);
+            assert_eq!(light.transcript_status, TranscriptStatus::Found);
+            assert_eq!(light.transcript_path.as_deref(), Some("/tmp/s.jsonl"));
+            assert_eq!(light.transcript_started_ms, Some(123));
+            assert!(light.cache_hydrated);
+            assert!(light.chat.is_empty());
+            assert!(light.terminal.is_empty());
+        });
+    }
+
+    #[test]
+    fn metadata_only_refresh_preserves_chat_and_terminal_history() {
+        with_state(|s| {
+            s.motion_mode.set(MotionMode::Off);
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.agents.update(|list| {
+                for a in list.iter_mut() {
+                    if a.id == agent_id {
+                        a.terminal = vec![TermLine {
+                            text: "kept terminal".into(),
+                            tone: TermTone::Muted,
+                        }];
+                        a.transcript_started_ms = Some(1_000);
+                    }
+                }
+            });
+            // Empty incremental tail: metadata-only path must not wipe history.
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: 0,
+                transcript_path: Some("/tmp/s.jsonl".into()),
+                transcript_started_ms: Some(1_000),
+                tail: Some(TranscriptTailResult {
+                    items: Vec::new(),
+                    cursor: TranscriptCursor::new("/tmp/s.jsonl"),
+                    truncated_reset: false,
+                    source: yard_core::TranscriptSource::Claude,
+                    context_usage: None,
+                }),
+                transcript_failure: None,
+                terminal_text: None,
+                terminal_err: None,
+            });
+            let agent = s.agents.get_untracked().into_iter().next().unwrap();
+            assert_eq!(agent.chat.len(), 1);
+            assert_eq!(agent.chat[0].id(), "a1");
+            assert_eq!(agent.terminal.len(), 1);
+            assert_eq!(agent.terminal[0].text, "kept terminal");
         });
     }
 

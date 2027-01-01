@@ -35,11 +35,10 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let machine_label = machine_name.clone();
     let updated_at = a.updated_at.clone();
     let stale = a.stale;
-    let display = {
-        let machines = state.machines.get();
-        let machine = crate::session_status::machine_for_agent(&machines, a);
+    let display = state.machines.with(|machines| {
+        let machine = crate::session_status::machine_for_agent(machines, a);
         crate::session_status::resolve_summary(a, machine)
-    };
+    });
     let is_working = matches!(display, SessionDisplayState::Working);
     let is_offline = matches!(
         display,
@@ -241,16 +240,16 @@ fn section_group(
         .iter()
         .map(|a| agent_card(state, a, compact))
         .collect();
-    let working_live = title == "工作中" && {
-        let machines = state.machines.get();
-        items.iter().any(|a| {
-            let machine = crate::session_status::machine_for_agent(&machines, a);
-            matches!(
-                crate::session_status::resolve_summary(a, machine),
-                SessionDisplayState::Working
-            )
-        })
-    };
+    let working_live = title == "工作中"
+        && state.machines.with(|machines| {
+            items.iter().any(|a| {
+                let machine = crate::session_status::machine_for_agent(machines, a);
+                matches!(
+                    crate::session_status::resolve_summary(a, machine),
+                    SessionDisplayState::Working
+                )
+            })
+        });
     let marker: AnyElement = if working_live {
         status_indicator(
             state,
@@ -295,10 +294,21 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
     let items = dynamic({
         let st = state.clone();
         move || {
+            let tab = st.active_tab.get();
+            let visible = if compact {
+                !matches!(tab, MobileTab::Code | MobileTab::Machines)
+            } else {
+                tab == MobileTab::Inbox
+            };
+            if !visible {
+                return view();
+            }
             let p = st.palette.get();
             let f = st.inbox_filter.get();
-            let list = st.agents.get();
-            let _machines = st.machines.get();
+            // Cards only need metadata; cloning full chat/terminal histories
+            // for every session on each agents update is very expensive.
+            let list: Vec<AgentSession> =
+                st.agents.with(|all| all.iter().map(AgentSession::metadata_clone).collect());
             let filtered: Vec<AgentSession> = match f {
                 InboxFilter::Blocked => list
                     .into_iter()
@@ -489,8 +499,8 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
             }
 
             if children.is_empty() {
-                let has_machines = !st.machines.get().is_empty();
-                let has_any_agents = !st.agents.get().is_empty();
+                let has_machines = st.machines.with(|m| !m.is_empty());
+                let has_any_agents = st.agents.with(|a| !a.is_empty());
                 let st_t = st.clone();
                 let st_d = st.clone();
                 let (title, desc, cta_label, cta_action): (&str, &str, &str, Box<dyn Fn()>) =

@@ -495,6 +495,22 @@ pub fn match_candidates(
     pid_hint: Option<u32>,
     start_ts_ms: Option<u64>,
 ) -> Vec<TranscriptCandidate> {
+    let hint_norm = app_hint.map(normalize_hint).unwrap_or_default();
+    // Shells have no agent transcript: skip all filesystem/SQLite scanning.
+    let is_shell = matches!(
+        hint_norm.as_str(),
+        "bash" | "sh" | "zsh" | "fish" | "pwsh" | "pwsh.exe" | "powershell" | "cmd" | "cmd.exe"
+    );
+    if is_shell {
+        return Vec::new();
+    }
+    let known_hint = matches!(
+        hint_norm.as_str(),
+        "claude" | "codex" | "pi" | "opencode" | "antigravity"
+    );
+    let want_all = hint_norm.is_empty() || !known_hint;
+    let want_claude = want_all || hint_norm == "claude";
+    let want_codex = want_all || hint_norm == "codex";
     let home = env_home();
     let claude_base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
@@ -532,8 +548,8 @@ pub fn match_candidates(
         .collect();
 
     let mut out = match_candidates_from(
-        claude_projects.as_deref(),
-        codex_sessions.as_deref(),
+        if want_claude { claude_projects.as_deref() } else { None },
+        if want_codex { codex_sessions.as_deref() } else { None },
         cwd,
         app_hint,
         pid_hint,
@@ -544,31 +560,18 @@ pub fn match_candidates(
         extra.insert(item.path.clone(), item);
     }
 
-    let hint_norm = app_hint.map(normalize_hint).unwrap_or_default();
-    let want_all = hint_norm.is_empty()
-        || !matches!(
-            hint_norm.as_str(),
-            "claude" | "codex" | "pi" | "opencode" | "antigravity"
-        );
-    // Avoid returning unrelated candidates for known non-agent shells.
-    let is_shell = matches!(
-        hint_norm.as_str(),
-        "bash" | "sh" | "zsh" | "fish" | "pwsh" | "pwsh.exe" | "powershell" | "cmd" | "cmd.exe"
-    );
-    if !is_shell {
-        if (want_all || hint_norm == "pi")
-            && let Some(dir) = pi_sessions.as_deref()
-        {
-            collect_pi_candidates(dir, cwd, app_hint, start_ts_ms, &mut extra);
-        }
-        if (want_all || hint_norm == "antigravity") && !agy_roots.is_empty() {
-            collect_agy_candidates(&agy_roots, app_hint, start_ts_ms, &mut extra);
-        }
-        if (want_all || hint_norm == "opencode")
-            && let Some(db) = opencode_db.as_deref()
-        {
-            collect_opencode_candidates(db, cwd, app_hint, pid_hint, start_ts_ms, &mut extra);
-        }
+    if (want_all || hint_norm == "pi")
+        && let Some(dir) = pi_sessions.as_deref()
+    {
+        collect_pi_candidates(dir, cwd, app_hint, start_ts_ms, &mut extra);
+    }
+    if (want_all || hint_norm == "antigravity") && !agy_roots.is_empty() {
+        collect_agy_candidates(&agy_roots, app_hint, start_ts_ms, &mut extra);
+    }
+    if (want_all || hint_norm == "opencode")
+        && let Some(db) = opencode_db.as_deref()
+    {
+        collect_opencode_candidates(db, cwd, app_hint, pid_hint, start_ts_ms, &mut extra);
     }
 
     out = extra.into_values().collect();
@@ -637,10 +640,10 @@ fn transcript_session_start_ms(path: &Path, source: TranscriptSource) -> Option<
         return None;
     }
     let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take(SNIFF_BYTES));
+    let mut reader = BufReader::new(file.take(MAX_FIRST_LINE_BYTES));
     let mut line = String::new();
     let mut checked = 0usize;
-    while checked < 32 {
+    while checked < 4 {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
@@ -673,7 +676,10 @@ fn transcript_session_start_ms(path: &Path, source: TranscriptSource) -> Option<
 }
 
 fn fill_candidate_session_starts(candidates: &mut [TranscriptCandidate]) {
-    for candidate in candidates {
+    // Candidates are score-sorted; the top entries are all the mobile picker
+    // can realistically bind, so avoid probing every file on the host.
+    const MAX_START_PROBES: usize = 32;
+    for candidate in candidates.iter_mut().take(MAX_START_PROBES) {
         if candidate.session_start_ms.is_some()
             || candidate.path.starts_with(OPENCODE_DB_PREFIX)
         {
@@ -4612,6 +4618,17 @@ mod tests {
         assert_eq!(candidates[1].source, TranscriptSource::Codex);
         assert!(candidates[1].reason.contains("session cwd matches"));
         assert!(candidates[1].reason.contains("app hint differs"));
+    }
+
+    #[test]
+    fn match_candidates_skips_known_shell_hints() {
+        for hint in ["bash", "zsh", "fish", "pwsh", "powershell", "cmd"] {
+            let candidates = match_candidates("/home/u/repo", Some(hint), None, None);
+            assert!(
+                candidates.is_empty(),
+                "shell hint {hint} must not scan transcript dirs"
+            );
+        }
     }
 
     #[test]

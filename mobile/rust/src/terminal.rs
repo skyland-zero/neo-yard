@@ -112,6 +112,14 @@ impl MobileTerminalSession {
             .len()
     }
 
+    /// One-lock snapshot of unread byte count and stream state for the feed
+    /// pump (avoids locking the shared state twice per frame).
+    pub fn poll_snapshot(&self) -> (usize, TerminalStreamState) {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        (guard.pending.len(), guard.state.clone())
+    }
+
     fn mark_lost(&self) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
