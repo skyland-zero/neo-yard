@@ -166,7 +166,7 @@ fn legacy_transcript(state: &AppState, agent: &AgentSession) -> View {
         .absolute()
         .inset_0()
         .gap(px(2.0))
-        .px(px(0.0))
+        .px(px(4.0))
         .pt(px(86.0))
         .pb(px(4.0))
         .style_with(move |s| s.bg(st_bg.palette.get().island))
@@ -503,6 +503,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .flex_col()
+                .px(px(if embedded { 4.0 } else { 6.0 }))
                 .pt(px(top_inset))
                 .child(term_el),
         )

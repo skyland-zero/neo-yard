@@ -1851,6 +1851,7 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
+        .px(px(12.0))
         .child(rows)
         .into_element()
 }

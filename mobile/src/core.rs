@@ -543,6 +543,11 @@ fn map_tool_status(status: yard_core::ToolStatus) -> ToolStatus {
     }
 }
 
+fn looks_like_raw_json_payload(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('{') || trimmed.starts_with('[')
+}
+
 /// Convert a normalized `yard_core::ChatItem` into a UI `ChatItem`.
 pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
     let id = if item.id.trim().is_empty() {
@@ -591,7 +596,7 @@ pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
             // the Output tab when a structured diff or output already exists).
             let output = match (output_preview, input_preview, diff.as_ref()) {
                 (Some(out), _, _) => Some(out),
-                (None, Some(input), None) => Some(input),
+                (None, Some(input), None) if !looks_like_raw_json_payload(&input) => Some(input),
                 (None, _, _) => None,
             };
             ChatItem::Tool {

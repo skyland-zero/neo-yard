@@ -21,7 +21,7 @@ use crate::models::{
     AgentSession, ChatItem, Machine, TermLine, TranscriptStatus, sort_agent_sessions,
 };
 
-pub const CACHE_VERSION: u32 = 2;
+pub const CACHE_VERSION: u32 = 3;
 pub const MAX_CACHED_CHAT_ITEMS: usize = 200;
 pub const MAX_CACHED_TERMINAL_LINES: usize = 400;
 pub const MAX_CACHED_SESSIONS: usize = 120;
