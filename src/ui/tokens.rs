@@ -253,6 +253,11 @@ pub const AGENT_RIPPLE_MS: f32 = 1100.0;
 pub const AGENT_TURBO_OUTER_MS: f32 = 650.0;
 pub const AGENT_TURBO_INNER_MS: f32 = 950.0;
 pub const AGENT_SCAN_MS: f32 = 620.0;
+pub const AGENT_SOLAR_INNER_MS: f32 = 650.0;
+pub const AGENT_SOLAR_OUTER_MS: f32 = 1050.0;
+pub const AGENT_SOLAR_MOON_MS: f32 = 420.0;
+pub const AGENT_SOLAR_SUN_MS: f32 = 1100.0;
+pub const AGENT_SOLAR_HALO_MS: f32 = 1400.0;
 
 /// Wheel scroll distance per reported line (100 px per 3-line notch on Windows,
 /// matching Chromium's `kScrollbarPixelsPerLine` and Argus's scroll feel).

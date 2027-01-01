@@ -172,6 +172,10 @@ pub fn App() -> impl IntoElement {
     // Must run before any child process is spawned (`herdr-core`, terminals, probes):
     // a long-running `explorer.exe` hands us a stale `PATH` that hides newly installed CLIs.
     crate::native::env_refresh::refresh_path_from_registry();
+    // Stage the bundled companion agent into the canonical path the mobile
+    // app probes (`%LOCALAPPDATA%\neo-yard\yard-agent.exe` / POSIX path), so
+    // installing or updating Yard keeps phone connections ready.
+    let _ = crate::native::deploy::ensure_local_yard_agent();
     let state = AppState::new();
     crate::state::file_drag::init_file_drag();
     crate::native::ext_bridge::install_state(state);

@@ -130,10 +130,11 @@ pub enum AgentAnim {
     Ripple,
     Turbo,
     Scan,
+    Solar,
 }
 
 impl AgentAnim {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Arc,
         Self::Orbit,
         Self::Halo,
@@ -143,6 +144,7 @@ impl AgentAnim {
         Self::Ripple,
         Self::Turbo,
         Self::Scan,
+        Self::Solar,
         Self::Dots,
         Self::Pulse,
     ];
@@ -158,6 +160,7 @@ impl AgentAnim {
             Self::Ripple => "涟漪",
             Self::Turbo => "涡轮",
             Self::Scan => "扫描",
+            Self::Solar => "太阳系",
             Self::Dots => "三点",
             Self::Pulse => "呼吸",
         }

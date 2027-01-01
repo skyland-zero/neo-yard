@@ -159,9 +159,101 @@ pub fn find_agent_binary(spec: RemoteAgentSpec) -> Option<std::path::PathBuf> {
                 );
             }
         }
+        candidates.push(cwd.join("agents").join(bundled_name));
         candidates.push(cwd.join("assets").join("agents").join(bundled_name));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Copy a bundled agent binary into `dest` atomically (preserving +x on POSIX).
+fn stage_agent_file(bundled: &std::path::Path, dest: &std::path::Path) -> Result<bool, String> {
+    let bytes = std::fs::read(bundled)
+        .map_err(|e| format!("read `{}` failed: {e}", bundled.display()))?;
+    if let Ok(existing) = std::fs::read(dest)
+        && existing == bytes
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create `{}` failed: {e}", parent.display()))?;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("yard-agent");
+    let tmp = dest.with_file_name(format!("{file_name}.{}-{stamp}.new", std::process::id()));
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("chmod `{}` failed: {err}", tmp.display()));
+        }
+    }
+    if let Err(first) = std::fs::rename(&tmp, dest) {
+        // A running yard-agent on Windows can briefly block replacement; try
+        // removing the old file once, then surface the original error.
+        let _ = std::fs::remove_file(dest);
+        if let Err(second) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "replace `{}` failed: {first}; retry: {second}",
+                dest.display()
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Stage the bundled `yard-agent` for this OS into the canonical path the
+/// mobile app probes, so installing/updating Yard makes this machine ready for
+/// phone connections without manual deployment:
+/// - Windows: `%LOCALAPPDATA%\neo-yard\yard-agent.exe`
+/// - Linux: `~/.local/share/neo-yard/yard-agent`
+pub fn ensure_local_yard_agent() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let (spec, dest) = (
+        RemoteAgentSpec::WindowsX86_64,
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("neo-yard")
+            .join("yard-agent.exe"),
+    );
+    #[cfg(target_os = "linux")]
+    let (spec, dest) = (
+        RemoteAgentSpec::LinuxX86_64,
+        std::path::PathBuf::from(std::env::var_os("HOME")?)
+            .join(".local")
+            .join("share")
+            .join("neo-yard")
+            .join("yard-agent"),
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        return None;
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let bundled = find_agent_binary(spec)?;
+        match stage_agent_file(&bundled, &dest) {
+            Ok(changed) => {
+                if changed {
+                    log::info!("staged local yard-agent: {}", dest.display());
+                }
+                Some(dest.to_string_lossy().into_owned())
+            }
+            Err(err) => {
+                log::warn!("failed to stage local yard-agent: {err}");
+                dest.is_file().then(|| dest.to_string_lossy().into_owned())
+            }
+        }
+    }
 }
 
 pub fn detect_remote_spec(target: &str) -> Result<RemoteAgentSpec, String> {
@@ -888,4 +980,27 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    #[test]
+    fn stage_agent_file_copies_and_replaces_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "yard-agent-stage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bundled = dir.join("bundled.exe");
+        let dest = dir.join("nested").join("yard-agent.exe");
+        std::fs::write(&bundled, b"v1").expect("write bundled");
+        assert!(stage_agent_file(&bundled, &dest).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"v1");
+        assert!(!stage_agent_file(&bundled, &dest).unwrap());
+        std::fs::write(&bundled, b"v2").expect("write bundled v2");
+        assert!(stage_agent_file(&bundled, &dest).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"v2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

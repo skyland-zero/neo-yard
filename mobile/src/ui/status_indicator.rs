@@ -10,6 +10,8 @@
 //! Continuous animations only mount while motion is enabled, the app is active
 //! and the caller's `active()` visibility gate is true.
 
+use std::f32::consts::TAU;
+
 use nsh_core::prelude::*;
 
 use crate::models::{AgentAnim, AgentStatus, MotionMode, SessionDisplayState};
@@ -31,6 +33,11 @@ pub const RIPPLE_MS: f32 = 1100.0;
 pub const TURBO_OUTER_MS: f32 = 650.0;
 pub const TURBO_INNER_MS: f32 = 950.0;
 pub const SCAN_MS: f32 = 620.0;
+pub const SOLAR_INNER_MS: f32 = 650.0;
+pub const SOLAR_OUTER_MS: f32 = 1050.0;
+pub const SOLAR_MOON_MS: f32 = 420.0;
+pub const SOLAR_SUN_MS: f32 = 1100.0;
+pub const SOLAR_HALO_MS: f32 = 1400.0;
 pub const CARD_GLOW_MS: f32 = 1700.0;
 pub const SHIMMER_MS: f32 = 1400.0;
 pub const INDICATOR_FPS: f32 = 30.0;
@@ -77,6 +84,58 @@ fn arc_ring(cell: f32, stroke: f32, col: Hsla, mode: MotionMode, animate: bool) 
         );
     }
     ring
+}
+
+/// Build native elliptical-orbit keyframes for one solar-system planet.
+fn solar_orbit_values(
+    rx: f32,
+    ry: f32,
+    tilt_deg: f32,
+    direction: f32,
+    phase: f32,
+    dur_ms: f32,
+) -> (AnimatedValue, AnimatedValue, AnimatedValue, AnimatedValue) {
+    const SAMPLES: usize = 12;
+    let tilt = tilt_deg.to_radians();
+    let (sin_t, cos_t) = (tilt.sin(), tilt.cos());
+    let mut xs = Vec::with_capacity(SAMPLES + 1);
+    let mut ys = Vec::with_capacity(SAMPLES + 1);
+    let mut ss = Vec::with_capacity(SAMPLES + 1);
+    let mut os = Vec::with_capacity(SAMPLES + 1);
+    let (mut x0, mut y0, mut s0, mut o0) = (0.0, 0.0, 1.0, 1.0);
+    for i in 0..=SAMPLES {
+        let t = i as f32 / SAMPLES as f32;
+        let angle = phase + direction * t * TAU;
+        let ex = rx * angle.cos();
+        let ey = ry * angle.sin();
+        let x = ex * cos_t - ey * sin_t;
+        let y = ex * sin_t + ey * cos_t;
+        let depth = ((angle.sin() + 1.0) * 0.5).clamp(0.0, 1.0);
+        let scale = 0.78 + 0.37 * depth;
+        let opacity = 0.55 + 0.45 * depth;
+        if i == 0 {
+            x0 = x;
+            y0 = y;
+            s0 = scale;
+            o0 = opacity;
+        }
+        xs.push(Keyframe::at(t, x).ease(Easing::Linear));
+        ys.push(Keyframe::at(t, y).ease(Easing::Linear));
+        ss.push(Keyframe::at(t, scale).ease(Easing::Linear));
+        os.push(Keyframe::at(t, opacity).ease(Easing::Linear));
+    }
+    let timing = KeyframeTiming::new(dur_ms)
+        .infinite()
+        .frame_rate(INDICATOR_FPS);
+    let x_av = animated_value(x0);
+    let _ = x_av.keyframes(xs, timing);
+    let y_av = animated_value(y0);
+    let _ = y_av.keyframes(ys, timing);
+    let s_av = animated_value(s0);
+    let _ = s_av.keyframes(ss, timing);
+    let o_av = animated_value(o0);
+    let _ = o_av.keyframes(os, timing);
+    (x_av, y_av, s_av, o_av)
 }
 
 /// Agent status indicator (kept for callers that only have an `AgentStatus`).
@@ -513,6 +572,121 @@ pub fn display_indicator(
                         root.child(centered_overlay(ring))
                             .child(centered_overlay(core))
                             .into_element()
+                    }
+                    AgentAnim::Solar => {
+                        if !animate {
+                            return root.child(dot(size * 0.6, col, 1.0)).into_element();
+                        }
+                        let inner_rx = size * 0.48;
+                        let inner_ry = size * 0.24;
+                        let outer_rx = size * 0.70;
+                        let outer_ry = size * 0.34;
+                        let ring_stroke = (size * 0.10).max(0.75);
+                        let inner_d = (size * 0.22).max(1.5);
+                        let outer_d = (size * 0.18).max(1.3);
+                        let moon_d = (size * 0.11).max(1.0);
+                        let sun_d = (size * 0.42).max(2.0);
+                        let halo_d = (size * 0.60).max(2.5);
+                        let (ix, iy, is, io) = solar_orbit_values(
+                            inner_rx,
+                            inner_ry,
+                            -18.0,
+                            1.0,
+                            0.0,
+                            scaled_ms(mode, SOLAR_INNER_MS),
+                        );
+                        let (ox, oy, os, oo) = solar_orbit_values(
+                            outer_rx,
+                            outer_ry,
+                            -22.0,
+                            1.0,
+                            2.1,
+                            scaled_ms(mode, SOLAR_OUTER_MS),
+                        );
+                        let (mx, my, _, _) = solar_orbit_values(
+                            size * 0.26,
+                            size * 0.26,
+                            0.0,
+                            -1.0,
+                            0.0,
+                            scaled_ms(mode, SOLAR_MOON_MS),
+                        );
+                        let inner_planet = centered_overlay(
+                            dot(inner_d, col, 1.0)
+                                .bind_translate_x(&ix)
+                                .bind_translate_y(&iy)
+                                .bind_scale(&is)
+                                .bind_opacity(&io),
+                        );
+                        let outer_planet = centered_overlay(
+                            view()
+                                .w(px(outer_d))
+                                .h(px(outer_d))
+                                .relative()
+                                .pointer_events(PointerEvents::None)
+                                .bind_translate_x(&ox)
+                                .bind_translate_y(&oy)
+                                .bind_scale(&os)
+                                .bind_opacity(&oo)
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded_full()
+                                        .bg(col),
+                                )
+                                .child(centered_overlay(
+                                    dot(moon_d, col, 0.85)
+                                        .bind_translate_x(&mx)
+                                        .bind_translate_y(&my),
+                                )),
+                        );
+                        root.child(centered_overlay(
+                            view()
+                                .w(px(outer_rx * 2.0))
+                                .h(px(outer_ry * 2.0))
+                                .rounded_full()
+                                .border(px(ring_stroke))
+                                .border_color(with_alpha(col, 0.09))
+                                .rotate(deg(-22.0))
+                                .pointer_events(PointerEvents::None),
+                        ))
+                        .child(centered_overlay(
+                            view()
+                                .w(px(inner_rx * 2.0))
+                                .h(px(inner_ry * 2.0))
+                                .rounded_full()
+                                .border(px(ring_stroke))
+                                .border_color(with_alpha(col, 0.12))
+                                .rotate(deg(-18.0))
+                                .pointer_events(PointerEvents::None),
+                        ))
+                        .child(inner_planet)
+                        .child(outer_planet)
+                        .child(centered_overlay(
+                            view()
+                                .w(px(halo_d))
+                                .h(px(halo_d))
+                                .rounded_full()
+                                .bg(col)
+                                .opacity(0.28)
+                                .pointer_events(PointerEvents::None)
+                                .animation(
+                                    KeyframeAnimation::new(Keyframes::Ping)
+                                        .duration(scaled_ms(mode, SOLAR_HALO_MS))
+                                        .easing(PULSE_EASE)
+                                        .frame_rate(INDICATOR_FPS),
+                                ),
+                        ))
+                        .child(
+                            dot(sun_d, col, 1.0).animation(
+                                KeyframeAnimation::new(Keyframes::Pulse)
+                                    .duration(scaled_ms(mode, SOLAR_SUN_MS))
+                                    .easing(PULSE_EASE)
+                                    .frame_rate(INDICATOR_FPS),
+                            ),
+                        )
+                        .into_element()
                     }
                 }
             }

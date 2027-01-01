@@ -177,10 +177,12 @@ pub enum AgentAnim {
     Turbo,
     /// Fast scanning arc sweep.
     Scan,
+    /// Mini solar system: a pulsing sun with two orbiting planets and a moon.
+    Solar,
 }
 
 impl AgentAnim {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Arc,
         Self::Orbit,
         Self::Halo,
@@ -190,6 +192,7 @@ impl AgentAnim {
         Self::Ripple,
         Self::Turbo,
         Self::Scan,
+        Self::Solar,
         Self::Dots,
         Self::Pulse,
     ];
@@ -213,6 +216,7 @@ impl AgentAnim {
             Self::Ripple => "settings.agentAnimRipple",
             Self::Turbo => "settings.agentAnimTurbo",
             Self::Scan => "settings.agentAnimScan",
+            Self::Solar => "settings.agentAnimSolar",
         }
     }
 }
