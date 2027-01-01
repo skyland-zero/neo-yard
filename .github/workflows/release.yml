@@ -353,6 +353,9 @@ jobs:
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ env.NSH_VERSION }}
+          # Install NSH Setup (ISCC) so `nsh package --target windows` builds
+          # Yard-setup.exe; fail loudly instead of falling back to Inno Setup.
+          nsh-setup: latest
 
       - id: tools-cache
         uses: actions/cache/restore@v4

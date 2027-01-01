@@ -15,7 +15,7 @@
 #   pwsh -NoProfile -File dev/package_release.ps1 -Version 0.1.0 -Build 100 -Key keys/update.secret
 #
 # Produces under release/v<Version>/:
-#   Yard-Setup-<Ver>.exe                      self-extracting installer (yard-installer stub + NFPKG payload)
+#   Yard-Setup-<Ver>.exe                      NSH Setup installer (nsh package / ISCC output)
 #   Yard-<Ver>-windows-x86_64.zip             NSH update archive (nsh package output, fed to `nsh update-manifest`)
 #   neo-yard-windows-x86_64.zip               versionless manual-download zip
 #   latest.json / latest.json.sig             NSH update manifest + Ed25519 signature (when -Key is given)
@@ -83,8 +83,8 @@ if ($LASTEXITCODE -ne 0) { throw 'fetch_herdr_core.ps1 failed' }
 $work = Join-Path $env:TEMP ("neo-yard-release-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 try {
-  # 1. Native Windows tools (installer stub, uninstaller helper, release tool).
-  if ($SkipToolsBuild -and (Test-Path (Join-Path $root 'tools\zig-out\bin\yard-installer.exe'))) {
+  # 1. Native Windows tools (uninstaller helper staged into nsh.json windows.assets).
+  if ($SkipToolsBuild -and (Test-Path (Join-Path $root 'tools\zig-out\bin\yard-uninstaller.exe'))) {
     $binDir = Join-Path $root 'tools\zig-out\bin'
   } else {
     Write-Host '[release] building native Windows tools (zig)...'
@@ -96,24 +96,18 @@ try {
     } finally { Pop-Location }
     $binDir = Join-Path $zigOut 'bin'
   }
-  $tool = Join-Path $binDir 'yard-release-tool.exe'
-  $stub = Join-Path $binDir 'yard-installer.exe'
   $uninstaller = Join-Path $binDir 'yard-uninstaller.exe'
-  foreach ($p in @($tool, $stub, $uninstaller)) {
-    if (-not (Test-Path $p)) { throw "missing built tool: $p" }
-  }
+  if (-not (Test-Path $uninstaller)) { throw "missing built tool: $uninstaller" }
   $objdump = (Get-Command llvm-objdump -ErrorAction SilentlyContinue).Source
   if (-not $objdump -and (Test-Path 'C:\Program Files\LLVM\bin\llvm-objdump.exe')) {
     $objdump = 'C:\Program Files\LLVM\bin\llvm-objdump.exe'
   }
   if ($objdump) {
-    foreach ($p in @($stub, $uninstaller)) {
-      $zmm = (& $objdump -d $p 2>$null | Select-String -Pattern '%zmm' | Measure-Object).Count
-      if ($zmm -gt 0) {
-        throw "$(Split-Path -Leaf $p) contains $zmm AVX-512 (%zmm) instructions; rebuild with -Dtarget=x86_64-windows -Dcpu=baseline"
-      }
-      Write-Host "[release] CPU compatibility check OK: $(Split-Path -Leaf $p) (0 %zmm)"
+    $zmm = (& $objdump -d $uninstaller 2>$null | Select-String -Pattern '%zmm' | Measure-Object).Count
+    if ($zmm -gt 0) {
+      throw "yard-uninstaller.exe contains $zmm AVX-512 (%zmm) instructions; rebuild with -Dtarget=x86_64-windows -Dcpu=baseline"
     }
+    Write-Host "[release] CPU compatibility check OK: yard-uninstaller.exe (0 %zmm)"
   }
 
   # 2. Stage the uninstaller helper where nsh.json `windows.assets` expects it.
@@ -167,14 +161,15 @@ try {
   if (-not (Test-Path $manualZip)) { throw "missing packaged zip: $manualZip" }
   Copy-Item -Force $manualZip (Join-Path $verOut 'neo-yard-windows-x86_64.zip')
 
-  # 4. Self-extracting installer: NFPKG payload (the nsh package dir as-is) + stub + footer.
-  $pkgPath = Join-Path $work 'pkg-full.nfpkg'
-  & $tool pack $appDir $pkgPath --sevenzip $SevenZip
-  if ($LASTEXITCODE -ne 0) { throw 'yard-release-tool pack failed' }
+  # 4. NSH Setup installer: `nsh package --target windows` writes Yard.iss and
+  #    compiles it with ISCC (NSH Setup, installed by native-shell/setup-nsh@v1)
+  #    into Yard-setup.exe. Keep the versioned asset name stable.
+  $setupSrc = Join-Path $nshOut 'Yard-setup.exe'
+  if (-not (Test-Path $setupSrc)) {
+    throw "missing NSH Setup installer: $setupSrc (ensure ISCC from NSH Setup is on PATH)"
+  }
   $setupName = "Yard-Setup-$Version.exe"
-  $setupPath = Join-Path $verOut $setupName
-  & $tool make-installer $stub $pkgPath $setupPath
-  if ($LASTEXITCODE -ne 0) { throw 'yard-release-tool make-installer failed' }
+  Copy-Item -Force $setupSrc (Join-Path $verOut $setupName)
 
   # 5. Signed NSH update manifest (latest.json + latest.json.sig) and optional deltas.
   if ($Key) {
