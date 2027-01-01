@@ -38,7 +38,8 @@ pub use ssh::{
     BACKOFF_BASE_MS, BACKOFF_MAX_MS, ChannelIo, ChannelReader, ChannelWriter,
     DEFAULT_HC_COMMAND, DEFAULT_REMOTE_AGENT_COMMAND, REMOTE_PROBE_COMMAND, RemoteToolInfo,
     RemoteToolProbe, SshConnection, SshPool, backoff_delay, backoff_delay_jittered,
-    connection_key, is_connection_lost_error, is_timeout_error, parse_probe_output,
+    connection_key, is_channel_lost_error, is_connection_lost_error,
+    is_ssh_transport_lost_error, is_timeout_error, parse_probe_output,
 };
 pub use tofu::{KnownHost, TofuStatus, TofuStore};
 
@@ -255,10 +256,16 @@ impl MobileCore {
     pub fn connect_host(&self, config: &HostConfig) -> Result<SshConnectInfo, String> {
         let mut normalized = config.clone();
         normalized.normalize()?;
+        let pool_key = crate::ssh::connection_key(&normalized);
+        let previous_instance = self.ssh.get(&pool_key).map(|conn| conn.instance_id());
         let connection = self.ssh.connect(&normalized, &self.keys, &self.tofu)?;
         let host_id = connection.host_id().to_owned();
 
-        self.clear_attachments(&host_id);
+        // Reusing a live connection must keep its hc/agent/event/terminal
+        // channels attached. Only a fresh SSH instance invalidates them.
+        if previous_instance != Some(connection.instance_id()) {
+            self.clear_attachments(&host_id);
+        }
 
         if let Some(mut stored) = self.hosts.get(&host_id) {
             stored.fingerprint = connection.fingerprint().to_owned();
@@ -908,6 +915,20 @@ impl MobileCore {
         self.ssh.get(host_id).map(|connection| connection.instance_id())
     }
 
+    /// Whether the pooled SSH session for a host is still open.
+    pub fn is_host_connected(&self, host_id: &str) -> bool {
+        self.ssh.is_connected(host_id)
+    }
+
+    /// Whether a cached `hc connect` channel for a host is still open.
+    pub fn has_open_hc_client(&self, host_id: &str) -> bool {
+        self.hc_clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(host_id).cloned())
+            .is_some_and(|client| !client.is_closed())
+    }
+
     /// Invalidate a host only if it still points at `instance_id`, so a late
     /// cleanup task cannot tear down a newer connection established meanwhile.
     pub fn invalidate_host_instance(&self, host_id: &str, instance_id: Option<u64>) -> bool {
@@ -927,18 +948,39 @@ impl MobileCore {
         true
     }
 
-    /// Mark a transport error as fatal only if it came from the connection
-    /// instance that is still current; stale errors from an older connection
-    /// must not tear down a newer one. Single RPC timeouts are not transport
-    /// loss and never invalidate the connection here.
+    /// Mark a transport error as fatal only when the SSH session itself is
+    /// gone and the error came from the current connection instance.
+    ///
+    /// `hc connect`, `yard-agent`, event streams and terminal streams are all
+    /// independent channels on one SSH session. A dead channel is recoverable
+    /// by rebuilding that channel on the same SSH connection, so it must only
+    /// prune the closed attachment instead of tearing down every stream.
+    /// Single RPC timeouts are not transport loss and never invalidate here.
     fn note_transport_error(&self, host_id: &str, connection_id: Option<u64>, err: &str) -> bool {
         if !is_connection_lost_error(err) {
             return false;
         }
+        let current = self.ssh.get(host_id);
         let Some(connection_id) = connection_id else {
+            if current.as_ref().is_some_and(|conn| conn.is_connected()) {
+                self.prune_closed_attachments(host_id);
+                return false;
+            }
             let _ = self.disconnect_host(Some(host_id));
             return true;
         };
+        let Some(current) = current else {
+            self.prune_closed_attachments(host_id);
+            return false;
+        };
+        if current.instance_id() != connection_id {
+            // Stale error from an older connection: never touch the newer one.
+            return false;
+        }
+        if current.is_connected() {
+            self.prune_closed_attachments(host_id);
+            return false;
+        }
         let removed = self.ssh.disconnect_if(host_id, connection_id);
         if !removed {
             return false;
@@ -950,6 +992,66 @@ impl MobileCore {
             }
         }
         true
+    }
+
+    /// Drop only attachments whose underlying channel/stream has closed.
+    /// Live terminal/event streams on the same SSH session stay attached.
+    fn prune_closed_attachments(&self, host_id: &str) {
+        let sessions: Vec<Arc<MobileTerminalSession>> = self
+            .terminal_sessions
+            .lock()
+            .map(|mut list| {
+                let mut closed = Vec::new();
+                list.retain(|(key, session)| {
+                    if terminal_session_host(key) != host_id {
+                        return session.strong_count() > 0;
+                    }
+                    let Some(session) = session.upgrade() else {
+                        return false;
+                    };
+                    if session.is_closed() {
+                        closed.push(session);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                closed
+            })
+            .unwrap_or_default();
+        for session in sessions {
+            session.detach();
+        }
+        let closed_events = self.event_sessions.lock().ok().and_then(|mut map| {
+            if map.get(host_id).is_some_and(|session| session.is_closed()) {
+                map.remove(host_id)
+            } else {
+                None
+            }
+        });
+        if let Some(events) = closed_events {
+            events.detach();
+        }
+        let closed_client = self.hc_clients.lock().ok().and_then(|mut map| {
+            if map.get(host_id).is_some_and(|client| client.is_closed()) {
+                map.remove(host_id)
+            } else {
+                None
+            }
+        });
+        if let Some(client) = closed_client {
+            client.close();
+        }
+        let closed_backend = self.backends.lock().ok().and_then(|mut map| {
+            if map.get(host_id).is_some_and(|backend| backend.is_closed()) {
+                map.remove(host_id)
+            } else {
+                None
+            }
+        });
+        if let Some(backend) = closed_backend {
+            backend.close();
+        }
     }
 
     fn clear_attachments(&self, host_id: &str) {

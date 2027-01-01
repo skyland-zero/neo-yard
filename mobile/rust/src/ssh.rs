@@ -83,8 +83,12 @@ pub fn run_with_channel_timeout<T>(
     }
 }
 
-/// Whether an error message indicates the SSH / `hc` transport itself is gone
+/// Whether an error message indicates an SSH / `hc` channel or stream is gone
 /// (as opposed to a slow RPC, remote command or protocol problem).
+///
+/// This includes both whole-SSH loss and single-channel failures; use
+/// [`is_ssh_transport_lost_error`] when deciding whether the cached SSH
+/// connection itself must be discarded.
 pub fn is_connection_lost_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     if lower.contains("yard-agent") {
@@ -111,6 +115,34 @@ pub fn is_connection_lost_error(message: &str) -> bool {
     ]
     .iter()
     .any(|pattern| lower.contains(pattern))
+}
+
+/// Whether an error proves the underlying SSH session itself is gone.
+///
+/// Channel-level failures (a dead `hc` / `yard-agent` exec channel, a closed
+/// event/terminal stream, or a half-open socket that has not failed keepalive
+/// yet) intentionally do not match here: those can be recovered by rebuilding
+/// only the affected channel on the same SSH connection.
+pub fn is_ssh_transport_lost_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("yard-agent") {
+        return false;
+    }
+    [
+        "no active ssh connection",
+        "ssh connection is closed",
+        "ssh connection closed",
+        "ssh transport",
+        "ssh handshake with",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// Whether an error is a channel/stream failure while the SSH session itself
+/// may still be usable.
+pub fn is_channel_lost_error(message: &str) -> bool {
+    is_connection_lost_error(message) && !is_ssh_transport_lost_error(message)
 }
 
 /// Whether an error is a deadline timeout (a slow/hung operation rather than
@@ -853,8 +885,14 @@ impl SshConnection {
         }) {
             Ok(stream) => stream,
             Err(err) => {
-                if is_connection_lost_error(&err) || err.contains("timed out") {
+                // A channel-open timeout is a soft failure on a slow network:
+                // it must not poison the still-usable SSH session. Only mark
+                // the connection dead when the SSH transport itself is closed.
+                if is_ssh_transport_lost_error(&err) {
                     self.connected.store(false, Ordering::SeqCst);
+                } else if !self.is_connected() {
+                    self.connected.store(false, Ordering::SeqCst);
+                    return Err(format!("SSH connection is closed: {err}"));
                 }
                 return Err(err);
             }
@@ -1184,6 +1222,26 @@ mod tests {
             assert!(delay <= Duration::from_millis(BACKOFF_MAX_MS));
             previous = delay;
         }
+    }
+
+    #[test]
+    fn transport_and_channel_error_classification() {
+        assert!(is_ssh_transport_lost_error("SSH connection is closed"));
+        assert!(is_ssh_transport_lost_error(
+            "no active SSH connection for host `vps`"
+        ));
+        assert!(!is_ssh_transport_lost_error("hc writer closed"));
+        assert!(!is_ssh_transport_lost_error("channel closed"));
+        assert!(!is_ssh_transport_lost_error(
+            "opening SSH channel timed out after 10s"
+        ));
+
+        assert!(is_connection_lost_error("hc writer closed"));
+        assert!(is_channel_lost_error("hc writer closed"));
+        assert!(is_channel_lost_error("channel writer closed"));
+        assert!(!is_channel_lost_error("SSH connection is closed"));
+        assert!(!is_channel_lost_error("no active SSH connection"));
+        assert!(!is_channel_lost_error("opening SSH channel timed out after 10s"));
     }
 
     #[test]

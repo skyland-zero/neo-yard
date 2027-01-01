@@ -20,7 +20,7 @@ use yard_core::{
 use yard_mobile_core::{
     EventStreamState, HostConfig, MobileCore, MobileEventSession, MobileTerminalSession,
     MobileTranscriptWatch, TerminalStreamState, backoff_delay_jittered, is_connection_lost_error,
-    is_timeout_error, parse_ssh_target,
+    is_ssh_transport_lost_error, is_timeout_error, parse_ssh_target,
 };
 
 use crate::cache;
@@ -29,6 +29,24 @@ use crate::models::*;
 use crate::theme::{Palette, get_palette, motion_enabled, spring_for};
 
 const MIRROR_CHANNEL_MANIFEST_URL: &str = "https://dl.skyland.bond/latest.json";
+/// A host must stay online this long before a reconnect backoff counter resets.
+const STABLE_ONLINE_WINDOW: Duration = Duration::from_secs(5);
+/// Soft event-stream recovery attempts before escalating to a host reconnect.
+const EVENT_SOFT_RETRY_LIMIT: u32 = 2;
+/// Soft terminal attach/stream recovery attempts before escalating.
+const TERMINAL_SOFT_RETRY_LIMIT: u32 = 2;
+/// Extra liveness probe retries after a foreground/network timeout.
+const REVALIDATE_RETRY_LIMIT: u32 = 1;
+/// Network route-change debounce windows.
+const NETWORK_ROUTE_DEBOUNCE_MS: u64 = 800;
+const NETWORK_RESTORE_DEBOUNCE_MS: u64 = 300;
+
+/// Deterministic per-host seed so retries from different hosts do not lockstep.
+fn host_seed(host_id: &str) -> u64 {
+    host_id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
 
 /// Fallback display name derived from a host address (`vps.example.com` -> `vps`).
 fn default_host_name(host: &str) -> String {
@@ -333,6 +351,13 @@ pub struct AppState {
     pub event_attach_attempts: Rc<RefCell<HashMap<String, u32>>>,
     pub event_versions: Rc<RefCell<HashMap<String, u64>>>,
     pub event_loss_handled: Rc<RefCell<HashMap<String, u64>>>,
+    /// When each host last became online (used for stable-online backoff reset).
+    pub online_since: Rc<RefCell<HashMap<String, Instant>>>,
+    /// Hosts with an in-flight liveness probe (foreground/route revalidation).
+    pub liveness_inflight: Rc<RefCell<HashSet<String>>>,
+    /// Network route-change debounce generation + pending target kind.
+    pub network_route_gen: Rc<Cell<u64>>,
+    pub pending_network_route: Rc<Cell<Option<NetworkKind>>>,
     /// Per-AppState startup guard (survives AppState recreation in-process).
     pub bootstrap_started: Rc<Cell<bool>>,
 }
@@ -1069,11 +1094,34 @@ fn sync_sessions_blocking(
     Ok(core_io::map_hc_terminal_list(host_id, machine_name, &list))
 }
 
-fn connect_worker(core: Arc<MobileCore>, host_id: &str, machine_name: &str) -> ConnectResult {
+fn connect_worker(
+    core: Arc<MobileCore>,
+    host_id: &str,
+    machine_name: &str,
+    force_fresh: bool,
+) -> ConnectResult {
     let Some(cfg) = core.hosts().get(host_id) else {
         return ConnectResult::Failed(format!("主机 `{host_id}` 配置不存在"));
     };
-    let _ = core.disconnect_host(Some(host_id));
+    if force_fresh {
+        let _ = core.disconnect_host(Some(host_id));
+    } else if core.is_host_connected(host_id) {
+        // Reuse only a connection that still has an open hc channel and
+        // answers a quick liveness probe; a half-open socket must be torn
+        // down instead of reused blindly.
+        let alive = core.has_open_hc_client(host_id)
+            && core
+                .hc_call(
+                    Some(host_id),
+                    "server.status",
+                    serde_json::json!({}),
+                    Some(Duration::from_secs(2)),
+                )
+                .is_ok();
+        if !alive {
+            let _ = core.disconnect_host(Some(host_id));
+        }
+    }
     let started = Instant::now();
     let info = match core.connect_host(&cfg) {
         Ok(info) => info,
@@ -1588,6 +1636,10 @@ impl AppState {
             event_attach_attempts: Rc::new(RefCell::new(HashMap::new())),
             event_versions: Rc::new(RefCell::new(HashMap::new())),
             event_loss_handled: Rc::new(RefCell::new(HashMap::new())),
+            online_since: Rc::new(RefCell::new(HashMap::new())),
+            liveness_inflight: Rc::new(RefCell::new(HashSet::new())),
+            network_route_gen: Rc::new(Cell::new(0)),
+            pending_network_route: Rc::new(Cell::new(None)),
             bootstrap_started: Rc::new(Cell::new(false)),
         }
     }
@@ -1727,6 +1779,7 @@ impl AppState {
     fn remove_live_sessions_for_host(&self, host_id: &str) {
         self.event_versions.borrow_mut().remove(host_id);
         self.event_loss_handled.borrow_mut().remove(host_id);
+        self.note_host_offline(host_id);
         let mut removed: Vec<String> = Vec::new();
         self.agents.update(|list| {
             list.retain(|a| {
@@ -1904,6 +1957,30 @@ impl AppState {
         self.retry_at.borrow_mut().remove(host_id);
     }
 
+    /// Record that a host is online without resetting reconnect backoff yet.
+    /// Flapping links must survive long enough to earn a fresh attempt budget.
+    fn note_host_online(&self, host_id: &str) {
+        self.online_since
+            .borrow_mut()
+            .entry(host_id.to_owned())
+            .or_insert_with(Instant::now);
+    }
+
+    fn note_host_offline(&self, host_id: &str) {
+        self.online_since.borrow_mut().remove(host_id);
+    }
+
+    fn maybe_reset_reconnect_if_stable(&self, host_id: &str) {
+        let stable = self
+            .online_since
+            .borrow()
+            .get(host_id)
+            .is_some_and(|since| since.elapsed() >= STABLE_ONLINE_WINDOW);
+        if stable {
+            self.reset_reconnect(host_id);
+        }
+    }
+
     fn schedule_reconnect(&self, host_id: &str) {
         // While the phone is known offline, don't consume backoff attempts:
         // the network-online transition reconnects immediately.
@@ -1918,10 +1995,7 @@ impl AppState {
             *entry = entry.saturating_add(1);
             attempt
         };
-        let seed = host_id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-        let delay = backoff_delay_jittered(attempt, seed);
+        let delay = backoff_delay_jittered(attempt, host_seed(host_id));
         self.retry_at
             .borrow_mut()
             .insert(host_id.to_owned(), Instant::now() + delay);
@@ -1930,6 +2004,7 @@ impl AppState {
     /// Mark a host disconnected (keeping cached sessions browsable) and
     /// schedule an automatic reconnect with exponential backoff.
     fn handle_host_transport_loss(&self, host_id: &str, err: &str, announce: bool) {
+        self.note_host_offline(host_id);
         if self
             .active_agent
             .get_untracked()
@@ -2055,7 +2130,7 @@ impl AppState {
             } => {
                 if let Some(err) = sync_error
                     .as_deref()
-                    .filter(|err| is_connection_lost_error(err))
+                    .filter(|err| is_ssh_transport_lost_error(err))
                 {
                     let err = err.to_owned();
                     if !fingerprint.is_empty() {
@@ -2106,7 +2181,7 @@ impl AppState {
                         );
                     });
                     self.mark_host_sessions_stale(host_id, false);
-                    self.reset_reconnect(host_id);
+                    self.note_host_online(host_id);
                     self.last_sync
                         .borrow_mut()
                         .insert(host_id.to_owned(), Instant::now());
@@ -2114,13 +2189,16 @@ impl AppState {
                     self.dispatch_queued_prompts(host_id);
                     self.reconcile_shared_active();
                 } else {
-                    self.last_sync
-                        .borrow_mut()
-                        .insert(host_id.to_owned(), Instant::now());
+                    // A channel-level sync failure is recoverable on the same
+                    // SSH session; let the supervisor retry soon instead of
+                    // declaring the whole host offline.
+                    self.note_host_online(host_id);
+                    self.last_sync.borrow_mut().remove(host_id);
                     self.mark_cache_dirty();
                 }
                 self.event_retry_at.borrow_mut().remove(host_id);
                 self.event_attach_attempts.borrow_mut().remove(host_id);
+                self.event_loss_handled.borrow_mut().remove(host_id);
                 self.start_host_tool_probe(host_id, epoch);
                 self.start_event_stream(host_id, epoch);
                 self.reset_terminal_failure();
@@ -2169,6 +2247,7 @@ impl AppState {
                     }
                 });
                 self.auto_paused.borrow_mut().insert(host_id.to_owned());
+                self.note_host_offline(host_id);
                 self.retry_at.borrow_mut().remove(host_id);
                 if self.panel_mode.get_untracked() == PanelMode::Terminal
                     && self.terminal_host_active(host_id)
@@ -2184,6 +2263,7 @@ impl AppState {
                 }
             }
             ConnectResult::Failed(err) => {
+                self.note_host_offline(host_id);
                 self.machines.update(|list| {
                     for m in list.iter_mut() {
                         if m.id == host_id {
@@ -2219,6 +2299,9 @@ impl AppState {
     /// Optional tool-version probe, run after the host is already online and
     /// bounded so a slow probe never blocks sessions or reconnection.
     fn start_host_tool_probe(&self, host_id: &str, epoch: u64) {
+        if !self.core_status.core_available {
+            return;
+        }
         let Some(core) = core_io::core() else {
             return;
         };
@@ -2262,7 +2345,7 @@ impl AppState {
                     st.mark_cache_dirty();
                 }
                 Err(err) => {
-                    if is_connection_lost_error(&err) {
+                    if is_ssh_transport_lost_error(&err) {
                         st.handle_host_transport_loss(&host_apply, &err, false);
                     }
                 }
@@ -2270,15 +2353,119 @@ impl AppState {
         });
     }
 
-    /// Start a background liveness check plus environment refresh for all
-    /// hosts after the app returns to foreground or the network path changes.
-    fn revalidate_after_resume(&self) {
-        if !self.runtime_available && self.core_status.core_available {
-            // Tests exercise logic inline; avoid spawning on no runtime.
+    fn apply_host_probe_ok(&self, host_id: &str, epoch: u64) {
+        if !self.epoch_is_current(host_id, epoch) {
+            return;
+        }
+        if !self
+            .machines
+            .get_untracked()
+            .iter()
+            .any(|m| m.id == host_id)
+        {
+            return;
+        }
+        self.note_host_online(host_id);
+        self.sync_host_sessions_impl(host_id, false);
+        self.start_event_stream(host_id, epoch);
+        self.reset_terminal_failure();
+        if self.panel_mode.get_untracked() == PanelMode::Terminal
+            && self.terminal_surface_active()
+            && self.terminal_host_active(host_id)
+        {
+            self.request_terminal_sync();
+        }
+        if let Some(agent) = self.active_agent.get_untracked()
+            && agent.machine_id.as_deref() == Some(host_id)
+        {
+            self.refresh_live_agent(&agent.id, false);
+        }
+    }
+
+    /// Probe an already-online host after foreground/network changes. A
+    /// timeout or channel-level error gets one retry before declaring loss.
+    fn start_revalidate_probe(&self, host_id: &str, epoch: u64, attempt: u32) {
+        if !self.core_status.core_available {
+            return;
         }
         let Some(core) = core_io::core() else {
             return;
         };
+        if !self.liveness_inflight.borrow_mut().insert(host_id.to_owned()) {
+            return;
+        }
+        let host_work = host_id.to_owned();
+        let host_apply = host_id.to_owned();
+        let host_cleanup = host_id.to_owned();
+        let core_work = Arc::clone(&core);
+        let work = move || {
+            core_work.hc_call(
+                Some(&host_work),
+                "server.status",
+                serde_json::json!({}),
+                Some(Duration::from_secs(3)),
+            )
+        };
+        self.run_background_guarded(
+            work,
+            move |st| {
+                st.liveness_inflight.borrow_mut().remove(&host_cleanup);
+            },
+            move |st, result| {
+                st.liveness_inflight.borrow_mut().remove(&host_apply);
+                if !st.epoch_is_current(&host_apply, epoch) {
+                    return;
+                }
+                if !st
+                    .machines
+                    .get_untracked()
+                    .iter()
+                    .any(|m| m.id == host_apply)
+                {
+                    return;
+                }
+                match result {
+                    Ok(_) => st.apply_host_probe_ok(&host_apply, epoch),
+                    Err(err) => {
+                        if is_ssh_transport_lost_error(&err) {
+                            st.handle_host_transport_loss(&host_apply, &err, false);
+                        } else if is_connection_lost_error(&err) || is_timeout_error(&err) {
+                            if attempt < REVALIDATE_RETRY_LIMIT {
+                                let retry_st = st.clone();
+                                let retry_host = host_apply.clone();
+                                if st.runtime_available {
+                                    st.spawn_app(async move {
+                                        timer(Duration::from_millis(800)).await;
+                                        if retry_st.epoch_is_current(&retry_host, epoch)
+                                            && retry_st.network_online.get()
+                                            && retry_st.app_lifecycle.get() == Lifecycle::Active
+                                        {
+                                            retry_st.start_revalidate_probe(
+                                                &retry_host,
+                                                epoch,
+                                                attempt + 1,
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    st.start_revalidate_probe(&host_apply, epoch, attempt + 1);
+                                }
+                            } else {
+                                st.handle_host_transport_loss(&host_apply, &err, false);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Start a background liveness check plus environment refresh for all
+    /// hosts after the app returns to foreground or the network path changes.
+    fn revalidate_after_resume(&self) {
+        if !self.core_status.core_available || core_io::core().is_none() {
+            return;
+        }
         let now = Instant::now();
         let machines = self.machines.get_untracked();
         for machine in machines {
@@ -2291,55 +2478,7 @@ impl AppState {
             if machine.online && !machine.connecting {
                 let host_id = machine.id.clone();
                 let epoch = self.host_epoch(&host_id);
-                self.reset_reconnect(&host_id);
-                let host_work = host_id.clone();
-                let host_apply = host_id.clone();
-                let core_work = Arc::clone(&core);
-                let work = move || {
-                    core_work.hc_call(
-                        Some(&host_work),
-                        "server.status",
-                        serde_json::json!({}),
-                        Some(Duration::from_secs(3)),
-                    )
-                };
-                self.run_background(work, move |st, result| {
-                    if !st.epoch_is_current(&host_apply, epoch) {
-                        return;
-                    }
-                    let machine_exists = st
-                        .machines
-                        .get_untracked()
-                        .iter()
-                        .any(|m| m.id == host_apply);
-                    if !machine_exists {
-                        return;
-                    }
-                    match result {
-                        Ok(_) => {
-                            st.sync_host_sessions_impl(&host_apply, false);
-                            st.start_event_stream(&host_apply, epoch);
-                            st.reset_terminal_failure();
-                            if st.panel_mode.get_untracked() == PanelMode::Terminal
-                                && st.terminal_surface_active()
-                                && st.terminal_host_active(&host_apply)
-                            {
-                                st.request_terminal_sync();
-                            }
-                            if let Some(agent) = st.active_agent.get_untracked()
-                                && agent.machine_id.as_deref() == Some(host_apply.as_str())
-                            {
-                                st.refresh_live_agent(&agent.id, false);
-                            }
-                        }
-                        Err(err) => {
-                            let dead = is_connection_lost_error(&err) || is_timeout_error(&err);
-                            if dead {
-                                st.handle_host_transport_loss(&host_apply, &err, false);
-                            }
-                        }
-                    }
-                });
+                self.start_revalidate_probe(&host_id, epoch, 0);
             } else if !machine.online && !machine.connecting {
                 self.retry_at.borrow_mut().remove(&machine.id);
                 if self.network_online.get() {
@@ -2516,8 +2655,13 @@ impl AppState {
             let mut next_status: Option<TranscriptStatus> = None;
             match failure {
                 TranscriptFailure::Transport(err) => {
-                    transport_error = Some(err.clone());
-                    next_status = Some(TranscriptStatus::TransportLost(err.clone()));
+                    if is_ssh_transport_lost_error(err) {
+                        transport_error = Some(err.clone());
+                        next_status = Some(TranscriptStatus::TransportLost(err.clone()));
+                    }
+                    // A dead hc/yard-agent channel on a live SSH session is
+                    // rebuilt on the next poll; keep the last good transcript
+                    // instead of flashing TransportLost over live chat.
                 }
                 TranscriptFailure::Unavailable(err) => {
                     if !(watch_active && agent.transcript_path.is_some()) {
@@ -2577,7 +2721,7 @@ impl AppState {
             }
         } else if let Some(err) = &result.terminal_err {
             if is_connection_lost_error(err) {
-                if transport_error.is_none() {
+                if is_ssh_transport_lost_error(err) && transport_error.is_none() {
                     transport_error = Some(err.clone());
                 }
             } else {
@@ -3607,7 +3751,15 @@ impl AppState {
                         }
                         return;
                     }
-                    TerminalStreamState::Lost | TerminalStreamState::Detached => {
+                    TerminalStreamState::Lost => {
+                        self.handle_terminal_stream_loss(
+                            &host,
+                            &address,
+                            self.host_epoch(&host),
+                        );
+                        return;
+                    }
+                    TerminalStreamState::Detached => {
                         self.suspend_terminal_for_reconnect();
                     }
                 }
@@ -3720,49 +3872,38 @@ impl AppState {
                     st.start_terminal_feed(attach_gen, host_epoch, Arc::clone(&session));
                 }
                 Err(err) => {
-                    if is_connection_lost_error(&err) {
+                    if is_ssh_transport_lost_error(&err) {
+                        st.handle_host_transport_loss(&host, &err, false);
+                        return;
+                    }
+                    let soft = is_connection_lost_error(&err) || is_timeout_error(&err);
+                    let attempts = st.terminal_retry_attempts.get().saturating_add(1);
+                    st.terminal_retry_attempts.set(attempts);
+                    if soft && attempts > TERMINAL_SOFT_RETRY_LIMIT {
                         st.handle_host_transport_loss(&host, &err, false);
                         return;
                     }
                     st.terminal_failed_key.borrow_mut().replace(key.clone());
-                    st.terminal_status.set(TerminalStatus::Error(err));
-                    let attempts = st.terminal_retry_attempts.get().saturating_add(1);
-                    st.terminal_retry_attempts.set(attempts);
+                    if soft {
+                        st.terminal_status.set(TerminalStatus::Reconnecting);
+                    } else {
+                        st.terminal_status.set(TerminalStatus::Error(err));
+                    }
                     if attempts <= 5 {
-                        let delay = Duration::from_millis(
-                            (500u64.saturating_mul(1u64 << (attempts - 1).min(4))).min(8_000),
+                        let delay = backoff_delay_jittered(
+                            attempts.saturating_sub(1),
+                            host_seed(&host),
                         );
                         st.terminal_retry_at
                             .borrow_mut()
                             .replace(Instant::now() + delay);
-                        if st.runtime_available {
-                            let retry_st = st.clone();
-                            let retry_host = host.clone();
-                            let retry_key = key.clone();
-                            st.spawn_app(async move {
-                                timer(delay + Duration::from_millis(20)).await;
-                                if retry_st.terminal_attach_gen.get() != attach_gen
-                                    || !retry_st.epoch_is_current(&retry_host, host_epoch)
-                                {
-                                    return;
-                                }
-                                if retry_st
-                                    .terminal_failed_key
-                                    .borrow()
-                                    .as_ref()
-                                    .is_none_or(|failed| failed != &retry_key)
-                                {
-                                    return;
-                                }
-                                if retry_st.app_lifecycle.get() != Lifecycle::Active
-                                    || !retry_st.network_online.get()
-                                {
-                                    return;
-                                }
-                                retry_st.terminal_retry_at.borrow_mut().take();
-                                retry_st.request_terminal_sync();
-                            });
-                        }
+                        st.schedule_terminal_retry_timer(
+                            host.clone(),
+                            key.clone(),
+                            host_epoch,
+                            attach_gen,
+                            delay,
+                        );
                     }
                 }
             }
@@ -3815,6 +3956,69 @@ impl AppState {
         self.request_terminal_sync();
     }
 
+    fn schedule_terminal_retry_timer(
+        &self,
+        host: String,
+        key: String,
+        host_epoch: u64,
+        attach_gen: u64,
+        delay: Duration,
+    ) {
+        if !self.runtime_available {
+            return;
+        }
+        let retry_st = self.clone();
+        self.spawn_app(async move {
+            timer(delay + Duration::from_millis(20)).await;
+            if retry_st.terminal_attach_gen.get() != attach_gen
+                || !retry_st.epoch_is_current(&host, host_epoch)
+            {
+                return;
+            }
+            if retry_st
+                .terminal_failed_key
+                .borrow()
+                .as_ref()
+                .is_none_or(|failed| failed != &key)
+            {
+                return;
+            }
+            if retry_st.app_lifecycle.get() != Lifecycle::Active
+                || !retry_st.network_online.get()
+            {
+                return;
+            }
+            retry_st.terminal_retry_at.borrow_mut().take();
+            retry_st.request_terminal_sync();
+        });
+    }
+
+    /// A terminal stream can die because its hc channel closed while SSH is
+    /// still alive. Keep the last VT screen, pause input, and reattach over a
+    /// fresh channel before escalating to a host reconnect.
+    fn handle_terminal_stream_loss(&self, host: &str, address: &str, host_epoch: u64) {
+        if !self.epoch_is_current(host, host_epoch) {
+            return;
+        }
+        self.suspend_terminal_for_reconnect();
+        let key = terminal_session_key(host, address);
+        self.terminal_failed_key.borrow_mut().replace(key.clone());
+        let attempts = self.terminal_retry_attempts.get().saturating_add(1);
+        self.terminal_retry_attempts.set(attempts);
+        let delay = backoff_delay_jittered(attempts.saturating_sub(1), host_seed(host));
+        self.terminal_retry_at
+            .borrow_mut()
+            .replace(Instant::now() + delay);
+        let attach_gen = self.terminal_attach_gen.get();
+        self.schedule_terminal_retry_timer(
+            host.to_owned(),
+            key,
+            host_epoch,
+            attach_gen,
+            delay,
+        );
+    }
+
     fn start_terminal_feed(
         &self,
         attach_gen: u64,
@@ -3846,25 +4050,17 @@ impl AppState {
                         break;
                     }
                     TerminalStreamState::Lost => {
-                        let target_host = st
-                            .terminal_target
-                            .borrow()
-                            .as_ref()
-                            .map(|(host, _)| host.clone())
-                            .unwrap_or_default();
+                        let target = st.terminal_target.borrow().clone();
+                        let Some((host, address)) = target else {
+                            break;
+                        };
                         if st.terminal_attach_gen.get() != attach_gen {
                             break;
                         }
-                        if st.epoch_is_current(&target_host, host_epoch) {
-                            st.terminal_status.set(TerminalStatus::Lost);
+                        if !st.epoch_is_current(&host, host_epoch) {
+                            break;
                         }
-                        if !target_host.is_empty() {
-                            st.handle_host_transport_loss(
-                                &target_host,
-                                "终端连接已断开",
-                                false,
-                            );
-                        }
+                        st.handle_terminal_stream_loss(&host, &address, host_epoch);
                         break;
                     }
                     TerminalStreamState::Detached => {
@@ -4109,7 +4305,7 @@ impl AppState {
             .update(|n| *n = n.wrapping_add(1));
         self.run_background(work, move |st, result| {
             if let Err(err) = result {
-                if is_connection_lost_error(&err) && st.epoch_is_current(&host_id, host_epoch) {
+                if is_ssh_transport_lost_error(&err) && st.epoch_is_current(&host_id, host_epoch) {
                     st.handle_host_transport_loss(&host_id, &err, false);
                 }
                 let draft_retry = draft_for_retry.clone();
@@ -4853,7 +5049,7 @@ impl AppState {
                     st.mark_session_dirty(&id_for_apply);
                     st.mark_cache_dirty();
                     st.show_toast(format!("发送失败：{err}"));
-                    if is_connection_lost_error(&err)
+                    if is_ssh_transport_lost_error(&err)
                         && st.epoch_is_current(&host_for_err, host_epoch)
                     {
                         st.handle_host_transport_loss(&host_for_err, &err, false);
@@ -5052,7 +5248,7 @@ impl AppState {
                 }
                 Err(err) => {
                     st.show_toast(format!("停止失败：{err}"));
-                    if is_connection_lost_error(&err)
+                    if is_ssh_transport_lost_error(&err)
                         && st.epoch_is_current(&host_for_err, host_epoch)
                     {
                         st.handle_host_transport_loss(&host_for_err, &err, false);
@@ -5620,6 +5816,7 @@ impl AppState {
                         st.auto_paused.borrow_mut().remove(&id_for_apply);
                         st.connect_attempts.borrow_mut().remove(&id_for_apply);
                         st.retry_at.borrow_mut().remove(&id_for_apply);
+                        st.note_host_offline(&id_for_apply);
                         st.last_sync.borrow_mut().remove(&id_for_apply);
                         st.refresh_machines();
                         st.mark_cache_dirty();
@@ -5637,6 +5834,7 @@ impl AppState {
         self.auto_paused.borrow_mut().remove(id);
         self.connect_attempts.borrow_mut().remove(id);
         self.retry_at.borrow_mut().remove(id);
+        self.note_host_offline(id);
         self.last_sync.borrow_mut().remove(id);
         self.mark_cache_dirty();
         self.show_toast(format!("已移除主机 {name}"));
@@ -5693,6 +5891,17 @@ impl AppState {
     }
 
     fn connect_and_sync_host_inner(&self, host_id: &str, announce: bool) {
+        // A user-announced connect/reconnect is an explicit fresh intent; auto
+        // reconnects may reuse an already-probed live SSH session.
+        self.connect_and_sync_host_inner_with_fresh(host_id, announce, announce);
+    }
+
+    fn connect_and_sync_host_inner_with_fresh(
+        &self,
+        host_id: &str,
+        announce: bool,
+        force_fresh: bool,
+    ) {
         let host_id = host_id.trim();
         if host_id.is_empty() {
             return;
@@ -5773,7 +5982,7 @@ impl AppState {
         let host_id_owned = host_id.to_owned();
         let name_for_work = machine_name.clone();
         let host_for_work = host_id_owned.clone();
-        let work = move || connect_worker(core, &host_for_work, &name_for_work);
+        let work = move || connect_worker(core, &host_for_work, &name_for_work, force_fresh);
         let host_for_apply = host_id_owned;
         let name_for_apply = machine_name;
         self.run_background(work, move |st, result| {
@@ -5821,6 +6030,7 @@ impl AppState {
         self.event_loss_handled.borrow_mut().remove(id);
         self.event_retry_at.borrow_mut().remove(id);
         self.event_attach_attempts.borrow_mut().remove(id);
+        self.note_host_offline(id);
         if self.terminal_host_active(id) {
             self.close_terminal_session();
             self.terminal_status.set(TerminalStatus::Lost);
@@ -5946,6 +6156,7 @@ impl AppState {
 
         if lifecycle == Lifecycle::Background {
             if prev_lifecycle != Lifecycle::Background {
+                self.cancel_pending_network_route();
                 self.stop_live_poll();
                 self.stop_transcript_watch();
                 self.terminal_compose_open.set(false);
@@ -5964,9 +6175,11 @@ impl AppState {
             return;
         }
         if lifecycle != Lifecycle::Active {
+            self.cancel_pending_network_route();
             return;
         }
         if !online {
+            self.cancel_pending_network_route();
             self.detach_all_events();
             return;
         }
@@ -5977,14 +6190,17 @@ impl AppState {
         let restored = !prev_online && online;
         let foreground = prev_lifecycle != Lifecycle::Active;
         let woke = wake != prev_wake;
-        if route_changed || restored {
-            self.reconnect_all_after_network_change();
+        let route_pending = route_changed || restored;
+        if route_changed {
+            self.schedule_network_route_change(kind, NETWORK_ROUTE_DEBOUNCE_MS);
+        } else if restored {
+            self.schedule_network_route_change(kind, NETWORK_RESTORE_DEBOUNCE_MS);
         } else if foreground || woke {
             self.revalidate_after_resume();
         }
         // Resuming from background while in Terminal mode should reattach.
         if foreground {
-            if self.panel_mode.get_untracked() == PanelMode::Terminal {
+            if self.panel_mode.get_untracked() == PanelMode::Terminal && !route_pending {
                 self.reset_terminal_failure();
                 self.request_terminal_sync();
             }
@@ -6010,7 +6226,181 @@ impl AppState {
         }
     }
 
+    fn schedule_network_route_change(&self, kind: NetworkKind, delay_ms: u64) {
+        let route_gen = self.network_route_gen.get().wrapping_add(1);
+        self.network_route_gen.set(route_gen);
+        self.pending_network_route.set(Some(kind));
+        if !self.runtime_available {
+            return;
+        }
+        let st = self.clone();
+        self.spawn_app(async move {
+            timer(Duration::from_millis(delay_ms)).await;
+            if st.network_route_gen.get() != route_gen
+                || st.app_lifecycle.get() != Lifecycle::Active
+                || !st.network_online.get()
+                || st.network_kind.get() != kind
+            {
+                return;
+            }
+            st.apply_pending_network_route_change(kind, route_gen);
+        });
+    }
+
+    fn cancel_pending_network_route(&self) {
+        self.network_route_gen
+            .set(self.network_route_gen.get().wrapping_add(1));
+        self.pending_network_route.set(None);
+    }
+
+    /// Test helper: apply a debounced route change immediately.
+    #[cfg(test)]
+    fn flush_pending_network_route_change(&self) {
+        let Some(kind) = self.pending_network_route.get() else {
+            return;
+        };
+        let route_gen = self.network_route_gen.get();
+        if !self.network_online.get() {
+            self.pending_network_route.set(None);
+            return;
+        }
+        self.apply_pending_network_route_change(kind, route_gen);
+    }
+
+    fn apply_pending_network_route_change(&self, kind: NetworkKind, route_gen: u64) {
+        if self.network_route_gen.get() != route_gen {
+            return;
+        }
+        // Consume this generation so a duplicate timer can never re-run it.
+        self.network_route_gen
+            .set(route_gen.wrapping_add(1));
+        self.pending_network_route.set(None);
+        if !self.network_online.get() || self.network_kind.get() != kind {
+            return;
+        }
+        let hosts: Vec<(String, bool, bool)> = self
+            .machines
+            .get_untracked()
+            .into_iter()
+            .filter(|m| m.saved && !self.auto_paused.borrow().contains(&m.id))
+            .map(|m| (m.id, m.online, m.connecting))
+            .collect();
+        if hosts.is_empty() {
+            return;
+        }
+        if !self.core_status.core_available || core_io::core().is_none() {
+            self.reconnect_all_after_network_change();
+            return;
+        }
+        for (id, online, connecting) in hosts {
+            if online && !connecting {
+                // Keep the SSH session when it still answers on the new route.
+                self.probe_host_after_network_change(&id);
+            } else if connecting {
+                // An in-flight connect used the old route; restart it fresh.
+                self.reconnect_host_for_network_change(&id);
+            } else {
+                self.reset_reconnect(&id);
+                self.connect_and_sync_host_inner(&id, false);
+            }
+        }
+    }
+
+    fn probe_host_after_network_change(&self, host_id: &str) {
+        if !self.core_status.core_available {
+            self.reconnect_host_for_network_change(host_id);
+            return;
+        }
+        let Some(core) = core_io::core() else {
+            self.reconnect_host_for_network_change(host_id);
+            return;
+        };
+        if !core.is_host_connected(host_id) || !core.has_open_hc_client(host_id) {
+            self.reconnect_host_for_network_change(host_id);
+            return;
+        }
+        if !self.liveness_inflight.borrow_mut().insert(host_id.to_owned()) {
+            return;
+        }
+        let epoch = self.host_epoch(host_id);
+        let host_work = host_id.to_owned();
+        let host_apply = host_id.to_owned();
+        let host_cleanup = host_id.to_owned();
+        let core_work = Arc::clone(&core);
+        let work = move || {
+            core_work.hc_call(
+                Some(&host_work),
+                "server.status",
+                serde_json::json!({}),
+                Some(Duration::from_secs(2)),
+            )
+        };
+        self.run_background_guarded(
+            work,
+            move |st| {
+                st.liveness_inflight.borrow_mut().remove(&host_cleanup);
+            },
+            move |st, result| {
+                st.liveness_inflight.borrow_mut().remove(&host_apply);
+                if !st.epoch_is_current(&host_apply, epoch) {
+                    return;
+                }
+                if !st
+                    .machines
+                    .get_untracked()
+                    .iter()
+                    .any(|m| m.id == host_apply)
+                {
+                    return;
+                }
+                match result {
+                    Ok(_) => st.apply_host_probe_ok(&host_apply, epoch),
+                    Err(_) => st.reconnect_host_for_network_change(&host_apply),
+                }
+            },
+        );
+    }
+
+    fn prepare_host_reconnect_for_network_change(&self, id: &str) {
+        self.bump_host_epoch(id);
+        self.event_versions.borrow_mut().remove(id);
+        self.event_loss_handled.borrow_mut().remove(id);
+        self.event_retry_at.borrow_mut().remove(id);
+        self.event_attach_attempts.borrow_mut().remove(id);
+        self.reset_reconnect(id);
+        self.note_host_offline(id);
+        if self.terminal_host_active(id) {
+            let had_terminal = self.terminal_session.borrow().is_some()
+                || self.terminal_target.borrow().is_some();
+            if had_terminal || self.panel_mode.get_untracked() == PanelMode::Terminal {
+                self.suspend_terminal_for_reconnect();
+                if self.panel_mode.get_untracked() == PanelMode::Terminal {
+                    self.terminal_status.set(TerminalStatus::Reconnecting);
+                }
+            }
+        }
+        self.machines.update(|list| {
+            for m in list.iter_mut() {
+                if m.id == id {
+                    m.online = false;
+                    m.connecting = false;
+                    m.active_agents = 0;
+                    m.latency_ms = None;
+                    m.last_error = Some("网络已切换，正在重连…".to_owned());
+                }
+            }
+        });
+        self.mark_host_sessions_stale(id, true);
+        self.mark_cache_dirty();
+    }
+
+    fn reconnect_host_for_network_change(&self, id: &str) {
+        self.prepare_host_reconnect_for_network_change(id);
+        self.connect_and_sync_host_inner_with_fresh(id, false, true);
+    }
+
     fn reconnect_all_after_network_change(&self) {
+        self.cancel_pending_network_route();
         let hosts: Vec<String> = self
             .machines
             .get_untracked()
@@ -6022,40 +6412,10 @@ impl AppState {
             return;
         }
         for id in &hosts {
-            self.bump_host_epoch(id);
-            self.event_versions.borrow_mut().remove(id);
-            self.event_loss_handled.borrow_mut().remove(id);
-            self.event_retry_at.borrow_mut().remove(id);
-            self.event_attach_attempts.borrow_mut().remove(id);
-            self.reset_reconnect(id);
-            if self.terminal_host_active(id) {
-                let had_terminal = self.terminal_session.borrow().is_some()
-                    || self.terminal_target.borrow().is_some();
-                if had_terminal || self.panel_mode.get_untracked() == PanelMode::Terminal {
-                    self.suspend_terminal_for_reconnect();
-                    if self.panel_mode.get_untracked() == PanelMode::Terminal {
-                        self.terminal_status.set(TerminalStatus::Reconnecting);
-                    }
-                }
-            }
+            self.prepare_host_reconnect_for_network_change(id);
         }
-        self.machines.update(|list| {
-            for m in list.iter_mut() {
-                if hosts.contains(&m.id) {
-                    m.online = false;
-                    m.connecting = false;
-                    m.active_agents = 0;
-                    m.latency_ms = None;
-                    m.last_error = Some("网络已切换，正在重连…".to_owned());
-                }
-            }
-        });
-        for id in &hosts {
-            self.mark_host_sessions_stale(id, true);
-        }
-        self.mark_cache_dirty();
         for id in hosts {
-            self.connect_and_sync_host_inner(&id, false);
+            self.connect_and_sync_host_inner_with_fresh(&id, false, true);
         }
     }
 
@@ -6117,8 +6477,24 @@ impl AppState {
                     st.apply_event_session(&host_apply, &session);
                 }
                 Err(err) => {
-                    if is_connection_lost_error(&err) {
+                    if is_ssh_transport_lost_error(&err) {
                         st.handle_host_transport_loss(&host_apply, &err, false);
+                    } else if is_connection_lost_error(&err) || is_timeout_error(&err) {
+                        let attempt = {
+                            let mut attempts = st.event_attach_attempts.borrow_mut();
+                            let entry = attempts.entry(host_apply.clone()).or_insert(0);
+                            let attempt = *entry;
+                            *entry = entry.saturating_add(1);
+                            attempt
+                        };
+                        if attempt < EVENT_SOFT_RETRY_LIMIT {
+                            let delay = backoff_delay_jittered(attempt, host_seed(&host_apply));
+                            st.event_retry_at
+                                .borrow_mut()
+                                .insert(host_apply, Instant::now() + delay);
+                        } else {
+                            st.handle_host_transport_loss(&host_apply, &err, false);
+                        }
                     } else {
                         let attempt = {
                             let mut attempts = st.event_attach_attempts.borrow_mut();
@@ -6127,8 +6503,9 @@ impl AppState {
                             *entry = entry.saturating_add(1);
                             attempt
                         };
-                        let delay = Duration::from_millis(
-                            (1_000u64.saturating_mul(1u64 << attempt.min(5))).min(30_000),
+                        let delay = backoff_delay_jittered(
+                            attempt.saturating_add(1),
+                            host_seed(&host_apply),
                         );
                         st.event_retry_at
                             .borrow_mut()
@@ -6204,7 +6581,10 @@ impl AppState {
             }
         });
         self.mark_host_sessions_stale(host_id, false);
-        self.reset_reconnect(host_id);
+        self.note_host_online(host_id);
+        self.event_loss_handled.borrow_mut().remove(host_id);
+        self.event_retry_at.borrow_mut().remove(host_id);
+        self.event_attach_attempts.borrow_mut().remove(host_id);
         self.last_sync
             .borrow_mut()
             .insert(host_id.to_owned(), Instant::now());
@@ -6276,6 +6656,9 @@ impl AppState {
                     self.start_event_stream(&host, epoch);
                 }
                 EventStreamState::Lost | EventStreamState::Closed { .. } => {
+                    if self.events_attach_inflight.borrow().contains(&host) {
+                        continue;
+                    }
                     let epoch = self.host_epoch(&host);
                     if self.event_loss_handled.borrow().get(&host).copied() == Some(epoch) {
                         continue;
@@ -6283,16 +6666,14 @@ impl AppState {
                     self.event_loss_handled
                         .borrow_mut()
                         .insert(host.clone(), epoch);
-                    let reason = match session.state() {
-                        EventStreamState::Lost => "连接中断".to_owned(),
-                        EventStreamState::Closed { reason } => reason,
-                        _ => String::new(),
-                    };
-                    self.handle_host_transport_loss(
-                        &host,
-                        &format!("事件流中断：{reason}"),
-                        false,
-                    );
+                    // Event stream loss is a channel-level failure: drop the
+                    // closed stream and retry on the same SSH session first.
+                    core.events_detach(Some(&host));
+                    self.event_attach_attempts.borrow_mut().remove(&host);
+                    let delay = backoff_delay_jittered(0, host_seed(&host));
+                    self.event_retry_at
+                        .borrow_mut()
+                        .insert(host, Instant::now() + delay);
                 }
             }
         }
@@ -6371,6 +6752,7 @@ impl AppState {
         let now = Instant::now();
         let mut to_sync: Vec<String> = Vec::new();
         let mut to_connect: Vec<String> = Vec::new();
+        let mut online_hosts: Vec<String> = Vec::new();
         {
             let paused = self.auto_paused.borrow();
             let retry = self.retry_at.borrow();
@@ -6384,6 +6766,7 @@ impl AppState {
                     continue;
                 }
                 if m.online {
+                    online_hosts.push(m.id.clone());
                     // Events drive live updates; this is only a slow safety
                     // reconciliation in case the event stream fell behind.
                     let due = last_sync
@@ -6399,6 +6782,12 @@ impl AppState {
                     }
                 }
             }
+        }
+        for id in online_hosts {
+            if !self.online_since.borrow().contains_key(&id) {
+                self.note_host_online(&id);
+            }
+            self.maybe_reset_reconnect_if_stable(&id);
         }
         for id in to_sync {
             self.sync_host_sessions_impl(&id, false);
@@ -6599,7 +6988,7 @@ impl AppState {
                         );
                     });
                     st.mark_host_sessions_stale(&host_for_apply, false);
-                    st.reset_reconnect(&host_for_apply);
+                    st.note_host_online(&host_for_apply);
                     st.last_sync
                         .borrow_mut()
                         .insert(host_for_apply.clone(), Instant::now());
@@ -6614,9 +7003,14 @@ impl AppState {
                     }
                 }
                 Err(err) => {
-                    if is_connection_lost_error(&err) {
+                    if is_ssh_transport_lost_error(&err) {
                         st.handle_host_transport_loss(&host_for_apply, &err, announce);
                     } else {
+                        if is_connection_lost_error(&err) || is_timeout_error(&err) {
+                            // Channel-level/temporary sync failure: keep the
+                            // host online and let the supervisor retry soon.
+                            st.last_sync.borrow_mut().remove(&host_for_apply);
+                        }
                         st.machines.update(|list| {
                             for m in list.iter_mut() {
                                 if m.id == host_for_apply {
@@ -8616,7 +9010,7 @@ mod tests {
                 transcript_started_ms: None,
                 tail: None,
                 transcript_failure: Some(TranscriptFailure::Transport(
-                    "hc RPC `transcript.tail` timed out".into(),
+                    "SSH connection is closed".into(),
                 )),
                 terminal_text: None,
                 terminal_err: None,
@@ -8638,6 +9032,104 @@ mod tests {
             let machine = s.machines.get_untracked().into_iter().next().unwrap();
             assert!(!machine.online);
             assert!(s.retry_at.borrow().contains_key(host_id));
+        });
+    }
+
+    #[test]
+    fn channel_transport_failure_keeps_host_online_without_stale_chat() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.apply_live_refresh(LiveRefreshResult {
+                agent_id: agent_id.to_owned(),
+                host_id: host_id.to_owned(),
+                host_epoch: 0,
+                transcript_path: None,
+                transcript_started_ms: None,
+                tail: None,
+                transcript_failure: Some(TranscriptFailure::Transport(
+                    "hc writer closed".into(),
+                )),
+                terminal_text: None,
+                terminal_err: Some("channel closed".into()),
+            });
+            let agent = s
+                .agents
+                .get_untracked()
+                .into_iter()
+                .find(|a| a.id == agent_id)
+                .expect("session must survive channel failure");
+            assert!(!agent.stale);
+            assert_eq!(agent.transcript_status, TranscriptStatus::Found);
+            assert_eq!(agent.chat.len(), 1);
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(machine.online);
+            assert!(!s.retry_at.borrow().contains_key(host_id));
+        });
+    }
+
+    #[test]
+    fn soft_terminal_stream_loss_reattaches_without_host_offline() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.active_agent_id.set(agent_id.to_owned());
+            s.panel_mode.set(PanelMode::Terminal);
+            *s.terminal_target.borrow_mut() =
+                Some((host_id.to_owned(), "t1".to_owned()));
+            let reset_before = s.terminal_reset_seq.get_untracked();
+
+            s.handle_terminal_stream_loss(host_id, "t1", 0);
+
+            assert_eq!(
+                s.terminal_status.get_untracked(),
+                TerminalStatus::Reconnecting
+            );
+            assert_eq!(s.terminal_reset_seq.get_untracked(), reset_before);
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(machine.online);
+            assert!(!s.retry_at.borrow().contains_key(host_id));
+            assert!(s.terminal_failed_key.borrow().is_some());
+            assert_eq!(s.terminal_retry_attempts.get(), 1);
+            assert!(s.terminal_retry_at.borrow().is_some());
+        });
+    }
+
+    #[test]
+    fn reconnect_attempts_reset_only_after_stable_online_window() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.connect_attempts.borrow_mut().insert(host_id.to_owned(), 3);
+            s.apply_connect_result(
+                host_id,
+                "VPS",
+                0,
+                ConnectResult::Connected {
+                    latency_ms: 5,
+                    fingerprint: "fp".into(),
+                    connection_id: 1,
+                    sessions: Vec::new(),
+                    sync_error: None,
+                },
+                false,
+            );
+            // A single successful connect must not immediately reset backoff.
+            assert_eq!(
+                s.connect_attempts.borrow().get(host_id).copied(),
+                Some(3)
+            );
+            assert!(s.online_since.borrow().contains_key(host_id));
+            *s.online_since
+                .borrow_mut()
+                .get_mut(host_id)
+                .expect("online_since") =
+                Instant::now() - Duration::from_secs(6);
+            s.maybe_reset_reconnect_if_stable(host_id);
+            assert!(!s.connect_attempts.borrow().contains_key(host_id));
         });
     }
 
@@ -9180,7 +9672,15 @@ mod tests {
 
             let before = s.host_epoch(host_id);
             s.apply_environment(Lifecycle::Active, true, NetworkKind::Cellular, 0);
+            // Route changes are debounced: the host stays online until the
+            // pending revalidation actually runs.
+            assert_eq!(s.host_epoch(host_id), before);
+            assert_eq!(s.pending_network_route.get(), Some(NetworkKind::Cellular));
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(machine.online);
+            s.flush_pending_network_route_change();
             assert!(s.host_epoch(host_id) > before);
+            assert_eq!(s.pending_network_route.get(), None);
             let machine = s.machines.get_untracked().into_iter().next().unwrap();
             assert!(!machine.online);
             assert!(machine
@@ -9189,6 +9689,26 @@ mod tests {
                 .is_some_and(|err| err.contains("网络已切换")));
             let agent = s.agents.get_untracked().into_iter().next().unwrap();
             assert!(agent.stale);
+        });
+    }
+
+    #[test]
+    fn network_route_debounce_cancels_when_network_goes_offline() {
+        with_state(|s| {
+            let host_id = "vps";
+            let agent_id = "live:vps:t1";
+            seed_online_live_session(&s, host_id, agent_id);
+            s.apply_environment(Lifecycle::Active, true, NetworkKind::Wifi, 0);
+            s.apply_environment(Lifecycle::Active, true, NetworkKind::Cellular, 0);
+            assert_eq!(s.pending_network_route.get(), Some(NetworkKind::Cellular));
+            let before = s.host_epoch(host_id);
+
+            s.apply_environment(Lifecycle::Active, false, NetworkKind::Cellular, 0);
+            assert_eq!(s.pending_network_route.get(), None);
+            s.flush_pending_network_route_change();
+            assert_eq!(s.host_epoch(host_id), before);
+            let machine = s.machines.get_untracked().into_iter().next().unwrap();
+            assert!(machine.online);
         });
     }
 
