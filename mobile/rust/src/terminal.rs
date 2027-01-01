@@ -76,6 +76,14 @@ impl MobileTerminalSession {
             client.inner().close_stream(channel);
             return Err(format!("failed to start terminal reader: {err}"));
         }
+        // Grant the initial flow-control window, mirroring the desktop
+        // attachment path. Without it a terminal whose first paint is empty
+        // never receives live output after another client types or an agent
+        // streams.
+        if !client.inner().send_credit(channel, 1024 * 1024) {
+            client.inner().close_stream(channel);
+            return Err("failed to grant initial terminal stream credit".to_owned());
+        }
         Ok(Arc::new(Self {
             client,
             channel,
@@ -336,13 +344,14 @@ mod tests {
         assert!(recorded.iter().any(|(ch, kind, data)| {
             *ch == 5 && *kind == yard_hc::FRAME_DATA && data.as_slice() == b"ls\r"
         }));
-        // Credits equal the bytes actually consumed (5 + 6).
+        // Initial window (1 MiB) plus credits for the bytes actually consumed
+        // (5 + 6).
         let credit_total: u32 = recorded
             .iter()
             .filter(|(ch, kind, _)| *ch == 5 && *kind == yard_hc::FRAME_CREDIT)
             .map(|(_, _, data)| u32::from_le_bytes(data[..4].try_into().unwrap()))
             .sum();
-        assert_eq!(credit_total, 11);
+        assert_eq!(credit_total, 1024 * 1024 + 11);
         assert!(recorded.iter().any(|(ch, kind, data)| {
             *ch == 5
                 && *kind == yard_hc::FRAME_RESIZE

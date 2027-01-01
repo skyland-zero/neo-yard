@@ -245,6 +245,11 @@ pub struct AppState {
     pub transcript_watch_handle: Rc<RefCell<Option<std::sync::Arc<MobileTranscriptWatch>>>>,
     /// Generation counter used to stop stale watch loops.
     pub transcript_watch_gen: Rc<Cell<u64>>,
+    /// Generation of an in-flight watch-channel open (guards against poll
+    /// ticks repeatedly replacing the pending watch before it attaches).
+    pub transcript_watch_opening: Rc<RefCell<Option<u64>>>,
+    /// Last terminal activity timestamp for which a transcript re-match ran.
+    pub transcript_activity_seen: Rc<RefCell<HashMap<String, u64>>>,
     /// Per-host cached `transcript_watch` capability probe.
     pub transcript_watch_supported: Rc<RefCell<HashMap<String, bool>>>,
     /// Earliest retry instant after a watch channel failure.
@@ -602,6 +607,7 @@ struct LiveRefreshRequest {
     app_hint: Option<String>,
     pid_hint: Option<u32>,
     start_ts_ms: Option<u64>,
+    activity_ts_ms: Option<u64>,
     transcript_path: Option<String>,
     transcript_cursor: Option<TranscriptCursor>,
     transcript_started_ms: Option<u64>,
@@ -677,19 +683,123 @@ fn transcript_candidate_is_strong(candidate: &TranscriptCandidate) -> bool {
         )
 }
 
+/// Parse a transcript start timestamp embedded in common agent transcript
+/// filenames (Pi: `2026-12-09T14-31-27-661Z_...jsonl`, Codex:
+/// `rollout-2026-12-09T14-31-27-...jsonl`). Older remote `yard-agent`
+/// binaries do not send `session_start_ms`, so this keeps same-cwd session
+/// isolation working without requiring a host-side upgrade.
+fn parse_transcript_path_start_ms(path: &str) -> Option<u64> {
+    let base = path.rsplit(['/', '\\']).next()?;
+    let bytes = base.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    for start in 0..=bytes.len() - 19 {
+        let Some(slice) = base.get(start..start + 19) else {
+            continue;
+        };
+        let b = slice.as_bytes();
+        if b[4] != b'-'
+            || b[7] != b'-'
+            || !matches!(b[10], b'T' | b't')
+            || !matches!(b[13], b'-' | b':')
+            || !matches!(b[16], b'-' | b':')
+        {
+            continue;
+        }
+        let num = |range: std::ops::Range<usize>| -> Option<u32> {
+            let text = slice.get(range)?;
+            if !text.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            text.parse::<u32>().ok()
+        };
+        let Some(year) = num(0..4) else { continue };
+        let Some(month) = num(5..7) else { continue };
+        let Some(day) = num(8..10) else { continue };
+        let Some(hour) = num(11..13) else { continue };
+        let Some(minute) = num(14..16) else { continue };
+        let Some(second) = num(17..19) else { continue };
+        let mut millis = 0u32;
+        let mut rest = start + 19;
+        if bytes
+            .get(rest)
+            .is_some_and(|&c| c == b'.' || c == b'-' || c == b'_')
+        {
+            let frac = base.get(rest + 1..rest + 4)?;
+            if frac.bytes().all(|c| c.is_ascii_digit()) {
+                millis = frac.parse::<u32>().ok()?;
+                rest += 4;
+            }
+        }
+        // A valid filename timestamp is followed by `Z`, `_`, `-` or the end.
+        if bytes
+            .get(rest)
+            .is_some_and(|&c| c.is_ascii_alphanumeric() && !matches!(c, b'Z' | b'z'))
+        {
+            continue;
+        }
+        let date = chrono::NaiveDate::from_ymd_opt(year as i32, month, day)?;
+        let dt = date.and_hms_milli_opt(hour, minute, second, millis)?;
+        return Some(dt.and_utc().timestamp_millis().max(0) as u64);
+    }
+    None
+}
+
+fn transcript_candidate_start_ms(candidate: &TranscriptCandidate) -> Option<u64> {
+    candidate
+        .session_start_ms
+        .or_else(|| parse_transcript_path_start_ms(&candidate.path))
+}
+
 fn transcript_candidate_distance(
     candidate: &TranscriptCandidate,
     start_ts_ms: Option<u64>,
 ) -> Option<u64> {
     let start = start_ts_ms.filter(|&s| s > 0)?;
-    let candidate_start = candidate.session_start_ms?;
+    let candidate_start = transcript_candidate_start_ms(candidate)?;
     Some(candidate_start.abs_diff(start))
+}
+
+/// How far a candidate's file mtime is from the terminal's last observed
+/// activity. The active transcript of a live terminal is the file being
+/// written around that time; a stale same-cwd session file is days off.
+fn transcript_candidate_activity_distance(
+    candidate: &TranscriptCandidate,
+    activity_ts_ms: Option<u64>,
+) -> Option<u64> {
+    let activity = activity_ts_ms.filter(|&s| s > 0)?;
+    let mtime = candidate.mtime_ms?;
+    Some(mtime.abs_diff(activity))
+}
+
+/// A candidate whose file has not been written for this long before the
+/// terminal's last activity cannot be the transcript currently driving it.
+const TRANSCRIPT_ACTIVITY_STALE_MS: u64 = 15 * 60_000;
+/// Within this window of the terminal's last activity a candidate counts as
+/// freshly written (used to allow switching from an old `/new`-replaced file).
+const TRANSCRIPT_ACTIVITY_MATCH_MS: u64 = 5 * 60_000;
+/// A candidate whose start is within this distance of the terminal creation
+/// time is trusted as the initial transcript binding.
+const TRANSCRIPT_START_TRUST_MS: u64 = 10 * 60_000;
+
+fn transcript_candidate_activity_bucket(
+    candidate: &TranscriptCandidate,
+    activity_ts_ms: Option<u64>,
+) -> u8 {
+    match transcript_candidate_activity_distance(candidate, activity_ts_ms) {
+        Some(ms) if ms <= TRANSCRIPT_ACTIVITY_MATCH_MS => 0,
+        Some(ms) if ms <= 60 * 60_000 => 1,
+        Some(_) => 2,
+        None => 3,
+    }
 }
 
 fn pick_transcript_candidate<'a>(
     candidates: &'a [TranscriptCandidate],
     app_hint: Option<&str>,
     start_ts_ms: Option<u64>,
+    activity_ts_ms: Option<u64>,
     claimed_paths: &HashSet<String>,
 ) -> Option<&'a TranscriptCandidate> {
     let hint = normalize_agent_hint(app_hint);
@@ -701,12 +811,27 @@ fn pick_transcript_candidate<'a>(
         if !cwd_scoped || transcript_candidate_is_definitive(candidate) {
             return false;
         }
-        // Prefer the transcript's own first-record timestamp: an older active
-        // session keeps rewriting its file, so a recent mtime alone would let
-        // a brand-new session in the same cwd borrow its conversation.
-        let reference_ms = candidate.session_start_ms.or(candidate.mtime_ms);
+        // Prefer the transcript's own first-record timestamp (or the
+        // filename timestamp when an older yard-agent omits it): an older
+        // active session keeps rewriting its file, so a recent mtime alone
+        // would let a brand-new session in the same cwd borrow its chat.
+        let reference_ms = transcript_candidate_start_ms(candidate).or(candidate.mtime_ms);
         match (start_ts_ms, reference_ms) {
             (Some(start), Some(ts)) if start > 0 => ts.saturating_add(120_000) < start,
+            _ => false,
+        }
+    };
+    let stale_for_activity = |candidate: &TranscriptCandidate| -> bool {
+        if transcript_candidate_is_definitive(candidate) {
+            return false;
+        }
+        match (
+            activity_ts_ms.filter(|&a| a > 0),
+            candidate.mtime_ms,
+        ) {
+            (Some(activity), Some(mtime)) => {
+                mtime.saturating_add(TRANSCRIPT_ACTIVITY_STALE_MS) < activity
+            }
             _ => false,
         }
     };
@@ -730,17 +855,54 @@ fn pick_transcript_candidate<'a>(
             }
             continue;
         }
+        if stale_for_activity(candidate) {
+            continue;
+        }
         let better = match best_strong {
             None => true,
             Some(current) => {
-                match (
-                    transcript_candidate_distance(candidate, start_ts_ms),
-                    transcript_candidate_distance(current, start_ts_ms),
-                ) {
-                    (Some(a), Some(b)) => a < b || (a == b && candidate.score > current.score),
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => candidate.score > current.score,
+                let (new_bucket, cur_bucket) = (
+                    transcript_candidate_activity_bucket(candidate, activity_ts_ms),
+                    transcript_candidate_activity_bucket(current, activity_ts_ms),
+                );
+                if new_bucket != cur_bucket {
+                    new_bucket < cur_bucket
+                } else if new_bucket <= 1 {
+                    // Fresh file: closest to the terminal's last activity wins,
+                    // then the closest session start.
+                    match (
+                        transcript_candidate_activity_distance(candidate, activity_ts_ms),
+                        transcript_candidate_activity_distance(current, activity_ts_ms),
+                    ) {
+                        (Some(a), Some(b)) if a != b => a < b,
+                        _ => match (
+                            transcript_candidate_distance(candidate, start_ts_ms),
+                            transcript_candidate_distance(current, start_ts_ms),
+                        ) {
+                            (Some(a), Some(b)) => {
+                                a < b || (a == b && candidate.score > current.score)
+                            }
+                            (Some(_), None) => true,
+                            (None, Some(_)) => false,
+                            (None, None) => candidate.score > current.score,
+                        },
+                    }
+                } else {
+                    // Stale/no activity metadata: fall back to start proximity.
+                    match (
+                        transcript_candidate_distance(candidate, start_ts_ms),
+                        transcript_candidate_distance(current, start_ts_ms),
+                    ) {
+                        (Some(a), Some(b)) => a < b || (a == b && candidate.score > current.score),
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => {
+                            candidate.score > current.score
+                                || (candidate.score == current.score
+                                    && candidate.mtime_ms.unwrap_or(0)
+                                        > current.mtime_ms.unwrap_or(0))
+                        }
+                    }
                 }
             }
         };
@@ -950,8 +1112,7 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
     // On first open (or for legacy cache entries without a verified session
     // start) re-run matching so a cached path can never keep another
     // session's conversation bound to this one.
-    let need_match = existing_path.is_none()
-        || (request.allow_match && request.transcript_started_ms.is_none());
+    let need_match = existing_path.is_none() || request.allow_match;
     let mut chosen_path: Option<String> = existing_path.clone();
     let mut chosen_started_ms = request.transcript_started_ms;
     if need_match && is_shell {
@@ -971,18 +1132,30 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
                     &candidates,
                     request.app_hint.as_deref(),
                     request.start_ts_ms,
+                    request.activity_ts_ms,
                     &request.claimed_paths,
                 ) {
                     let cand_path = candidate.path.trim().to_owned();
                     let same_as_existing = existing_path
                         .as_deref()
                         .is_some_and(|old| old == cand_path.as_str());
+                    // Allow switching away from an old transcript file (for
+                    // example after `/new` inside the same terminal) when the
+                    // new candidate matches the terminal's latest activity or
+                    // its start timestamp is close to terminal creation.
                     let trustworthy_switch = transcript_candidate_is_definitive(candidate)
                         || transcript_candidate_distance(candidate, request.start_ts_ms)
-                            .is_some_and(|distance| distance <= 10 * 60_000);
+                            .is_some_and(|distance| distance <= TRANSCRIPT_START_TRUST_MS)
+                        || transcript_candidate_activity_distance(
+                            candidate,
+                            request.activity_ts_ms,
+                        )
+                        .is_some_and(|distance| distance <= TRANSCRIPT_ACTIVITY_MATCH_MS);
                     if existing_path.is_none() || same_as_existing || trustworthy_switch {
                         chosen_path = Some(cand_path);
-                        chosen_started_ms = candidate.session_start_ms;
+                        chosen_started_ms = candidate
+                            .session_start_ms
+                            .or_else(|| transcript_candidate_start_ms(candidate));
                     }
                 } else if existing_path.is_none() {
                     result.transcript_failure = Some(TranscriptFailure::NoMatch);
@@ -1029,6 +1202,7 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
                         &candidates,
                         request.app_hint.as_deref(),
                         request.start_ts_ms,
+                        request.activity_ts_ms,
                         &request.claimed_paths,
                     )
                 {
@@ -1037,7 +1211,9 @@ fn live_refresh_worker(core: Arc<MobileCore>, request: LiveRefreshRequest) -> Li
                         && let Ok(tail) = try_tail(&cand_path, None)
                     {
                         result.transcript_path = Some(cand_path);
-                        result.transcript_started_ms = candidate.session_start_ms;
+                        result.transcript_started_ms = candidate
+                            .session_start_ms
+                            .or_else(|| transcript_candidate_start_ms(candidate));
                         result.tail = Some(tail);
                         recovered = true;
                     }
@@ -1335,6 +1511,8 @@ impl AppState {
             live_poll_gen: Rc::new(Cell::new(0)),
             transcript_watch_handle: Rc::new(RefCell::new(None)),
             transcript_watch_gen: Rc::new(Cell::new(0)),
+            transcript_watch_opening: Rc::new(RefCell::new(None)),
+            transcript_activity_seen: Rc::new(RefCell::new(HashMap::new())),
             transcript_watch_supported: Rc::new(RefCell::new(HashMap::new())),
             transcript_watch_retry_at: Rc::new(RefCell::new(None)),
             live_match_retry: Rc::new(RefCell::new(HashMap::new())),
@@ -1395,6 +1573,14 @@ impl AppState {
 
     fn agent_always_visible(&self) -> bool {
         self.runtime_available && window().width.0 >= 700.0
+    }
+
+    /// Whether the Agent panel is currently visible (phone Agent tab or the
+    /// tablet split's always-visible island). Tablet sidebar switches change
+    /// `active_tab` away from `Agent` without hiding the panel, so live
+    /// transcript refresh must key off this instead of `active_tab` alone.
+    fn agent_panel_active(&self) -> bool {
+        self.active_tab.get_untracked() == MobileTab::Agent || self.agent_always_visible()
     }
 
     fn terminal_host_active(&self, host_id: &str) -> bool {
@@ -1533,6 +1719,9 @@ impl AppState {
             .borrow_mut()
             .retain(|id, _| !removed_set.contains(id));
         self.live_match_attempts
+            .borrow_mut()
+            .retain(|id, _| !removed_set.contains(id));
+        self.transcript_activity_seen
             .borrow_mut()
             .retain(|id, _| !removed_set.contains(id));
         if let Some(dir) = self.data_dir.clone() {
@@ -2405,13 +2594,13 @@ impl AppState {
             }
         }
         if transcript_binding_changed
-            && self.active_tab.get_untracked() == MobileTab::Agent
+            && self.agent_panel_active()
             && self.active_agent_id.get_untracked() == result.agent_id
         {
             self.stop_transcript_watch();
         }
         if transport_error.is_none()
-            && self.active_tab.get_untracked() == MobileTab::Agent
+            && self.agent_panel_active()
             && self.active_agent_id.get_untracked() == result.agent_id
             && self.transcript_watch_handle.borrow().is_none()
         {
@@ -2466,6 +2655,18 @@ impl AppState {
         if allow_match {
             self.live_match_attempts.borrow_mut().remove(agent_id);
         }
+        // When a terminal reports fresh activity (turn/status/activity_ms),
+        // re-run matching so a terminal that switched transcript files (for
+        // example `/new` inside Pi/Claude) follows the active file instead of
+        // tailing the stale one forever.
+        if agent.last_activity_ms > 0 {
+            let mut seen = self.transcript_activity_seen.borrow_mut();
+            let previous = seen.get(agent_id).copied().unwrap_or(0);
+            if agent.last_activity_ms > previous {
+                seen.insert(agent_id.to_owned(), agent.last_activity_ms);
+                allow_match = true;
+            }
+        }
         if !allow_match && agent.transcript_path.is_none() && agent.transcript_checked {
             let now = Instant::now();
             let attempt = self
@@ -2513,6 +2714,7 @@ impl AppState {
             app_hint: agent.app_hint.clone(),
             pid_hint: agent.pid_hint,
             start_ts_ms: (agent.created_at_ms > 0).then_some(agent.created_at_ms),
+            activity_ts_ms: (agent.last_activity_ms > 0).then_some(agent.last_activity_ms),
             transcript_path: agent.transcript_path.clone(),
             transcript_cursor: agent.transcript_cursor.clone(),
             transcript_started_ms: agent.transcript_started_ms,
@@ -2567,6 +2769,7 @@ impl AppState {
     fn stop_transcript_watch(&self) {
         self.transcript_watch_gen
             .set(self.transcript_watch_gen.get().wrapping_add(1));
+        *self.transcript_watch_opening.borrow_mut() = None;
         if let Some(watch) = self.transcript_watch_handle.borrow_mut().take() {
             watch.close();
         }
@@ -2577,6 +2780,9 @@ impl AppState {
     /// `transcript_watch`.
     fn start_transcript_watch(&self, agent_id: &str) {
         if self.transcript_watch_handle.borrow().is_some() {
+            return;
+        }
+        if self.transcript_watch_opening.borrow().is_some() {
             return;
         }
         if self
@@ -2620,6 +2826,7 @@ impl AppState {
         }
         let generation = self.transcript_watch_gen.get().wrapping_add(1);
         self.transcript_watch_gen.set(generation);
+        *self.transcript_watch_opening.borrow_mut() = Some(generation);
         let st = self.clone();
         let id = agent_id.to_owned();
         let host = host_id.clone();
@@ -2640,17 +2847,35 @@ impl AppState {
             let watch = match opened {
                 Ok(Ok(Some(watch))) => watch,
                 Ok(Ok(None)) => {
+                    {
+                        let mut opening = st.transcript_watch_opening.borrow_mut();
+                        if *opening == Some(generation) {
+                            *opening = None;
+                        }
+                    }
                     st.transcript_watch_supported
                         .borrow_mut()
                         .insert(host, false);
                     return;
                 }
                 Ok(Err(_)) | Err(_) => {
+                    {
+                        let mut opening = st.transcript_watch_opening.borrow_mut();
+                        if *opening == Some(generation) {
+                            *opening = None;
+                        }
+                    }
                     *st.transcript_watch_retry_at.borrow_mut() =
                         Some(Instant::now() + Duration::from_secs(2));
                     return;
                 }
             };
+            {
+                let mut opening = st.transcript_watch_opening.borrow_mut();
+                if *opening == Some(generation) {
+                    *opening = None;
+                }
+            }
             if st.transcript_watch_gen.get() != generation {
                 watch.close();
                 return;
@@ -2665,7 +2890,7 @@ impl AppState {
                 if st.transcript_watch_gen.get() != generation {
                     break;
                 }
-                if st.active_tab.get_untracked() != MobileTab::Agent
+                if !st.agent_panel_active()
                     || st.active_agent_id.get_untracked() != id
                     || !st.host_is_online(&host)
                 {
@@ -2693,7 +2918,7 @@ impl AppState {
             if still_ours {
                 *st.transcript_watch_retry_at.borrow_mut() =
                     Some(Instant::now() + Duration::from_secs(2));
-                let active = st.active_tab.get_untracked() == MobileTab::Agent
+                let active = st.agent_panel_active()
                     && st.active_agent_id.get_untracked() == id
                     && st.host_is_online(&host);
                 if active {
@@ -2797,7 +3022,14 @@ impl AppState {
                         .unwrap_or((false, false))
                 });
                 let delay_ms = if watch_active {
-                    8000
+                    // The streaming watch is the primary path; keep a short
+                    // safety reconciliation so a silently broken watch cannot
+                    // freeze cross-client updates for long.
+                    if st.panel_mode.get_untracked() == PanelMode::Chat {
+                        2000
+                    } else {
+                        3000
+                    }
                 } else if st.panel_mode.get_untracked() == PanelMode::Chat {
                     // Poll fast only when there is a transcript to tail; a
                     // session waiting for its first match backs off instead
@@ -2816,7 +3048,7 @@ impl AppState {
                 if st.live_poll_gen.get() != generation {
                     break;
                 }
-                if st.active_tab.get_untracked() != MobileTab::Agent {
+                if !st.agent_panel_active() {
                     break;
                 }
                 if st.active_agent_id.get_untracked() != id {
@@ -5427,7 +5659,7 @@ impl AppState {
                 self.reset_terminal_failure();
                 self.request_terminal_sync();
             }
-            if (self.active_tab.get_untracked() == MobileTab::Agent || self.agent_always_visible())
+            if self.agent_panel_active()
                 && let Some(agent) = self.active_agent.get_untracked()
                 && agent.is_live
             {
@@ -5598,9 +5830,30 @@ impl AppState {
         let list = serde_json::json!({ "terminals": terminals });
         let incoming = core_io::map_hc_terminal_list(host_id, &machine_name, &list);
         let count = incoming.len() as u32;
+        let active_id = self.active_agent_id.get_untracked();
+        let active_before = self.agents.with_untracked(|list| {
+            list.iter()
+                .find(|a| {
+                    a.id == active_id && a.machine_id.as_deref() == Some(host_id)
+                })
+                .map(|a| (a.status, a.turn, a.last_activity_ms))
+        });
         self.agents.update(|list| {
             let existing = std::mem::take(list);
             *list = core_io::merge_live_sessions(existing, host_id, &machine_name, incoming);
+        });
+        let active_changed = active_before.is_some_and(|(status, turn, activity)| {
+            self.agents.with_untracked(|list| {
+                list.iter()
+                    .find(|a| {
+                        a.id == active_id && a.machine_id.as_deref() == Some(host_id)
+                    })
+                    .is_some_and(|a| {
+                        a.status != status
+                            || a.turn != turn
+                            || a.last_activity_ms != activity
+                    })
+            })
         });
         self.machines.update(|list| {
             for m in list.iter_mut() {
@@ -5631,6 +5884,12 @@ impl AppState {
             .insert(host_id.to_owned(), version);
         self.dispatch_queued_prompts(host_id);
         self.mark_cache_dirty();
+        // Desktop input/output changes the terminal's turn/status/activity;
+        // refresh the active transcript immediately (and allow re-matching so
+        // a switched transcript file is followed right away).
+        if active_changed && self.agent_panel_active() {
+            self.refresh_live_agent(&active_id, true);
+        }
         if let Some((target_host, address)) = self.terminal_target.borrow().clone()
             && target_host == host_id
             && !live_addresses.contains(&address)
@@ -6977,25 +7236,26 @@ mod tests {
             size_bytes: 10,
         };
         assert_eq!(
-            pick_transcript_candidate(&[wrong.clone(), own.clone()], Some("pi"), None, &HashSet::new())
+            pick_transcript_candidate(&[wrong.clone(), own.clone()], Some("pi"), None, None, &HashSet::new())
                 .map(|c| c.path.as_str()),
             Some(own.path.as_str())
         );
         // A new session with no file of its own must not borrow another
         // directory's recent transcript.
-        assert!(pick_transcript_candidate(&[wrong.clone()], Some("pi"), None, &HashSet::new()).is_none());
+        assert!(pick_transcript_candidate(&[wrong.clone()], Some("pi"), None, None, &HashSet::new()).is_none());
         // A session started after an old same-cwd file must wait for its own
         // transcript instead of attaching the older conversation.
         assert!(pick_transcript_candidate(
             &[own.clone()],
             Some("pi"),
             Some(10_000_000),
+            None,
             &HashSet::new()
         )
         .is_none());
         // A fresh same-cwd file created around session start is accepted.
         assert_eq!(
-            pick_transcript_candidate(&[own.clone()], Some("pi"), Some(1_500), &HashSet::new())
+            pick_transcript_candidate(&[own.clone()], Some("pi"), Some(1_500), None, &HashSet::new())
                 .map(|c| c.path.as_str()),
             Some(own.path.as_str())
         );
@@ -7011,7 +7271,7 @@ mod tests {
             size_bytes: 100,
         };
         assert_eq!(
-            pick_transcript_candidate(&[opencode_cmdline.clone()], Some("opencode"), None, &HashSet::new())
+            pick_transcript_candidate(&[opencode_cmdline.clone()], Some("opencode"), None, None, &HashSet::new())
                 .map(|c| c.path.as_str()),
             Some(opencode_cmdline.path.as_str())
         );
@@ -7021,9 +7281,82 @@ mod tests {
             ..wrong
         };
         assert_eq!(
-            pick_transcript_candidate(&[agy.clone()], Some("antigravity"), None, &HashSet::new())
+            pick_transcript_candidate(&[agy.clone()], Some("antigravity"), None, None, &HashSet::new())
                 .map(|c| c.path.as_str()),
             Some(agy.path.as_str())
+        );
+    }
+
+    #[test]
+    fn transcript_candidate_follows_active_file_after_pi_session_switch() {
+        use yard_core::{TranscriptCandidate, TranscriptSource};
+        let make = |name: &str, mtime_ms: u64, score: i32| TranscriptCandidate {
+            path: format!("/root/.pi/agent/sessions/--home--/{name}"),
+            source: TranscriptSource::Pi,
+            mtime_ms: Some(mtime_ms),
+            session_start_ms: None,
+            score,
+            reason: "pi sessions dir; session cwd matches; app hint matches".into(),
+            size_bytes: 100,
+        };
+        let t16_file = make(
+            "2026-12-09T14-31-27-661Z_01a25b37.jsonl",
+            1_798_784_391_116,
+            105,
+        );
+        let old_t17_file = make(
+            "2026-12-09T14-48-31-530Z_01a25b47.jsonl",
+            1_796_907_843_872,
+            117,
+        );
+        let active_t17_file = make(
+            "2026-12-10T13-04-06-482Z_01a2600d.jsonl",
+            1_798_784_303_218,
+            105,
+        );
+        assert_eq!(
+            parse_transcript_path_start_ms(&t16_file.path),
+            Some(1_796_826_687_661)
+        );
+        assert_eq!(
+            parse_transcript_path_start_ms(&old_t17_file.path),
+            Some(1_796_827_711_530)
+        );
+        assert_eq!(
+            parse_transcript_path_start_ms(&active_t17_file.path),
+            Some(1_796_907_846_482)
+        );
+        let all = [
+            t16_file.clone(),
+            old_t17_file.clone(),
+            active_t17_file.clone(),
+        ];
+        // Terminal t17 was created just before the old 22:48 transcript, then
+        // `/new` switched it to the newer file that is still being written.
+        // The stale old file must not win just because its start is nearer.
+        assert_eq!(
+            pick_transcript_candidate(
+                &all,
+                Some("pi"),
+                Some(1_796_827_708_807),
+                Some(1_798_784_303_222),
+                &HashSet::new(),
+            )
+            .map(|c| c.path.as_str()),
+            Some(active_t17_file.path.as_str())
+        );
+        // Terminal t16 is actively writing its own file while t17's file is
+        // slightly newer; activity proximity + start isolation keeps t16.
+        assert_eq!(
+            pick_transcript_candidate(
+                &all,
+                Some("pi"),
+                Some(1_796_729_074_917),
+                Some(1_798_784_391_116),
+                &HashSet::new(),
+            )
+            .map(|c| c.path.as_str()),
+            Some(t16_file.path.as_str())
         );
     }
 
@@ -7046,13 +7379,13 @@ mod tests {
         // Session A (started at 1_000_000) picks its own older transcript even
         // though B's file has a higher mtime-based score.
         assert_eq!(
-            pick_transcript_candidate(&both, Some("claude"), Some(1_000_500), &HashSet::new())
+            pick_transcript_candidate(&both, Some("claude"), Some(1_000_500), None, &HashSet::new())
                 .map(|c| c.path.as_str()),
             Some(a.path.as_str())
         );
         // Session B (started later) rejects A's older conversation and picks B.
         assert_eq!(
-            pick_transcript_candidate(&both, Some("claude"), Some(5_000_500), &HashSet::new())
+            pick_transcript_candidate(&both, Some("claude"), Some(5_000_500), None, &HashSet::new())
                 .map(|c| c.path.as_str()),
             Some(b.path.as_str())
         );
@@ -7060,12 +7393,12 @@ mod tests {
         let mut claimed = HashSet::new();
         claimed.insert(a.path.clone());
         assert_eq!(
-            pick_transcript_candidate(&both, Some("claude"), Some(1_000_500), &claimed)
+            pick_transcript_candidate(&both, Some("claude"), Some(1_000_500), None, &claimed)
                 .map(|c| c.path.as_str()),
             Some(b.path.as_str())
         );
         assert!(
-            pick_transcript_candidate(&[a.clone()], Some("claude"), Some(1_000_500), &claimed)
+            pick_transcript_candidate(&[a.clone()], Some("claude"), Some(1_000_500), None, &claimed)
                 .is_none()
         );
     }
