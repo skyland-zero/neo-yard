@@ -1,8 +1,8 @@
 {
   "name": "Yard",
   "id": "com.skyland.neoyard.mobile",
-  "version": "0.0.19",
-  "build": 19,
+  "version": "0.0.20",
+  "build": 20,
   "appearance": "light",
   "theme": "theme.json",
   "capabilities": {
