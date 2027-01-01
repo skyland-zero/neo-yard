@@ -32,6 +32,11 @@ on:
         description: "Publish a GitHub Release (dispatch: Android creates android-v<version>)"
         type: boolean
         default: false
+      abi:
+        description: "Android ABI (x86_64 is for emulator/test builds only; publishing requires arm64-v8a)"
+        type: choice
+        options: [arm64-v8a, x86_64]
+        default: arm64-v8a
 
 permissions:
   contents: read
@@ -64,6 +69,7 @@ jobs:
       release_kind: ${{ steps.meta.outputs.release_kind }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       publish: ${{ steps.meta.outputs.publish }}
+      abi: ${{ steps.meta.outputs.abi }}
     steps:
       - uses: actions/checkout@v4
 
@@ -71,6 +77,7 @@ jobs:
         env:
           DISPATCH_TARGET: ${{ inputs.target || 'all' }}
           DISPATCH_PUBLISH: ${{ inputs.publish || 'false' }}
+          DISPATCH_ABI: ${{ inputs.abi || 'arm64-v8a' }}
         run: |
           set -euo pipefail
           read -r cargo_ver nsh_ver mob_cargo_ver mob_nsh_ver agent_ver < <(python3 - <<'PY'
@@ -87,6 +94,7 @@ jobs:
           publish="false"
           release_tag=""
           version=""
+          abi="arm64-v8a"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             publish="true"
             case "$GITHUB_REF_NAME" in
@@ -129,6 +137,7 @@ jobs:
           elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             target="${DISPATCH_TARGET:-all}"
             publish="${DISPATCH_PUBLISH:-false}"
+            abi="${DISPATCH_ABI:-arm64-v8a}"
             if [ "$publish" != "true" ] && [ "$publish" != "false" ]; then
               echo "::error::Invalid publish input: $publish"
               exit 1
@@ -141,6 +150,10 @@ jobs:
               fi
               version="$mob_cargo_ver"
               release_tag="android-v${version}"
+              if [ "$publish" = "true" ] && [ "$abi" != "arm64-v8a" ]; then
+                echo "::error::Publishing Android releases requires abi=arm64-v8a (got $abi)"
+                exit 1
+              fi
             elif [ "$target" = "all" ]; then
               release_kind="all"
               if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
@@ -178,7 +191,8 @@ jobs:
           echo "release_kind=$release_kind" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "Resolved kind=$release_kind version=$version build=$build prerelease=$prerelease publish=$publish tag=$release_tag (yard-agent=$agent_ver)"
+          echo "abi=$abi" >> "$GITHUB_OUTPUT"
+          echo "Resolved kind=$release_kind version=$version build=$build prerelease=$prerelease publish=$publish abi=$abi tag=$release_tag (yard-agent=$agent_ver)"
 
   agent-linux:
     name: Build yard-agent (linux-x86_64)
@@ -397,6 +411,7 @@ jobs:
     env:
       APP_VERSION: ${{ needs.validate.outputs.version }}
       APP_BUILD: ${{ needs.validate.outputs.build }}
+      ANDROID_ABI: ${{ needs.validate.outputs.abi }}
     steps:
       - uses: actions/checkout@v4
 
@@ -458,7 +473,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-android-raw dist-android
-          args=(package mobile --target android --abi arm64-v8a --app-version "$APP_VERSION" --build "$APP_BUILD" -o dist-android-raw)
+          args=(package mobile --target android --abi "$ANDROID_ABI" --app-version "$APP_VERSION" --build "$APP_BUILD" -o dist-android-raw)
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$NSH_KEYSTORE_PASSWORD" ]; then
             ks="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ks"
@@ -473,13 +488,18 @@ jobs:
             echo "::error::No APK produced by nsh package"
             exit 1
           fi
-          cp "$apk" "dist-android/Yard-${APP_VERSION}-android-aarch64.apk"
-          cp "$apk" dist-android/neo-yard-android-arm64-v8a.apk
+          case "$ANDROID_ABI" in
+            arm64-v8a) abi_platform="aarch64" ;;
+            x86_64) abi_platform="x86_64" ;;
+            *) echo "::error::Unsupported Android ABI: $ANDROID_ABI"; exit 1 ;;
+          esac
+          cp "$apk" "dist-android/Yard-${APP_VERSION}-android-${abi_platform}.apk"
+          cp "$apk" "dist-android/neo-yard-android-${ANDROID_ABI}.apk"
           ls -lh dist-android/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: neo-yard-android-arm64-v8a.apk
+          name: neo-yard-android-${{ needs.validate.outputs.abi }}.apk
           path: dist-android/
           if-no-files-found: error
 
@@ -608,7 +628,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: neo-yard-android-arm64-v8a.apk
+          name: neo-yard-android-${{ needs.validate.outputs.abi }}.apk
           path: dist
 
       - name: Generate release notes
