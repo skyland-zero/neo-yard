@@ -444,6 +444,71 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyEle
     .into_element()
 }
 
+/// Floating Terminal KeyStrip dock (status capsule + key row). Only built
+/// while Terminal mode is active so it can never paint over or intercept taps
+/// from the Chat composer; the Terminal layer still animates its entrance.
+fn terminal_key_dock(
+    state: &AppState,
+    anim: Anim,
+    tablet: bool,
+    key_wrap_h: Signal<f32>,
+) -> View {
+    let st_key_pe = state.clone();
+    let st_key_measure = key_wrap_h;
+    let key_wrap = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(relative(1.0))
+        .pb(px(8.0))
+        .flex_col()
+        .gap(px(6.0))
+        .pointer_events(move || {
+            if st_key_pe.panel_mode.get() == PanelMode::Terminal {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
+        .on_layout(move |frame: &Bounds<Points>| {
+            let h = frame.size.height.0;
+            if (st_key_measure.get_untracked() - h).abs() > 1.0 {
+                st_key_measure.set(h);
+            }
+        })
+        .child(docked_status_pill(state, tablet, PanelMode::Terminal))
+        .child(key_strip(state));
+
+    // The outer dock container rides the IME via GPU `translate_y` (zero Taffy
+    // layout passes per keyboard frame). The keyboard offset must live on this
+    // outermost dock view: translating an inner wrapper leaves the dock's native
+    // frame at the bottom, so when the keyboard lifts it visually above that
+    // frame, Android hit-testing skips it and taps (e.g. the send button) fall
+    // through to the chat list behind and only dismiss the keyboard. The
+    // entrance slide stays on the inner wrapper so each view binds one
+    // translateY animation.
+    view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .px(px(14.0))
+        .pb(px(10.0))
+        .z_index(20)
+        .pointer_events(PointerEvents::BoxNone)
+        .bind_opacity(&anim.agent_visible)
+        .bind_translate_y(&anim.keyboard_y)
+        .child(
+            view()
+                .relative()
+                .pointer_events(PointerEvents::BoxNone)
+                .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
+                .child(key_wrap),
+        )
+}
+
 pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     // Trigger one background transcript/terminal fetch whenever a live session
     // enters the AgentPanel (the state action also starts the adaptive poll loop).
@@ -1009,9 +1074,6 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             };
             px(st_term_pb_key.get() + 10.0 + kb)
         })
-        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
-        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
-        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
         .pointer_events(move || {
             if st_term_pe.panel_mode.get() == PanelMode::Terminal {
                 PointerEvents::Auto
@@ -1021,65 +1083,40 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         })
         .child(terminal_view(state, tablet));
 
-    // Terminal-only floating KeyStrip (docked status capsule + key row). It
-    // still rides the IME via the outer GPU transform so the PTY pane can keep
-    // its debounced resize height while the strip itself tracks keyboard
-    // frames.
-    let st_key_pe = state.clone();
-    let st_key_measure = key_wrap_h;
-    let key_wrap = view()
+    // Build the KeyStrip only in Terminal mode: the dynamic node unmounts it
+    // completely in Chat, so it cannot leak over or block the chat composer.
+    let st_term_dock_mode = state.clone();
+    let terminal_dock = dynamic(move || {
+        if st_term_dock_mode.panel_mode.get() != PanelMode::Terminal {
+            return None;
+        }
+        Some(terminal_key_dock(
+            &st_term_dock_mode,
+            anim,
+            tablet,
+            key_wrap_h,
+        ))
+    });
+
+    // One Terminal layer owns the panel-mode opacity/transform and pointer
+    // gating for both the terminal surface and its KeyStrip, so the strip can
+    // never leak into Chat or sit above the chat composer.
+    let st_term_layer_pe = state.clone();
+    let terminal_layer = view()
         .absolute()
-        .left_0()
-        .right_0()
-        .bottom(relative(1.0))
-        .pb(px(8.0))
-        .flex_col()
-        .gap(px(6.0))
+        .inset_0()
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
+        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
         .pointer_events(move || {
-            if st_key_pe.panel_mode.get() == PanelMode::Terminal {
+            if st_term_layer_pe.panel_mode.get() == PanelMode::Terminal {
                 PointerEvents::Auto
             } else {
                 PointerEvents::None
             }
         })
-        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
-        .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
-        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
-        .on_layout(move |frame: &Bounds<Points>| {
-            let h = frame.size.height.0;
-            if (st_key_measure.get_untracked() - h).abs() > 1.0 {
-                st_key_measure.set(h);
-            }
-        })
-        .child(docked_status_pill(state, tablet, PanelMode::Terminal))
-        .child(key_strip(state));
-
-    // The outer dock container rides the IME via GPU `translate_y` (zero Taffy
-    // layout passes per keyboard frame). The keyboard offset must live on this
-    // outermost dock view: translating an inner wrapper leaves the dock's native
-    // frame at the bottom, so when the keyboard lifts it visually above that
-    // frame, Android hit-testing skips it and taps (e.g. the send button) fall
-    // through to the chat list behind and only dismiss the keyboard. The
-    // entrance slide stays on the inner wrapper so each view binds one
-    // translateY animation.
-    let terminal_dock = view()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .px(px(14.0))
-        .pb(px(10.0))
-        .z_index(20)
-        .pointer_events(PointerEvents::BoxNone)
-        .bind_opacity(&anim.agent_visible)
-        .bind_translate_y(&anim.keyboard_y)
-        .child(
-            view()
-                .relative()
-                .pointer_events(PointerEvents::BoxNone)
-                .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
-                .child(key_wrap),
-        );
+        .child(terminal_pane)
+        .child(terminal_dock);
 
     let st_drawer_en = state.clone();
     let st_drawer_start = state.clone();
@@ -1107,10 +1144,9 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             settle_drawer(&st_drawer_end, anim, open, x, e.velocity_x);
         })
         .child(chat_pane)
-        .child(terminal_pane)
+        .child(terminal_layer)
         .child(top_bar)
         .child(quick_tab_strip(state, anim, tablet))
-        .child(terminal_dock)
 }
 
 #[cfg(test)]
