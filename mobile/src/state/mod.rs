@@ -227,6 +227,14 @@ pub struct AppState {
     pub settled_keyboard_lift: Signal<f32>,
     /// Incremented whenever the active chat view should scroll to the newest message (e.g. on send).
     pub chat_scroll_to_end_seq: Signal<u64>,
+    /// Whether the next `chat_scroll_to_end_seq` jump should animate smoothly.
+    pub chat_scroll_next_animated: Rc<Cell<bool>>,
+    /// Whether the active chat list is anchored to the newest message.
+    pub chat_follow_mode: Signal<bool>,
+    /// Whether the user has scrolled far enough up to show the jump-to-bottom pill.
+    pub chat_can_jump_bottom: Signal<bool>,
+    /// New messages/appends received while `chat_follow_mode` is `false`.
+    pub chat_unread_count: Signal<u32>,
     /// Whether the New Session sheet is showing its remote directory picker.
     pub new_session_dir_picker_open: Signal<bool>,
     pub detected_agents_by_host:
@@ -674,6 +682,10 @@ impl AppState {
             agent_dock_h: signal(88.0),
             settled_keyboard_lift: signal(0.0),
             chat_scroll_to_end_seq: signal(0),
+            chat_scroll_next_animated: Rc::new(Cell::new(false)),
+            chat_follow_mode: signal(true),
+            chat_can_jump_bottom: signal(false),
+            chat_unread_count: signal(0),
             new_session_dir_picker_open: signal(false),
             detected_agents_by_host: signal(HashMap::new()),
             agents_probing_host: signal(None),

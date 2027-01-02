@@ -240,7 +240,12 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
 
 /// Single-source-of-truth status capsule docked directly above `ComposeBar`
 /// (Chat) or `KeyStrip` (Terminal). Only renders while `show_strip()` is true.
-fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyElement {
+fn docked_status_pill(
+    state: &AppState,
+    tablet: bool,
+    mode: PanelMode,
+    pad_bottom: f32,
+) -> AnyElement {
     let st_display = state.clone();
     let display_state =
         computed(move || crate::session_status::active_dock_display(&st_display, mode));
@@ -437,10 +442,163 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyEle
             view()
                 .w(relative(1.0))
                 .items_start()
+                .pb(px(pad_bottom))
                 .pointer_events(PointerEvents::BoxNone)
                 .bind_opacity(&progress_view)
                 .bind_translate_y(&progress_view.interpolate(&[0.0, 1.0], &[6.0, 0.0]))
                 .child(row),
+        )
+    })
+    .into_element()
+}
+
+fn format_unread_badge(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1..=99 => Some(count.to_string()),
+        _ => Some("99+".to_owned()),
+    }
+}
+
+/// Right-aligned Liquid Glass jump-to-bottom pill sharing the status row above
+/// `ComposeBar`. Appears only when scrolled up away from the newest message,
+/// and displays a compact unread counter when new messages arrive while detached.
+fn chat_scroll_bottom_pill(state: &AppState) -> AnyElement {
+    let progress = animated_value(0.0);
+    let mounted = signal(false);
+
+    {
+        let st = state.clone();
+        let sp = progress.clone();
+        let sm = mounted;
+        let seq_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        effect(move || {
+            let visible = st.panel_mode.get() == PanelMode::Chat && st.chat_can_jump_bottom.get();
+            let motion = st.motion_mode.get_untracked();
+            let anim = motion_enabled(motion);
+            let g = seq_gen.get().wrapping_add(1);
+            seq_gen.set(g);
+            let gen_ref = seq_gen.clone();
+            let sp_run = sp.clone();
+            spawn(async move {
+                if gen_ref.get() != g {
+                    return;
+                }
+                if visible {
+                    let was_mounted = sm.get_untracked();
+                    sm.set(true);
+                    if !was_mounted {
+                        if anim {
+                            sp_run.set(0.0);
+                            sp_run.spring(1.0, spring_for(motion, "snappy"));
+                        } else {
+                            sp_run.set(1.0);
+                        }
+                    } else if anim {
+                        sp_run.spring(1.0, spring_for(motion, "snappy"));
+                    } else {
+                        sp_run.set(1.0);
+                    }
+                } else if anim {
+                    sp_run.spring(0.0, spring_for(motion, "snappy"));
+                    timer(std::time::Duration::from_millis(160)).await;
+                    if gen_ref.get() == g
+                        && !(st.panel_mode.get_untracked() == PanelMode::Chat
+                            && st.chat_can_jump_bottom.get_untracked())
+                    {
+                        sm.set(false);
+                    }
+                } else {
+                    sp_run.set(0.0);
+                    sm.set(false);
+                }
+            });
+        });
+    }
+
+    let st_slot = state.clone();
+    let progress_view = progress.clone();
+    dynamic(move || {
+        if !mounted.get() {
+            return None;
+        }
+        let st_press = st_slot.clone();
+        let st_lbl = st_slot.clone();
+        let st_body = st_slot.clone();
+        let st_motion = st_slot.clone();
+        let pill = glass_surface(
+            &st_slot,
+            GlassOpts::new(radius::FULL).strong().interactive(),
+            dynamic(move || {
+                let badge = format_unread_badge(st_body.chat_unread_count.get());
+                let st_badge = st_body.clone();
+                let st_ico = st_body.clone();
+                let mut inner = view()
+                    .h(px(30.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .pointer_events(PointerEvents::None);
+                if let Some(count_text) = badge {
+                    inner = inner
+                        .pl(px(6.0))
+                        .pr(px(8.0))
+                        .child(
+                            view()
+                                .min_w(px(18.0))
+                                .h(px(18.0))
+                                .px(px(5.0))
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .bg(move || st_badge.palette.get().primary)
+                                .child(
+                                    text(count_text)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgba_u8(255, 255, 255, 1.0)),
+                                ),
+                        )
+                        .child(icon(IconName::ChevronDown, 13.0, move || {
+                            st_ico.palette.get().fg_secondary
+                        }));
+                } else {
+                    inner = inner.w(px(30.0)).child(icon(
+                        IconName::ChevronDown,
+                        14.0,
+                        move || st_ico.palette.get().fg_secondary,
+                    ));
+                }
+                inner
+            }),
+        )
+        .role(AccessibilityRole::Button)
+        .label(move || st_lbl.t("chat.scrollToBottom"))
+        .h(px(30.0))
+        .flex_shrink_0()
+        .transition()
+        .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+        .active(|s| s.scale(0.92))
+        .on_press(move || {
+            st_press.chat_follow_mode.set(true);
+            st_press.chat_unread_count.set(0);
+            st_press.chat_can_jump_bottom.set(false);
+            st_press.chat_scroll_next_animated.set(true);
+            st_press
+                .chat_scroll_to_end_seq
+                .update(|n| *n = n.wrapping_add(1));
+        });
+
+        Some(
+            view()
+                .flex_shrink_0()
+                .pb(px(6.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .bind_opacity(&progress_view)
+                .bind_scale(&progress_view.interpolate(&[0.0, 1.0], &[0.86, 1.0]))
+                .bind_translate_y(&progress_view.interpolate(&[0.0, 1.0], &[6.0, 0.0]))
+                .child(pill),
         )
     })
     .into_element()
@@ -469,7 +627,7 @@ fn terminal_dock_content(
                 st_key_measure.set(h);
             }
         })
-        .child(docked_status_pill(state, tablet, PanelMode::Terminal))
+        .child(docked_status_pill(state, tablet, PanelMode::Terminal, 0.0))
         .child(key_strip(state));
 
     view()
@@ -505,6 +663,7 @@ fn chat_dock_content(state: &AppState, anim: Anim, tablet: bool) -> View {
         Some(
             view()
                 .w(relative(1.0))
+                .pb(px(6.0))
                 .bind_opacity(&anim.approval)
                 .bind_translate_y(&anim.approval.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
                 .bind_scale(&anim.approval.interpolate(&[0.0, 1.0], &[0.97, 1.0]))
@@ -512,11 +671,27 @@ fn chat_dock_content(state: &AppState, anim: Anim, tablet: bool) -> View {
         )
     });
     let st_chat_pe = state.clone();
-    let status_pill_wrap = docked_status_pill(state, tablet, PanelMode::Chat);
+    let status_pill_wrap = docked_status_pill(state, tablet, PanelMode::Chat, 6.0);
+    let jump_pill_wrap = chat_scroll_bottom_pill(state);
+    let status_and_jump_row = view()
+        .w(relative(1.0))
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .gap(px(8.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .items_start()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(status_pill_wrap),
+        )
+        .child(jump_pill_wrap);
     view()
         .w(relative(1.0))
         .flex_col()
-        .gap(px(6.0))
         .pointer_events(move || {
             if st_chat_pe.panel_mode.get() == PanelMode::Chat {
                 PointerEvents::BoxNone
@@ -533,7 +708,7 @@ fn chat_dock_content(state: &AppState, anim: Anim, tablet: bool) -> View {
             }
         })
         .child(approval_wrap)
-        .child(status_pill_wrap)
+        .child(status_and_jump_row)
         .child(compose_bar(state))
 }
 
@@ -1185,6 +1360,14 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_badge_formats_bounds() {
+        assert_eq!(format_unread_badge(0), None);
+        assert_eq!(format_unread_badge(3), Some("3".to_owned()));
+        assert_eq!(format_unread_badge(99), Some("99".to_owned()));
+        assert_eq!(format_unread_badge(120), Some("99+".to_owned()));
+    }
 
     #[test]
     fn mode_toggle_switches_between_chat_and_terminal() {

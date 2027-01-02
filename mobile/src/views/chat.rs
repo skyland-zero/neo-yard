@@ -2091,6 +2091,91 @@ fn chat_empty_bottom_padding(dock_h: f32, safe_bottom_extra: f32) -> f32 {
     (dock_h + 34.0).max(116.0) + safe_bottom_extra.max(0.0)
 }
 
+/// Hysteresis thresholds (in logical points) for auto-following the newest
+/// chat message. Scrolling past `FOLLOW_DETACH_PX` detaches so history reading
+/// is never interrupted; scrolling or coasting back within `FOLLOW_REATTACH_PX`
+/// resumes auto-follow automatically.
+const FOLLOW_DETACH_PX: f32 = 140.0;
+const FOLLOW_REATTACH_PX: f32 = 96.0;
+
+/// Compact snapshot of the active chat list's tail so streaming text growth
+/// and same-group tool appends trigger auto-follow even when `rows.len()` stays
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ChatTailSig {
+    row_count: usize,
+    last_key: String,
+    last_members: usize,
+    last_content_len: usize,
+}
+
+fn item_content_len(item: &ChatItem) -> usize {
+    match item {
+        ChatItem::User { text, time, .. } => text.len() + time.len(),
+        ChatItem::Thought { text, duration, .. } => text.len() + duration.len(),
+        ChatItem::Tool {
+            name,
+            summary,
+            output,
+            diff,
+            ..
+        } => {
+            name.len()
+                + summary.len()
+                + output.as_deref().map_or(0, str::len)
+                + diff.as_deref().map_or(0, str::len)
+        }
+        ChatItem::Assistant { text, .. }
+        | ChatItem::SystemNote { text, .. }
+        | ChatItem::RawFallback { text, .. } => text.len(),
+    }
+}
+
+fn chat_tail_sig(rows: &[ChatRow]) -> ChatTailSig {
+    let Some(last) = rows.last() else {
+        return ChatTailSig::default();
+    };
+    let (last_members, last_content_len) = match last {
+        ChatRow::Item(item) => (1, item_content_len(item)),
+        ChatRow::MinimalGroup { items, .. } | ChatRow::ToolGroup { items, .. } => {
+            (items.len(), items.iter().map(item_content_len).sum())
+        }
+    };
+    ChatTailSig {
+        row_count: rows.len(),
+        last_key: last.key(),
+        last_members,
+        last_content_len,
+    }
+}
+
+fn distance_from_end(offset_y: f32, viewport_h: f32, content_h: f32) -> f32 {
+    (content_h - viewport_h - offset_y).max(0.0)
+}
+
+fn next_follow_state(currently_following: bool, distance: f32, user_scroll: bool) -> bool {
+    if distance <= FOLLOW_REATTACH_PX {
+        true
+    } else if currently_following && user_scroll && distance > FOLLOW_DETACH_PX {
+        false
+    } else {
+        currently_following
+    }
+}
+
+/// How many new messages arrived between two tail snapshots while detached.
+fn unread_delta(prev: &ChatTailSig, next: &ChatTailSig, current_unread: u32) -> u32 {
+    if next.row_count > prev.row_count {
+        (next.row_count - prev.row_count) as u32
+    } else if next.row_count == prev.row_count && next.last_members > prev.last_members {
+        (next.last_members - prev.last_members) as u32
+    } else if next.last_key != prev.last_key || next.last_content_len > prev.last_content_len {
+        u32::from(current_unread == 0)
+    } else {
+        0
+    }
+}
+
 /// Whether the chat list should explicitly jump to the end when the floating
 /// dock grows (`ApprovalBar`, status capsule, multiline composer, queue row).
 /// Only fires while the user was already anchored near the end so reading
@@ -2133,25 +2218,59 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
     let st_gap = state.clone();
     let st_dock_pb = state.clone();
     let list_ref = element_ref();
-    let near_end = std::rc::Rc::new(std::cell::Cell::new(true));
+    let follow_local = std::rc::Rc::new(std::cell::Cell::new(true));
     let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
+    let momentum = std::rc::Rc::new(std::cell::Cell::new(false));
     let scroll_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let last_metrics = std::rc::Rc::new(std::cell::Cell::new((0.0f32, 0.0f32, 0.0f32)));
+    let ignore_scroll_until =
+        std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+    let last_auto_jump = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+
+    let set_follow_flags = {
+        let fl = follow_local.clone();
+        let st_flags = state.clone();
+        move |follow: bool, clear_unread: bool| {
+            fl.set(follow);
+            if st_flags.chat_follow_mode.get_untracked() != follow {
+                st_flags.chat_follow_mode.set(follow);
+            }
+            let show_jump = !follow;
+            if st_flags.chat_can_jump_bottom.get_untracked() != show_jump {
+                st_flags.chat_can_jump_bottom.set(show_jump);
+            }
+            if clear_unread && st_flags.chat_unread_count.get_untracked() != 0 {
+                st_flags.chat_unread_count.set(0);
+            }
+        }
+    };
+    let set_follow_scroll = set_follow_flags.clone();
+    let set_follow_end = set_follow_flags.clone();
+    let set_follow_momentum = set_follow_flags.clone();
+
     let drag_start = dragging.clone();
     let drag_end = dragging.clone();
-    let drag_momentum_end = dragging.clone();
     let drag_scroll = dragging.clone();
-    let near_end_scroll = near_end.clone();
-    let near_end_switch = near_end.clone();
-    let near_end_send = near_end.clone();
-    let near_end_dock = near_end.clone();
+    let mom_start = momentum.clone();
+    let mom_scroll = momentum.clone();
+    let mom_end = momentum.clone();
+    let mom_stop = momentum.clone();
+    let metrics_scroll = last_metrics.clone();
+    let metrics_end = last_metrics.clone();
+    let metrics_momentum = last_metrics.clone();
+    let ignore_drag = ignore_scroll_until.clone();
+    let ignore_scroll = ignore_scroll_until.clone();
+    let ignore_switch = ignore_scroll_until.clone();
+    let ignore_send = ignore_scroll_until.clone();
+    let ignore_dock = ignore_scroll_until.clone();
+    let follow_scroll = follow_local.clone();
+    let follow_end = follow_local.clone();
+    let follow_momentum = follow_local.clone();
+    let follow_switch = follow_local.clone();
+    let follow_send = follow_local.clone();
+    let follow_dock = follow_local.clone();
     let scroll_seq_drag = scroll_seq.clone();
     let scroll_seq_switch = scroll_seq.clone();
-    let user_scrolled = std::rc::Rc::new(std::cell::Cell::new(false));
-    let user_scrolled_drag = user_scrolled.clone();
-    let user_scrolled_scroll = user_scrolled.clone();
-    let user_scrolled_switch = user_scrolled.clone();
-    let user_scrolled_send = user_scrolled.clone();
-    let user_scrolled_dock = user_scrolled.clone();
     let rows = nsh_core::element::list(
         move || chat_rows.with(|(_, _, _, _, rows)| rows.len()),
         move |at: Position| {
@@ -2221,7 +2340,7 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
     // with `content_padding_*`: NSH v0.12.0's Android `ScrollBox.scrollToPx`
     // clamps `maxY` without `scroller.getPaddingTop()`, which left
     // `scroll_to_end()` short by `insetTop` (86pt) on initial open.
-    .follow_end(px(96.0))
+    .follow_end(px(160.0))
     .scrollbar(false)
     .flex_1()
     .content_padding_top(move || {
@@ -2251,88 +2370,176 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
     .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
     .on_scroll_drag_start(move |_: &Point<Points>| {
         drag_start.set(true);
-        user_scrolled_drag.set(true);
-        // Immediately cancel any pending session-entry scroll settles so we
-        // never fight the user's finger.
+        mom_start.set(true);
+        // The user's finger always wins: clear any programmatic ignore window
+        // and cancel pending session-entry scroll settles immediately.
+        ignore_drag.set(None);
         scroll_seq_drag.set(scroll_seq_drag.get().wrapping_add(1));
     })
     .on_scroll(move |e: &ScrollEvent| {
-        // Only user drags decide whether we are still pinned to the end, so
-        // dock-height padding updates never trick the tracker into detaching.
-        if drag_scroll.get() {
-            let at_end = e.offset.y + e.size.height >= e.content_size.height - px(96.0);
-            near_end_scroll.set(at_end);
-            if at_end {
-                user_scrolled_scroll.set(false);
-            }
+        let (off_y, view_h, content_h) = (e.offset.y.0, e.size.height.0, e.content_size.height.0);
+        metrics_scroll.set((off_y, view_h, content_h));
+        if content_h <= view_h + 1.0 {
+            return;
+        }
+        let dist = distance_from_end(off_y, view_h, content_h);
+        let suppressing = ignore_scroll
+            .get()
+            .is_some_and(|until| std::time::Instant::now() < until);
+        let cur = follow_scroll.get();
+        let user_scroll = !suppressing && (drag_scroll.get() || mom_scroll.get());
+        let next = next_follow_state(cur, dist, user_scroll);
+        if next != cur {
+            set_follow_scroll(next, next);
         }
     })
     .on_momentum_end(move |_: &Point<Points>| {
-        drag_momentum_end.set(false);
+        mom_end.set(false);
+        let (off_y, view_h, content_h) = metrics_momentum.get();
+        if content_h > view_h + 1.0 && distance_from_end(off_y, view_h, content_h) <= FOLLOW_REATTACH_PX {
+            if !follow_momentum.get() {
+                set_follow_momentum(true, true);
+            }
+        }
     })
     .on_scroll_end(move |_: &Point<Points>| {
         drag_end.set(false);
+        mom_stop.set(false);
+        let (off_y, view_h, content_h) = metrics_end.get();
+        if content_h > view_h + 1.0 && distance_from_end(off_y, view_h, content_h) <= FOLLOW_REATTACH_PX {
+            if !follow_end.get() {
+                set_follow_end(true, true);
+            }
+        }
     })
     .element_ref(&list_ref);
 
-    // Jump to the newest message when switching sessions or when the active
-    // session's transcript first loads. Long Markdown transcripts often finish
-    // measuring their real row heights past the first layout commit (after
-    // `scroll_to_end` read estimated heights), so schedule cancellable settle
-    // passes that stop the instant the user drags or switches sessions.
+    // Follow newest messages on session switch, initial load, Terminal -> Chat
+    // return, new rows, streaming text growth, and same-group tool appends.
+    // Signal writes are always deferred into `spawn(...)` so `effect(...)`
+    // never mutates reactive state synchronously.
     {
-        let last_scroll = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
+        let st_scroll = state.clone();
+        let last_state = std::rc::Rc::new(std::cell::RefCell::new((
+            String::new(),
+            ChatTailSig::default(),
+            false,
+        )));
         effect(move || {
-            let (id, len) = chat_rows.with(|(id, _, _, _, rows)| (id.clone(), rows.len()));
-            let mut last = last_scroll.borrow_mut();
+            let (id, sig) =
+                chat_rows.with(|(id, _, _, _, rows)| (id.clone(), chat_tail_sig(rows)));
+            let in_chat = st_scroll.panel_mode.get() == PanelMode::Chat;
+            let mut last = last_state.borrow_mut();
             let switched = last.0 != id;
-            let populated = last.1 == 0 && len > 0;
-            let grew = len > last.1 && !switched && !populated;
-            *last = (id.clone(), len);
+            let populated = last.1.row_count == 0 && sig.row_count > 0;
+            let returned_to_chat = in_chat && !last.2 && !switched && sig.row_count > 0;
+            let tail_changed = !switched && !populated && last.1 != sig;
+            let prev_sig = last.1.clone();
+            *last = (id.clone(), sig.clone(), in_chat);
             drop(last);
-            if id.is_empty() {
+
+            if id.is_empty() || !in_chat {
                 scroll_seq_switch.set(scroll_seq_switch.get().wrapping_add(1));
                 return;
             }
             if switched || populated {
-                user_scrolled_switch.set(false);
-                near_end_switch.set(true);
+                follow_switch.set(true);
+                ignore_switch.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_millis(320),
+                ));
                 list_ref.scroll_to_end(false);
-                if len > 0 {
+                let st_reset = st_scroll.clone();
+                spawn(async move {
+                    if !st_reset.chat_follow_mode.get_untracked() {
+                        st_reset.chat_follow_mode.set(true);
+                    }
+                    if st_reset.chat_can_jump_bottom.get_untracked() {
+                        st_reset.chat_can_jump_bottom.set(false);
+                    }
+                    if st_reset.chat_unread_count.get_untracked() != 0 {
+                        st_reset.chat_unread_count.set(0);
+                    }
+                });
+                if sig.row_count > 0 {
                     let g = scroll_seq_switch.get().wrapping_add(1);
                     scroll_seq_switch.set(g);
                     let seq_ref = scroll_seq_switch.clone();
-                    let scrolled_ref = user_scrolled_switch.clone();
+                    let fl_ref = follow_switch.clone();
+                    let ign_ref = ignore_switch.clone();
                     spawn(async move {
                         for delay_ms in [40u64, 120, 260] {
                             timer(std::time::Duration::from_millis(delay_ms)).await;
-                            if seq_ref.get() != g || scrolled_ref.get() {
+                            if seq_ref.get() != g || !fl_ref.get() {
                                 break;
                             }
+                            ign_ref.set(Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(220),
+                            ));
                             list_ref.scroll_to_end(false);
                         }
                     });
                 }
-            } else if grew && !user_scrolled_switch.get() {
+            } else if returned_to_chat && follow_switch.get() {
+                ignore_switch.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_millis(220),
+                ));
                 list_ref.scroll_to_end(false);
                 let g = scroll_seq_switch.get().wrapping_add(1);
                 scroll_seq_switch.set(g);
                 let seq_ref = scroll_seq_switch.clone();
-                let scrolled_ref = user_scrolled_switch.clone();
+                let fl_ref = follow_switch.clone();
                 spawn(async move {
                     timer(std::time::Duration::from_millis(80)).await;
-                    if seq_ref.get() == g && !scrolled_ref.get() {
+                    if seq_ref.get() == g && fl_ref.get() {
                         list_ref.scroll_to_end(false);
                     }
                 });
+            } else if tail_changed {
+                if follow_switch.get() {
+                    let now = std::time::Instant::now();
+                    let throttled = last_auto_jump
+                        .get()
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(70));
+                    if !throttled {
+                        last_auto_jump.set(Some(now));
+                        ignore_switch.set(Some(now + std::time::Duration::from_millis(220)));
+                        list_ref.scroll_to_end(false);
+                    }
+                    let g = scroll_seq_switch.get().wrapping_add(1);
+                    scroll_seq_switch.set(g);
+                    let seq_ref = scroll_seq_switch.clone();
+                    let fl_ref = follow_switch.clone();
+                    let ign_ref = ignore_switch.clone();
+                    let jump_ref = last_auto_jump.clone();
+                    spawn(async move {
+                        timer(std::time::Duration::from_millis(80)).await;
+                        if seq_ref.get() == g && fl_ref.get() {
+                            let t = std::time::Instant::now();
+                            jump_ref.set(Some(t));
+                            ign_ref.set(Some(t + std::time::Duration::from_millis(220)));
+                            list_ref.scroll_to_end(false);
+                        }
+                    });
+                } else {
+                    let st_unread = st_scroll.clone();
+                    let prev_c = prev_sig;
+                    let cur_c = sig;
+                    spawn(async move {
+                        let cur_n = st_unread.chat_unread_count.get_untracked();
+                        let delta = unread_delta(&prev_c, &cur_c, cur_n);
+                        if delta > 0 {
+                            st_unread
+                                .chat_unread_count
+                                .set(cur_n.saturating_add(delta));
+                        }
+                    });
+                }
             }
         });
     }
 
-    // Explicitly jump past the newly inserted message whenever the user sends
-    // one (even if previously scrolled up). The follow-up pass runs after the
-    // optimistic row, status capsule and keyboard layout have settled; it is
-    // cancelled by a newer send so only the newest message wins.
+    // Explicitly jump past the newest message on send (instant) or when tapping
+    // the jump-to-bottom pill (smooth animated).
     {
         let st_send = state.clone();
         let last_seq = std::rc::Rc::new(std::cell::Cell::new(
@@ -2345,22 +2552,42 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
                 return;
             }
             last_seq.set(seq);
+            let animated = st_send.chat_scroll_next_animated.replace(false);
             let visible = st_send.panel_mode.get_untracked() == PanelMode::Chat
                 && (st_send.active_tab.get_untracked() == MobileTab::Agent
                     || window().width.0 >= 700.0);
             if !visible {
                 return;
             }
-            near_end_send.set(true);
-            user_scrolled_send.set(false);
-            list_ref.scroll_to_end(false);
+            follow_send.set(true);
+            ignore_send.set(Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(if animated { 600 } else { 220 }),
+            ));
+            list_ref.scroll_to_end(animated);
+            let st_reset = st_send.clone();
+            spawn(async move {
+                if !st_reset.chat_follow_mode.get_untracked() {
+                    st_reset.chat_follow_mode.set(true);
+                }
+                if st_reset.chat_can_jump_bottom.get_untracked() {
+                    st_reset.chat_can_jump_bottom.set(false);
+                }
+                if st_reset.chat_unread_count.get_untracked() != 0 {
+                    st_reset.chat_unread_count.set(0);
+                }
+            });
             let g = follow_seq.get().wrapping_add(1);
             follow_seq.set(g);
             let seq_ref = follow_seq.clone();
-            let scrolled_ref = user_scrolled_send.clone();
+            let fl_ref = follow_send.clone();
+            let ign_ref = ignore_send.clone();
             spawn(async move {
-                timer(std::time::Duration::from_millis(80)).await;
-                if seq_ref.get() == g && !scrolled_ref.get() {
+                timer(std::time::Duration::from_millis(if animated { 320 } else { 80 })).await;
+                if seq_ref.get() == g && fl_ref.get() {
+                    ign_ref.set(Some(
+                        std::time::Instant::now() + std::time::Duration::from_millis(220),
+                    ));
                     list_ref.scroll_to_end(false);
                 }
             });
@@ -2380,13 +2607,10 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
             let visible = st_dock.panel_mode.get_untracked() == PanelMode::Chat
                 && (st_dock.active_tab.get_untracked() == MobileTab::Agent
                     || window().width.0 >= 700.0);
-            if visible
-                && should_follow_dock_growth(
-                    old_h,
-                    new_h,
-                    near_end_dock.get() || !user_scrolled_dock.get(),
-                )
-            {
+            if visible && should_follow_dock_growth(old_h, new_h, follow_dock.get()) {
+                ignore_dock.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_millis(220),
+                ));
                 list_ref.scroll_to_end(false);
             }
         });
@@ -2888,6 +3112,60 @@ mod tests {
             output_preview_tail("l1\nl2\nl3\nl4\nl5\nl6\nl7\nerr!", 3),
             "…\nl6\nl7\nerr!"
         );
+    }
+
+    #[test]
+    fn chat_follow_state_machine_and_tail_sig() {
+        assert_eq!(distance_from_end(800.0, 600.0, 1400.0), 0.0);
+        assert_eq!(distance_from_end(650.0, 600.0, 1400.0), 150.0);
+        // Hysteresis: slight upward nudge stays anchored; real drag detaches;
+        // coasting back inside reattach threshold automatically resumes.
+        assert!(next_follow_state(true, 110.0, true));
+        assert!(next_follow_state(true, 220.0, false));
+        assert!(!next_follow_state(true, 150.0, true));
+        assert!(!next_follow_state(false, 120.0, true));
+        assert!(next_follow_state(false, 96.0, false));
+        assert!(next_follow_state(false, 20.0, true));
+
+        let rows_a = build_chat_rows(
+            vec![ChatItem::Assistant {
+                id: "a1".to_owned(),
+                text: "hel".to_owned(),
+            }],
+            SessionDisplayMode::Balanced,
+        );
+        let rows_b = build_chat_rows(
+            vec![ChatItem::Assistant {
+                id: "a1".to_owned(),
+                text: "hello world".to_owned(),
+            }],
+            SessionDisplayMode::Balanced,
+        );
+        let sig_a = chat_tail_sig(&rows_a);
+        let sig_b = chat_tail_sig(&rows_b);
+        assert_eq!(sig_a.row_count, sig_b.row_count);
+        assert_eq!(sig_a.last_key, sig_b.last_key);
+        assert_ne!(sig_a, sig_b);
+        assert_eq!(unread_delta(&sig_a, &sig_b, 0), 1);
+        assert_eq!(unread_delta(&sig_a, &sig_b, 2), 0);
+
+        let rows_g1 = build_chat_rows(
+            vec![named_tool("r1", "Read", "a.rs", Some("a.rs"), ToolStatus::Running, None)],
+            SessionDisplayMode::Balanced,
+        );
+        let rows_g2 = build_chat_rows(
+            vec![
+                named_tool("r1", "Read", "a.rs", Some("a.rs"), ToolStatus::Done, None),
+                named_tool("r2", "Read", "b.rs", Some("b.rs"), ToolStatus::Running, None),
+            ],
+            SessionDisplayMode::Balanced,
+        );
+        let sg1 = chat_tail_sig(&rows_g1);
+        let sg2 = chat_tail_sig(&rows_g2);
+        assert_eq!(sg1.row_count, sg2.row_count);
+        assert_eq!(sg1.last_key, sg2.last_key);
+        assert_eq!(unread_delta(&sg1, &sg2, 0), 1);
+        assert_eq!(unread_delta(&sg1, &sg2, 3), 1);
     }
 
     #[test]
