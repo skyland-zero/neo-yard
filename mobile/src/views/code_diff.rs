@@ -110,7 +110,7 @@ pub fn diff_row_with_num_width(state: &AppState, l: &DiffLine, num_w: f32) -> Vi
         )
 }
 
-pub fn code_diff(state: &AppState, anim: Anim) -> View {
+pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
     let st_totals_add = state.clone();
     let st_totals_del = state.clone();
     let st_badge = state.clone();
@@ -254,13 +254,14 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
         );
 
     let st_frost_bar = state.clone();
-    let top_bar = view().px(px(14.0)).pt(px(8.0)).child(
+    let top_bar = view().px(px(if compact { 10.0 } else { 14.0 })).pt(px(8.0)).child(
         glass_surface(
             state,
             GlassOpts::new(radius::CARD)
                 .strong()
                 .frosted(move || {
-                    st_frost_bar.active_tab.get() == crate::models::MobileTab::Code
+                    !compact
+                        && st_frost_bar.active_tab.get() == crate::models::MobileTab::Code
                         && !overlay_open(&st_frost_bar)
                 }),
             view()
@@ -278,15 +279,11 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
                         .child(
                             view().flex_shrink_0().child(dynamic({
                                 let st_b = st_badge.clone();
-                                move || {
-                                    if let Some(agent) = st_b.active_agent.get() {
-                                        let color =
-                                            crate::ui::badge_color_from_hex(&agent.badge_color);
-                                        project_badge(&agent.project_badge, color).into_element()
-                                    } else {
-                                        project_badge("NY", st_b.palette.get().primary)
-                                            .into_element()
-                                    }
+                                move || -> Option<AnyElement> {
+                                    let agent = st_b.active_agent.get()?;
+                                    let color =
+                                        crate::ui::badge_color_from_hex(&agent.badge_color);
+                                    Some(project_badge(&agent.project_badge, color).into_element())
                                 }
                             })),
                         )
@@ -572,66 +569,89 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
     });
 
     let st_actions = state.clone();
+    let discard_armed: Signal<Option<String>> = signal(None);
+    let discard_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let action_strip = dynamic(move || {
         let Some(active) = st_actions.active_diff_file.get() else {
             return view();
         };
+        let active_id = active.id.clone();
         let staged = active.staged;
         let stage_label = if staged { "取消暂存" } else { "暂存" };
         let st_stage = st_actions.clone();
         let st_commit = st_actions.clone();
         let st_discard = st_actions.clone();
         let st_frost = st_actions.clone();
-        view().items_center().px(px(14.0)).pb(px(78.0)).child(
-            glass_surface(
-                &st_actions,
-                GlassOpts::new(radius::FULL)
-                    .strong()
-                    .interactive()
-                                .frosted(move || {
-                        st_frost.active_tab.get() == crate::models::MobileTab::Code
+        let seq_dis = discard_seq.clone();
+        let armed_now = discard_armed.get().as_deref() == Some(active_id.as_str());
+        view()
+            .items_center()
+            .px(px(if compact { 10.0 } else { 14.0 }))
+            .pb(px(if compact { 12.0 } else { 78.0 }))
+            .child(
+                glass_surface(
+                    &st_actions,
+                    GlassOpts::new(radius::FULL).strong().frosted(move || {
+                        !compact
+                            && st_frost.active_tab.get() == crate::models::MobileTab::Code
+                            && st_frost.code_mode.get() == CodeMode::Diff
                             && !overlay_open(&st_frost)
                     }),
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(action_pill(
-                        &st_actions,
-                        stage_label,
-                        PillTone::Green,
-                        true,
-                        false,
-                        move || {
-                            if let Some(f) = st_stage.active_diff_file.get_untracked() {
-                                st_stage.toggle_stage_file(&f.id);
-                            }
-                        },
-                    ))
-                    .child(action_pill(
-                        &st_actions,
-                        "提交",
-                        PillTone::Primary,
-                        true,
-                        false,
-                        move || st_commit.commit_open.set(true),
-                    ))
-                    .child(action_pill(
-                        &st_actions,
-                        "丢弃",
-                        PillTone::Danger,
-                        true,
-                        false,
-                        move || {
-                            if let Some(f) = st_discard.active_diff_file.get_untracked() {
-                                st_discard.discard_file(&f.id);
-                            }
-                        },
-                    )),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(action_pill(
+                            &st_actions,
+                            stage_label,
+                            PillTone::Green,
+                            true,
+                            false,
+                            move || {
+                                if let Some(f) = st_stage.active_diff_file.get_untracked() {
+                                    st_stage.toggle_stage_file(&f.id);
+                                }
+                            },
+                        ))
+                        .child(action_pill(
+                            &st_actions,
+                            "提交",
+                            PillTone::Primary,
+                            true,
+                            false,
+                            move || st_commit.commit_open.set(true),
+                        ))
+                        .child(action_pill(
+                            &st_actions,
+                            if armed_now { "确认丢弃" } else { "丢弃" },
+                            PillTone::Danger,
+                            true,
+                            armed_now,
+                            move || {
+                                let Some(f) = st_discard.active_diff_file.get_untracked() else {
+                                    return;
+                                };
+                                if discard_armed.get_untracked().as_deref() == Some(f.id.as_str()) {
+                                    discard_armed.set(None);
+                                    st_discard.discard_file(&f.id);
+                                } else {
+                                    discard_armed.set(Some(f.id.clone()));
+                                    let g = seq_dis.get().wrapping_add(1);
+                                    seq_dis.set(g);
+                                    let seq_ref = seq_dis.clone();
+                                    spawn(async move {
+                                        timer(std::time::Duration::from_secs(3)).await;
+                                        if seq_ref.get() == g {
+                                            discard_armed.set(None);
+                                        }
+                                    });
+                                }
+                            },
+                        )),
+                )
+                .px(px(8.0))
+                .py(px(6.0)),
             )
-            .px(px(8.0))
-            .py(px(6.0)),
-        )
     });
 
     let st_diff_pe = state.clone();
@@ -679,7 +699,11 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
             scroll()
                 .flex_1()
                 .scrollbar(false)
-                .child(view().px(px(14.0)).pb(px(84.0)).child(dynamic(move || {
+                .child(
+                    view()
+                        .px(px(if compact { 10.0 } else { 14.0 }))
+                        .pb(px(if compact { 14.0 } else { 84.0 }))
+                        .child(dynamic(move || {
                     let files = st_files_list.changed_files.get();
                     if files.is_empty() {
                         let st_t = st_files_list.clone();
@@ -782,6 +806,22 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
 
 pub fn commit_sheet(state: &AppState, anim: Anim) -> View {
     let commit_msg = signal(String::new());
+    {
+        let st_reset = state.clone();
+        let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        effect(move || {
+            if !st_reset.commit_open.get() {
+                let g = seq.get().wrapping_add(1);
+                seq.set(g);
+                let seq_ref = seq.clone();
+                spawn(async move {
+                    if seq_ref.get() == g && !commit_msg.get_untracked().is_empty() {
+                        commit_msg.set(String::new());
+                    }
+                });
+            }
+        });
+    }
     let st_input = state.clone();
     let st_placeholder = state.clone();
     let st_caret = state.clone();

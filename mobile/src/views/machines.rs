@@ -29,7 +29,65 @@ fn agent_version_label(version: &str) -> String {
     }
 }
 
-fn machine_card(state: &AppState, m: &Machine) -> View {
+fn armed_delete_pill(state: &AppState, host_id: String) -> View {
+    let armed = signal(false);
+    let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let st = state.clone();
+    let st_style = state.clone();
+    let st_txt = state.clone();
+    let st_motion = state.clone();
+    let pill = view()
+        .role(AccessibilityRole::Button)
+        .label("删除主机")
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .px(px(10.0))
+        .h(px(28.0))
+        .rounded_full()
+        .border_1()
+        .style_with(move |s| {
+            let p = st_style.palette.get();
+            if armed.get() {
+                s.bg(p.error).border_color(p.error)
+            } else {
+                s.bg(with_alpha(p.error, if p.dark { 0.16 } else { 0.10 }))
+                    .border_color(with_alpha(p.error, 0.36))
+            }
+        })
+        .transition()
+        .duration(move || crate::theme::scaled_ms(st_motion.motion_mode.get(), crate::theme::HOVER_MS))
+        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+        .on_press(move || {
+            if armed.get_untracked() {
+                armed.set(false);
+                st.delete_host(&host_id);
+            } else {
+                armed.set(true);
+                let g = seq.get().wrapping_add(1);
+                seq.set(g);
+                let seq_ref = seq.clone();
+                spawn(async move {
+                    timer(std::time::Duration::from_secs(3)).await;
+                    if seq_ref.get() == g {
+                        armed.set(false);
+                    }
+                });
+            }
+        })
+        .child(
+            text(move || if armed.get() { "确认删除" } else { "删除" })
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(11.5))
+                .text_color(move || {
+                    let p = st_txt.palette.get();
+                    if armed.get() { p.primary_fg } else { p.error }
+                }),
+        );
+    press_fx(pill, state, 0.94, 0.92)
+}
+
+fn machine_card(state: &AppState, m: &Machine, compact: bool) -> View {
     let id = m.id.clone();
     let name = m.name.clone();
     let host_label = format!("{}@{}:{}", m.user, m.host, m.port);
@@ -41,7 +99,8 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
     let hc_label = hc_version_label(&m.hc_version);
     let agent_label = agent_version_label(&m.agent_version);
     let active_agents = m.active_agents;
-    let latency = m.latency_ms.unwrap_or(0);
+    let latency_ms = m.latency_ms;
+    let online_error = m.last_error.clone();
     let last_error = m
         .last_error
         .clone()
@@ -126,22 +185,28 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
         );
     }
     name_row = name_row
-        .child(
-            view()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded_full()
-                .bg(move || {
-                    let p = st_dot.palette.get();
-                    if connecting {
-                        p.blocked
-                    } else if online {
-                        p.done
-                    } else {
-                        p.idle
-                    }
-                }),
-        )
+        .child(dynamic({
+            let st_d = st_dot.clone();
+            move || {
+                let p = st_d.palette.get();
+                let color = if connecting {
+                    p.blocked
+                } else if online {
+                    p.done
+                } else {
+                    p.idle
+                };
+                let dot = view().w(px(7.0)).h(px(7.0)).rounded_full().bg(color);
+                if connecting
+                    && st_d.app_active.get()
+                    && crate::theme::motion_enabled(st_d.motion_mode.get())
+                {
+                    dot.animate_pulse().into_element()
+                } else {
+                    dot.into_element()
+                }
+            }
+        }))
         .child(
             text(status_label)
                 .text_size(px(12.0))
@@ -249,7 +314,6 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
 
     if connecting {
         let st_conn = state.clone();
-        let st_conn_del = state.clone();
         let del_id = id.clone();
         let mut row = view()
             .flex_row()
@@ -278,20 +342,14 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                         false,
                         move || st_conn_rename.open_rename_host(&rename_id),
                     ))
-                    .child(action_pill(
-                        state,
-                        "删除",
-                        PillTone::Danger,
-                        true,
-                        false,
-                        move || st_conn_del.delete_host(&del_id),
-                    )),
+                    .child(armed_delete_pill(state, del_id)),
             );
         }
         children.push(row.into_element());
     } else if online {
         let pills_row = view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .child(
@@ -375,18 +433,19 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
             true,
             false,
             move || {
-                let found = st_open_agent
-                    .agents
-                    .get_untracked()
-                    .into_iter()
-                    .find(|a| {
-                        a.machine_id.as_deref() == Some(machine_id.as_str())
-                            || a.machine_name == machine_name
-                    });
+                let now_ms = crate::models::now_epoch_ms();
+                let all = st_open_agent.agents.get_untracked();
+                let (active_sessions, _) =
+                    crate::models::split_sessions_active_archived(all, now_ms);
+                let found = active_sessions.into_iter().find(|a| {
+                    !a.stale
+                        && (a.machine_id.as_deref() == Some(machine_id.as_str())
+                            || a.machine_name == machine_name)
+                });
                 if let Some(a) = found {
                     st_open_agent.open_agent(&a.id, PanelMode::Terminal);
                 } else {
-                    st_open_toast.show_toast(format!("{machine_name} 暂无可用终端会话"));
+                    st_open_toast.show_toast(format!("{machine_name} 暂无可用活跃终端会话"));
                 }
             },
         );
@@ -405,21 +464,38 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                 move || st_new_session.open_new_session(Some(&new_session_id)),
             ));
         }
+        let meta_text = match latency_ms {
+            Some(ms) => format!("{active_agents} 个活跃 Agent · {ms}ms"),
+            None => format!("{active_agents} 个活跃 Agent"),
+        };
         children.push(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .pt(px(2.0))
                 .child(
-                    text(format!("{active_agents} 个活跃 Agent · {latency}ms"))
+                    text(meta_text)
                         .text_size(px(12.0))
                         .text_color(move || st_meta.palette.get().fg_muted),
                 )
                 .child(action_row)
                 .into_element(),
         );
+        // Channel-level sync failures keep the host online; surface the error
+        // here instead of hiding it until the whole host goes offline.
+        if let Some(err) = online_error {
+            let st_online_err = state.clone();
+            children.push(
+                text(err)
+                    .text_size(px(12.0))
+                    .number_of_lines(2)
+                    .text_color(move || st_online_err.palette.get().blocked)
+                    .into_element(),
+            );
+        }
 
         if saved {
             let st_rename = state.clone();
@@ -428,11 +504,11 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
             let reconnect_id = id.clone();
             let st_disconnect = state.clone();
             let disconnect_id = id.clone();
-            let st_delete = state.clone();
             let delete_id = id.clone();
             children.push(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_end()
                     .gap(px(6.0))
@@ -460,26 +536,19 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                         false,
                         move || st_disconnect.disconnect_machine(&disconnect_id),
                     ))
-                    .child(action_pill(
-                        state,
-                        "删除",
-                        PillTone::Danger,
-                        true,
-                        false,
-                        move || st_delete.delete_host(&delete_id),
-                    ))
+                    .child(armed_delete_pill(state, delete_id))
                     .into_element(),
             );
         }
     } else {
         let st_connect = state.clone();
         let connect_id = id.clone();
-        let st_offline_delete = state.clone();
         let offline_delete_id = id.clone();
         let st_demo_reconnect = state.clone();
         let demo_reconnect_id = id.clone();
         let mut offline_row = view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -487,6 +556,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
             .child(
                 text(last_error)
                     .flex_1()
+                    .min_w(px(if compact { 120.0 } else { 0.0 }))
                     .text_size(px(12.0))
                     .number_of_lines(2)
                     .text_color(move || st_err.palette.get().fg_dim),
@@ -494,7 +564,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
         if saved {
             let st_offline_rename = state.clone();
             let rename_id = id.clone();
-            let mut actions = view().flex_row().items_center().gap(px(6.0));
+            let mut actions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
             if !has_mismatch {
                 actions = actions.child(action_pill(
                     state,
@@ -514,14 +584,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
                     false,
                     move || st_offline_rename.open_rename_host(&rename_id),
                 ))
-                .child(action_pill(
-                    state,
-                    "删除",
-                    PillTone::Danger,
-                    true,
-                    false,
-                    move || st_offline_delete.delete_host(&offline_delete_id),
-                ));
+                .child(armed_delete_pill(state, offline_delete_id));
             offline_row = offline_row.child(actions);
         } else {
             offline_row = offline_row.child(action_pill(
@@ -548,7 +611,7 @@ fn machine_card(state: &AppState, m: &Machine) -> View {
     .p(px(14.0))
 }
 
-pub fn machines(state: &AppState) -> View {
+pub fn machines(state: &AppState, compact: bool) -> View {
     let st_key_title = state.clone();
     let st_key_sub = state.clone();
     let st_key = state.clone();
@@ -632,7 +695,10 @@ pub fn machines(state: &AppState) -> View {
                     )),
             );
         }
-        let views: Vec<View> = list.iter().map(|m| machine_card(&st_cards, m)).collect();
+        let views: Vec<View> = list
+            .iter()
+            .map(|m| machine_card(&st_cards, m, compact))
+            .collect();
         view().gap(px(12.0)).children(views)
     });
 
@@ -641,9 +707,9 @@ pub fn machines(state: &AppState) -> View {
         .scrollbar(false)
         .child(
             view()
-                .pt(px(76.0))
-                .pb(px(92.0))
-                .px(px(14.0))
+                .pt(px(if compact { 68.0 } else { 76.0 }))
+                .pb(px(if compact { 16.0 } else { 92.0 }))
+                .px(px(if compact { 10.0 } else { 14.0 }))
                 .gap(px(12.0))
                 .child(key_banner)
                 .child(cards),
@@ -661,7 +727,7 @@ pub fn machines(state: &AppState) -> View {
         .left_0()
         .right_0()
         .top_0()
-        .px(px(16.0))
+        .px(px(if compact { 12.0 } else { 16.0 }))
         .pt(px(10.0))
         .pb(px(12.0))
         .flex_row()
@@ -679,7 +745,7 @@ pub fn machines(state: &AppState) -> View {
                 .child(
                     text("主机")
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px(30.0))
+                        .text_size(px(if compact { 24.0 } else { 30.0 }))
                         .letter_spacing(px(-0.4))
                         .text_color(move || st_title.palette.get().foreground),
                 )
@@ -697,13 +763,11 @@ pub fn machines(state: &AppState) -> View {
             // shared by [↻ + 添加] (total live backdrops <= 2).
             let st_frost = state.clone();
             let st_ref_txt = state.clone();
-            let opts = GlassOpts::new(radius::FULL)
-                .strong()
-                .interactive()
-                        .frosted(move || {
-                    st_frost.active_tab.get() == crate::models::MobileTab::Machines
-                        && !overlay_open(&st_frost)
-                });
+            let opts = GlassOpts::new(radius::FULL).strong().frosted(move || {
+                !compact
+                    && st_frost.active_tab.get() == crate::models::MobileTab::Machines
+                    && !overlay_open(&st_frost)
+            });
             glass_surface(
                 state,
                 opts,

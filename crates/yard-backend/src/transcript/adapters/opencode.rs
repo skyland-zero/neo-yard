@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 use yard_core::{
@@ -42,31 +43,47 @@ pub(crate) fn parse_opencode_virtual_path(path: &str) -> Option<(&str, &str)> {
     Some((db_path, session_id))
 }
 
+static PYTHON_BIN: OnceLock<Option<&'static str>> = OnceLock::new();
+
+fn resolve_python_bin() -> Option<&'static str> {
+    *PYTHON_BIN.get_or_init(|| {
+        for bin in ["python3", "python"] {
+            let mut cmd = std::process::Command::new(bin);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.arg("--version");
+            if cmd.output().is_ok_and(|out| out.status.success()) {
+                return Some(bin);
+            }
+        }
+        None
+    })
+}
+
 pub(crate) fn run_readonly_sqlite_python(script: &str, args: &[&str]) -> Result<String, String> {
-    let mut last_err = String::new();
-    for bin in ["python3", "python"] {
-        let mut cmd = std::process::Command::new(bin);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.arg("-c").arg(script).args(args);
-        match cmd.output() {
-            Ok(out) if out.status.success() => {
-                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-            Ok(out) => {
-                last_err = format!(
-                    "{bin} exited {}: {}",
-                    out.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Err(err) => last_err = format!("{bin} launch failed: {err}"),
-        }
+    let bin = resolve_python_bin()
+        .ok_or_else(|| "opencode sqlite reader unavailable: python not found".to_owned())?;
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
-    Err(format!("opencode sqlite reader unavailable: {last_err}"))
+    cmd.arg("-c").arg(script).args(args);
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(format!(
+            "opencode sqlite reader failed: {bin} exited {}: {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(err) => Err(format!(
+            "opencode sqlite reader unavailable: {bin} launch failed: {err}"
+        )),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -232,6 +249,7 @@ pub(crate) fn extract_opencode_usage(data: &Value, ts_ms: Option<u64>) -> Option
     }
     let model = data
         .get("modelID")
+        .or_else(|| data.pointer("/model/modelID"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
@@ -281,9 +299,14 @@ pub(crate) fn parse_opencode_messages_json(
                         arr.iter()
                             .filter_map(|f| {
                                 f.get("name")
-                                    .or_else(|| f.get("path"))
                                     .and_then(Value::as_str)
-                                    .or_else(|| f.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        f.get("path")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .or_else(|| f.as_str().filter(|s| !s.is_empty()))
                                     .map(str::to_owned)
                             })
                             .collect()
@@ -358,9 +381,13 @@ pub(crate) fn parse_opencode_messages_json(
                                     pdata.get("name").and_then(Value::as_str).unwrap_or("Tool");
                                 let call_id = pdata
                                     .get("id")
-                                    .or_else(|| part.get("call_id"))
                                     .and_then(Value::as_str)
                                     .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        part.get("call_id")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                    })
                                     .map(str::to_owned)
                                     .unwrap_or_else(|| format!("{msg_id}:{ordinal}"));
                                 let state_obj = pdata.get("state").unwrap_or(&Value::Null);
@@ -473,25 +500,28 @@ pub(crate) fn tail_opencode_db(
         }
         _ => TranscriptCursor::new(virtual_path),
     };
+    let initial = cur.next_seq == 0;
     let after_seq = cur.offset;
     let limit = max_items.clamp(1, 500);
 
     const TAIL_SCRIPT: &str = r#"import sys, sqlite3, json, urllib.parse
-db, sid, after_seq, limit = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+db, sid, after_seq, limit, initial = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "1"
 uri = "file:" + urllib.parse.quote(db, safe="/:\\") + "?mode=ro"
 con = sqlite3.connect(uri, uri=True, timeout=2.0)
-if after_seq == 0:
+if initial:
     msgs = con.execute("SELECT id, type, seq, time_created, data FROM (SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC", (sid, limit)).fetchall()
 else:
-    msgs = con.execute("SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?", (sid, after_seq, limit)).fetchall()
+    msgs = con.execute("SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?", (sid, after_seq, limit)).fetchall()
+mids = [r[0] for r in msgs if r[1] == "assistant"]
+parts_by_mid = {}
+if mids:
+    placeholders = ",".join("?" for _ in mids)
+    for mid, pord, ptype, cid, praw in con.execute(f"SELECT message_id, ordinal, type, call_id, data FROM session_part WHERE message_id IN ({placeholders}) ORDER BY message_id ASC, ordinal ASC", mids).fetchall():
+        parts_by_mid.setdefault(mid, []).append({"ordinal": pord, "type": ptype, "call_id": cid, "data": json.loads(praw) if praw else {}})
 out = []
 for mid, mtype, seq, ts, raw in msgs:
     data = json.loads(raw) if raw else {}
-    parts = []
-    if mtype == "assistant":
-        for pord, ptype, cid, praw in con.execute("SELECT ordinal, type, call_id, data FROM session_part WHERE message_id = ? ORDER BY ordinal ASC", (mid,)).fetchall():
-            parts.append({"ordinal": pord, "type": ptype, "call_id": cid, "data": json.loads(praw) if praw else {}})
-    out.append({"id": mid, "type": mtype, "seq": seq, "ts": ts, "data": data, "parts": parts})
+    out.append({"id": mid, "type": mtype, "seq": seq, "ts": ts, "data": data, "parts": parts_by_mid.get(mid, [])})
 print(json.dumps(out, ensure_ascii=False))
 con.close()"#;
 
@@ -502,15 +532,32 @@ con.close()"#;
             session_id,
             &after_seq.to_string(),
             &limit.to_string(),
+            if initial { "1" } else { "0" },
         ],
     )?;
+    let fingerprint = hash_hex(stdout.trim());
     let rows: Vec<Value> = serde_json::from_str(&stdout)
         .map_err(|e| format!("opencode sqlite output parse failed: {e}"))?;
     let (drafts, new_offset, context_usage) =
         parse_opencode_messages_json(session_id, &rows, after_seq);
 
-    let mut items = Vec::with_capacity(drafts.len());
-    for draft in drafts {
+    if !initial
+        && new_offset == after_seq
+        && cur.first_line_hash.as_deref() == Some(fingerprint.as_str())
+    {
+        cur.path = virtual_path.to_owned();
+        return Ok(TranscriptTailResult {
+            items: Vec::new(),
+            cursor: cur,
+            truncated_reset: false,
+            source: TranscriptSource::OpenCode,
+            context_usage: None,
+        });
+    }
+
+    let skip = drafts.len().saturating_sub(limit);
+    let mut items = Vec::with_capacity(drafts.len() - skip);
+    for draft in drafts.into_iter().skip(skip) {
         if cur.next_seq == 0 {
             cur.next_seq = 1;
         }
@@ -522,7 +569,11 @@ con.close()"#;
         });
         cur.next_seq += 1;
     }
+    if !rows.is_empty() && cur.next_seq == 0 {
+        cur.next_seq = 1;
+    }
     cur.offset = new_offset;
+    cur.first_line_hash = Some(fingerprint);
     cur.path = virtual_path.to_owned();
 
     Ok(TranscriptTailResult {
@@ -567,5 +618,40 @@ mod tests {
         assert!(
             matches!(&drafts[3].kind, ChatItemKind::ToolCall { name, summary, output_preview: Some(out), status: ToolStatus::Done, .. } if name == "Bash" && summary == "ls -la" && out == "ok")
         );
+    }
+
+    #[test]
+    fn opencode_null_call_id_fallback_and_nested_model_id_usage() {
+        let rows = vec![json!({
+            "id": "m2",
+            "type": "assistant",
+            "seq": 0,
+            "ts": 1798645201000u64,
+            "data": {
+                "model": { "modelID": "claude-sonnet-4-5" },
+                "tokens": { "input": 500, "output": 100 }
+            },
+            "parts": [
+                {
+                    "ordinal": 0,
+                    "type": "tool",
+                    "call_id": "call_from_part",
+                    "data": {
+                        "type": "tool",
+                        "id": null,
+                        "name": "read",
+                        "state": { "status": "running", "input": { "path": "a.rs" } }
+                    }
+                }
+            ]
+        })];
+        let (drafts, max_seq, usage) = parse_opencode_messages_json("ses_1", &rows, 0);
+        assert_eq!(max_seq, 0);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, "oc:ses_1:tool:call_from_part");
+        let usage = usage.expect("nested modelID usage extracted");
+        assert_eq!(usage.used_tokens, 600);
+        assert_eq!(usage.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(usage.window_tokens.is_some());
     }
 }

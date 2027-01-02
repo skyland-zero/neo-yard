@@ -1,6 +1,6 @@
 //! Claude Code transcript adapter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -11,9 +11,59 @@ use super::super::discovery::*;
 use super::super::shared::*;
 use super::super::types::*;
 
+const MAX_CLAUDE_TOOL_CACHE: usize = 256;
+const MAX_CLAUDE_BLOCK_UUIDS: usize = 256;
+
 #[derive(Default)]
 pub(crate) struct ClaudeState {
     pub(crate) tools: HashMap<String, ToolMeta>,
+    pub(crate) tool_order: VecDeque<String>,
+    pub(crate) msg_block_uuids: HashMap<(String, u8, usize), String>,
+    pub(crate) msg_block_order: VecDeque<(String, u8, usize)>,
+}
+
+impl ClaudeState {
+    fn remember_tool(&mut self, key: String, meta: ToolMeta) {
+        if !self.tools.contains_key(&key) {
+            self.tool_order.push_back(key.clone());
+            while self.tool_order.len() > MAX_CLAUDE_TOOL_CACHE {
+                if let Some(oldest) = self.tool_order.pop_front() {
+                    self.tools.remove(&oldest);
+                }
+            }
+        }
+        self.tools.insert(key, meta);
+    }
+
+    fn disambiguate_block_id(
+        &mut self,
+        base: &str,
+        kind_tag: u8,
+        kind_name: &str,
+        index: usize,
+        uuid: Option<&str>,
+    ) -> String {
+        let Some(uuid) = uuid.filter(|s| !s.is_empty()) else {
+            return format!("claude:msg:{base}:{index}:{kind_name}");
+        };
+        let key = (base.to_owned(), kind_tag, index);
+        if let Some(first_uuid) = self.msg_block_uuids.get(&key) {
+            if first_uuid == uuid {
+                format!("claude:msg:{base}:{index}:{kind_name}")
+            } else {
+                format!("claude:msg:{base}:{uuid}:{index}:{kind_name}")
+            }
+        } else {
+            self.msg_block_order.push_back(key.clone());
+            self.msg_block_uuids.insert(key, uuid.to_owned());
+            while self.msg_block_order.len() > MAX_CLAUDE_BLOCK_UUIDS {
+                if let Some(oldest) = self.msg_block_order.pop_front() {
+                    self.msg_block_uuids.remove(&oldest);
+                }
+            }
+            format!("claude:msg:{base}:{index}:{kind_name}")
+        }
+    }
 }
 
 pub(crate) struct ClaudeAdapter;
@@ -42,6 +92,12 @@ fn collect_claude_candidates(projects: &Path, ctx: &DiscoveryCtx<'_>, out: &mut 
         encode_claude_dir_slash(ctx.cwd),
         encode_claude_dir_alnum(ctx.cwd),
     ];
+    if let Ok(canon) = fs::canonicalize(ctx.cwd) {
+        let canon_str = canon.to_string_lossy();
+        let stripped = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+        encoded_dirs.push(encode_claude_dir_slash(stripped));
+        encoded_dirs.push(encode_claude_dir_alnum(stripped));
+    }
     encoded_dirs.sort();
     encoded_dirs.dedup();
     for encoded in encoded_dirs {
@@ -105,8 +161,19 @@ pub(crate) fn encode_claude_dir_alnum(cwd: &str) -> String {
 }
 
 pub(crate) fn extract_claude_usage(value: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
+    if value.get("isSidechain") == Some(&Value::Bool(true)) {
+        return None;
+    }
     let message = value.get("message")?;
     let usage = message.get("usage")?;
+    let model = message
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    if model.as_deref() == Some("<synthetic>") {
+        return None;
+    }
     let used_tokens = json_u64(usage, "input_tokens")
         .saturating_add(json_u64(usage, "cache_creation_input_tokens"))
         .saturating_add(json_u64(usage, "cache_read_input_tokens"))
@@ -114,11 +181,6 @@ pub(crate) fn extract_claude_usage(value: &Value, ts_ms: Option<u64>) -> Option<
     if used_tokens == 0 {
         return None;
     }
-    let model = message
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
     let window_tokens = infer_context_window(model.as_deref());
     Some(ContextUsage {
         used_tokens,
@@ -168,7 +230,7 @@ pub(crate) fn parse_claude_user(
                                 id: format!("claude:raw:{seed}:{index}"),
                                 ts_ms,
                                 kind: ChatItemKind::RawFallback {
-                                    text: truncate_chars(&block.to_string(), MAX_PREVIEW_CHARS),
+                                    text: bounded_json_preview(block, MAX_PREVIEW_CHARS),
                                 },
                             }),
                         }
@@ -177,7 +239,7 @@ pub(crate) fn parse_claude_user(
                         id: format!("claude:raw:{seed}:{index}"),
                         ts_ms,
                         kind: ChatItemKind::RawFallback {
-                            text: truncate_chars(&other.to_string(), MAX_PREVIEW_CHARS),
+                            text: bounded_json_preview(other, MAX_PREVIEW_CHARS),
                         },
                     }),
                 }
@@ -235,9 +297,9 @@ pub(crate) fn parse_claude_tool_use(
     let input_preview = if input.is_null() || input.as_object().is_some_and(|obj| obj.is_empty()) {
         None
     } else {
-        Some(truncate_chars(&input.to_string(), MAX_PREVIEW_CHARS))
+        Some(bounded_json_preview(&input, MAX_PREVIEW_CHARS))
     };
-    state.tools.insert(
+    state.remember_tool(
         key.clone(),
         ToolMeta {
             name: name.clone(),
@@ -347,10 +409,11 @@ pub(crate) fn parse_claude_assistant(
         record_usage(common, usage);
     }
     let message = value.get("message");
+    let record_uuid = value.get("uuid").and_then(Value::as_str);
     let base = message
         .and_then(|m| m.get("id"))
         .and_then(Value::as_str)
-        .or_else(|| value.get("uuid").and_then(Value::as_str))
+        .or(record_uuid)
         .map(str::to_owned)
         .unwrap_or_else(|| seed.to_owned());
     let content = message
@@ -360,8 +423,9 @@ pub(crate) fn parse_claude_assistant(
     match content {
         Some(Value::String(text)) => {
             if !text.trim().is_empty() {
+                let id = state.disambiguate_block_id(&base, 1, "text", 0, record_uuid);
                 drafts.push(ItemDraft {
-                    id: format!("claude:msg:{base}:0:text"),
+                    id,
                     ts_ms,
                     kind: ChatItemKind::AssistantText {
                         markdown: text.clone(),
@@ -377,8 +441,10 @@ pub(crate) fn parse_claude_assistant(
                     "text" => {
                         let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                         if !text.trim().is_empty() {
+                            let id =
+                                state.disambiguate_block_id(&base, 1, "text", index, record_uuid);
                             drafts.push(ItemDraft {
-                                id: format!("claude:msg:{base}:{index}:text"),
+                                id,
                                 ts_ms,
                                 kind: ChatItemKind::AssistantText {
                                     markdown: text.to_owned(),
@@ -394,8 +460,15 @@ pub(crate) fn parse_claude_assistant(
                             .or_else(|| block.get("text").and_then(Value::as_str))
                             .unwrap_or("");
                         if !text.trim().is_empty() {
+                            let id = state.disambiguate_block_id(
+                                &base,
+                                2,
+                                "thinking",
+                                index,
+                                record_uuid,
+                            );
                             drafts.push(ItemDraft {
-                                id: format!("claude:msg:{base}:{index}:thinking"),
+                                id,
                                 ts_ms,
                                 kind: ChatItemKind::Thought {
                                     text: text.to_owned(),
@@ -411,7 +484,7 @@ pub(crate) fn parse_claude_assistant(
                         id: format!("claude:raw:{seed}:{index}"),
                         ts_ms,
                         kind: ChatItemKind::RawFallback {
-                            text: truncate_chars(&block.to_string(), MAX_PREVIEW_CHARS),
+                            text: bounded_json_preview(block, MAX_PREVIEW_CHARS),
                         },
                     }),
                 }
@@ -420,8 +493,9 @@ pub(crate) fn parse_claude_assistant(
         Some(other) => {
             let text = content_to_text(other);
             if !text.trim().is_empty() {
+                let id = state.disambiguate_block_id(&base, 1, "text", 0, record_uuid);
                 drafts.push(ItemDraft {
-                    id: format!("claude:msg:{base}:0:text"),
+                    id,
                     ts_ms,
                     kind: ChatItemKind::AssistantText {
                         markdown: text,
@@ -650,5 +724,54 @@ mod tests {
         assert!(!again.truncated_reset);
         assert_eq!(again.cursor.offset, result.cursor.offset);
         assert_eq!(again.cursor.next_seq, 8);
+    }
+
+    #[test]
+    fn claude_multiline_same_message_id_disambiguates_and_ignores_sidechain_usage() {
+        let tmp = TempDir::new("claude-multiline");
+        let lines = [
+            json!({
+                "type": "assistant",
+                "uuid": "u_a",
+                "timestamp": "2026-12-30T10:00:01.000Z",
+                "message": {
+                    "id": "msg_shared",
+                    "model": "claude-sonnet-4-5",
+                    "usage": { "input_tokens": 1000, "output_tokens": 50 },
+                    "content": [{ "type": "text", "text": "Part one." }]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "uuid": "u_b",
+                "timestamp": "2026-12-30T10:00:02.000Z",
+                "message": {
+                    "id": "msg_shared",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{ "type": "text", "text": "Part two." }]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "assistant",
+                "uuid": "u_side",
+                "isSidechain": true,
+                "timestamp": "2026-12-30T10:00:03.000Z",
+                "message": {
+                    "id": "msg_side",
+                    "model": "claude-haiku-4-5",
+                    "usage": { "input_tokens": 99999, "output_tokens": 1 },
+                    "content": []
+                }
+            })
+            .to_string(),
+        ];
+        let path = tmp.write("claude-multi.jsonl", &(lines.join("\n") + "\n"));
+        let res = tail(&path, None, 100);
+        assert_eq!(res.items.len(), 2);
+        assert_ne!(res.items[0].id, res.items[1].id);
+        let usage = res.context_usage.expect("main usage kept");
+        assert_eq!(usage.used_tokens, 1050);
     }
 }

@@ -90,86 +90,44 @@ impl FileKeyStore {
 
 impl KeyStore for FileKeyStore {
     fn load_private_openssh(&self) -> Result<Option<String>, String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(contents) => {
-                #[cfg(unix)]
-                check_private_permissions(&self.path)?;
-                if contents.trim().is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(contents))
-                }
+        use std::io::Read;
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(format!(
+                    "failed to read private key `{}`: {err}",
+                    self.path.display()
+                ));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!(
+        };
+        // Check permissions on the opened descriptor (no symlink/TOCTOU window)
+        // BEFORE reading any key material.
+        #[cfg(unix)]
+        check_private_permissions(&file, &self.path)?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).map_err(|err| {
+            format!(
                 "failed to read private key `{}`: {err}",
                 self.path.display()
-            )),
+            )
+        })?;
+        if contents.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(contents))
         }
     }
 
     fn save_private_openssh(&self, pem: &str) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|err| {
-                    format!(
-                        "failed to create key directory `{}`: {err}",
-                        parent.display()
-                    )
-                })?;
-            }
-        }
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&self.path)
-                .map_err(|err| {
-                    format!(
-                        "failed to open private key `{}` for writing: {err}",
-                        self.path.display()
-                    )
-                })?;
-            // Tighten permissions even when replacing an existing file.
-            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|err| {
-                    format!(
-                        "failed to set 0600 on private key `{}`: {err}",
-                        self.path.display()
-                    )
-                })?;
-            file.write_all(pem.as_bytes()).map_err(|err| {
-                format!(
-                    "failed to write private key `{}`: {err}",
-                    self.path.display()
-                )
-            })?;
-            file.sync_all().map_err(|err| {
-                format!(
-                    "failed to sync private key `{}`: {err}",
-                    self.path.display()
-                )
-            })?;
-        }
-
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&self.path, pem.as_bytes()).map_err(|err| {
-                format!(
-                    "failed to write private key `{}`: {err}",
-                    self.path.display()
-                )
-            })?;
-        }
-
-        Ok(())
+        // Atomic replace via a sibling `0600` temp file: a crash during
+        // `regenerate()` can no longer leave a truncated/corrupt `id_ed25519`.
+        crate::storage::write_bytes_atomic(&self.path, pem.as_bytes(), true).map_err(|err| {
+            format!(
+                "failed to write private key `{}`: {err}",
+                self.path.display()
+            )
+        })
     }
 
     fn clear(&self) -> Result<(), String> {
@@ -185,9 +143,10 @@ impl KeyStore for FileKeyStore {
 }
 
 #[cfg(unix)]
-fn check_private_permissions(path: &Path) -> Result<(), String> {
+fn check_private_permissions(file: &std::fs::File, path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::metadata(path)
+    let metadata = file
+        .metadata()
         .map_err(|err| format!("failed to stat private key `{}`: {err}", path.display()))?;
     let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -252,11 +211,13 @@ impl DeviceKeyManager {
     pub fn regenerate_with_comment(&self, comment: &str) -> Result<(), String> {
         let key = generate_ed25519(comment)?;
         let pem = encode_private_openssh(&key)?;
-        self.store.save_private_openssh(&pem)?;
+        // Hold the write lock across persist + swap so two concurrent
+        // regenerations can never leave key B on disk while key A is in memory.
         let mut guard = self
             .key
             .write()
             .map_err(|_| "device key lock poisoned".to_owned())?;
+        self.store.save_private_openssh(&pem)?;
         *guard = Arc::new(key);
         Ok(())
     }
@@ -320,11 +281,15 @@ fn generate_ed25519(comment: &str) -> Result<PrivateKey, String> {
     Ok(key)
 }
 
-fn encode_private_openssh(key: &PrivateKey) -> Result<String, String> {
+fn encode_private_openssh(
+    key: &PrivateKey,
+) -> Result<zeroize::Zeroizing<String>, String> {
     let pem = key
         .to_openssh(LineEnding::LF)
         .map_err(|err| format!("failed to encode OpenSSH private key: {err}"))?;
-    Ok(pem.as_str().to_owned())
+    // Keep the zeroizing wrapper from `to_openssh` instead of copying into a
+    // plain `String` that is never wiped.
+    Ok(pem)
 }
 
 #[cfg(test)]

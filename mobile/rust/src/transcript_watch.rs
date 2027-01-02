@@ -7,9 +7,10 @@
 //! channel.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use yard_core::{
     TranscriptCursor, TranscriptWatchEvent, TranscriptWatchRequest,
@@ -18,10 +19,10 @@ use yard_core::{
 use crate::ssh::{ChannelIo, ChannelReader, ChannelWriter, SshConnection};
 
 /// POSIX command that probes `yard-agent` and starts watch mode.
-pub const DEFAULT_REMOTE_AGENT_WATCH_COMMAND: &str = r#"sh -c 'p=$(command -v yard-agent 2>/dev/null || true); if [ -z "$p" ] && [ -x "$HOME/.local/share/neo-yard/yard-agent" ]; then p="$HOME/.local/share/neo-yard/yard-agent"; fi; exec "$p" --watch'"#;
+pub const DEFAULT_REMOTE_AGENT_WATCH_COMMAND: &str = r#"sh -c 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; p=$(command -v yard-agent 2>/dev/null || true); if [ -z "$p" ] && [ -x "$HOME/.local/share/neo-yard/yard-agent" ]; then p="$HOME/.local/share/neo-yard/yard-agent"; fi; if [ -z "$p" ]; then printf "%s\n" "yard-agent not found" >&2; exit 127; fi; exec "$p" --watch'"#;
 
 fn windows_watch_command() -> String {
-    let script = "$p=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard\\yard-agent.exe'}else{''};if((-not $p)-or(-not(Test-Path -LiteralPath $p))){$p=Join-Path $env:USERPROFILE '.local\\share\\neo-yard\\yard-agent.exe'};if(-not(Test-Path -LiteralPath $p)){[Console]::Error.WriteLine('yard-agent not found');exit 127};& $p --watch";
+    let script = "$c=Get-Command yard-agent -ErrorAction SilentlyContinue;if($c){$p=$c.Source}else{$p=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard\\yard-agent.exe'}else{''};if((-not $p)-or(-not(Test-Path -LiteralPath $p))){$p=Join-Path $env:USERPROFILE '.local\\share\\neo-yard\\yard-agent.exe'}};if(-not(Test-Path -LiteralPath $p)){[Console]::Error.WriteLine('yard-agent not found');exit 127};& $p --watch";
     yard_backend::ps_encoded_remote_command(script)
 }
 
@@ -117,6 +118,22 @@ impl MobileTranscriptWatch {
         guard.events.drain(..).collect()
     }
 
+    /// Block on the shared `Condvar` until at least one event arrives, the
+    /// watch closes, or `timeout` elapses. Returns `(events, is_closed)`.
+    pub fn wait_for_events(&self, timeout: Duration) -> (Vec<TranscriptWatchEvent>, bool) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.events.is_empty() && guard.state == TranscriptWatchState::Open {
+            let (next, _) = cv
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|err| err.into_inner());
+            guard = next;
+        }
+        let events = guard.events.drain(..).collect();
+        let closed = guard.state != TranscriptWatchState::Open;
+        (events, closed)
+    }
+
     pub fn update_cursor(&self, cursor: TranscriptCursor) -> bool {
         if self.is_closed() {
             return false;
@@ -140,17 +157,20 @@ impl MobileTranscriptWatch {
     }
 
     pub fn close(&self) {
-        {
+        let was_open = {
             let (lock, cv) = &*self.shared;
             let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.state != TranscriptWatchState::Open {
-                return;
+            let open = guard.state == TranscriptWatchState::Open;
+            if open {
+                guard.state = TranscriptWatchState::Detached;
+                guard.version = guard.version.wrapping_add(1);
+                cv.notify_all();
             }
-            guard.state = TranscriptWatchState::Detached;
-            guard.version = guard.version.wrapping_add(1);
-            cv.notify_all();
+            open
+        };
+        if was_open {
+            let _ = send_request(&self.writer, &TranscriptWatchRequest::Unwatch);
         }
-        let _ = send_request(&self.writer, &TranscriptWatchRequest::Unwatch);
         if let Ok(mut guard) = self.writer.lock() {
             *guard = None;
         }
@@ -188,12 +208,34 @@ fn send_request(writer: &Mutex<Option<ChannelWriter>>, req: &TranscriptWatchRequ
     writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
 }
 
+const MAX_WATCH_QUEUE: usize = 512;
+const MAX_LINE_RETAIN_BYTES: usize = 64 * 1024;
+/// Hard cap for one watch frame line; a longer line means a corrupted or
+/// hostile stream and the watch is marked lost instead of buffering forever.
+const MAX_WATCH_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn reader_loop(reader: ChannelReader, shared: Arc<(Mutex<Shared>, Condvar)>) {
     let mut buffered = BufReader::new(reader);
     let mut line = String::new();
     loop {
         line.clear();
-        match buffered.read_line(&mut line) {
+        if line.capacity() > MAX_LINE_RETAIN_BYTES {
+            line.shrink_to(MAX_LINE_RETAIN_BYTES);
+        }
+        match (&mut buffered)
+            .take(MAX_WATCH_LINE_BYTES)
+            .read_line(&mut line)
+        {
+            Ok(n) if n as u64 >= MAX_WATCH_LINE_BYTES && !line.ends_with('\n') => {
+                let (lock, cv) = &*shared;
+                let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.state == TranscriptWatchState::Open {
+                    guard.state = TranscriptWatchState::Lost;
+                    guard.version = guard.version.wrapping_add(1);
+                    cv.notify_all();
+                }
+                break;
+            }
             Ok(0) => {
                 let (lock, cv) = &*shared;
                 let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
@@ -216,6 +258,29 @@ fn reader_loop(reader: ChannelReader, shared: Arc<(Mutex<Shared>, Condvar)>) {
                 let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
                 if guard.state != TranscriptWatchState::Open {
                     break;
+                }
+                // Coalesce consecutive heartbeats so an idle or stalled UI
+                // never accumulates redundant heartbeat frames.
+                let is_hb = matches!(event, TranscriptWatchEvent::Heartbeat { .. });
+                if is_hb
+                    && matches!(
+                        guard.events.back(),
+                        Some(TranscriptWatchEvent::Heartbeat { .. })
+                    )
+                {
+                    let _ = guard.events.pop_back();
+                }
+                if guard.events.len() >= MAX_WATCH_QUEUE {
+                    // Drop the oldest non-fatal frame to keep memory bounded.
+                    if let Some(pos) = guard
+                        .events
+                        .iter()
+                        .position(|e| matches!(e, TranscriptWatchEvent::Heartbeat { .. }))
+                    {
+                        let _ = guard.events.remove(pos);
+                    } else {
+                        let _ = guard.events.pop_front();
+                    }
                 }
                 guard.events.push_back(event);
                 guard.version = guard.version.wrapping_add(1);

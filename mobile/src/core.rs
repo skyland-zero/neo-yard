@@ -600,15 +600,19 @@ pub fn merge_live_sessions(
     machine_name: &str,
     incoming: Vec<AgentSession>,
 ) -> Vec<AgentSession> {
-    let mut old_live: HashMap<String, AgentSession> = existing
-        .iter()
-        .filter(|agent| agent.is_live)
-        .map(|agent| (agent.id.clone(), agent.clone()))
-        .collect();
+    let mut old_for_host: HashMap<String, AgentSession> = HashMap::new();
+    let mut kept_others: Vec<AgentSession> = Vec::with_capacity(existing.len());
+    for agent in existing {
+        if agent.is_live && agent.machine_id.as_deref() == Some(host_id) {
+            old_for_host.insert(agent.id.clone(), agent);
+        } else {
+            kept_others.push(agent);
+        }
+    }
 
-    let mut out = Vec::with_capacity(incoming.len() + existing.len());
+    let mut out = Vec::with_capacity(incoming.len() + kept_others.len());
     for mut fresh in incoming {
-        if let Some(old) = old_live.remove(&fresh.id) {
+        if let Some(old) = old_for_host.remove(&fresh.id) {
             fresh.chat = old.chat;
             fresh.terminal = old.terminal;
             fresh.transcript_path = old.transcript_path;
@@ -617,6 +621,14 @@ pub fn merge_live_sessions(
             fresh.transcript_checked = old.transcript_checked;
             fresh.transcript_status = if fresh.transcript_path.is_some() {
                 crate::models::TranscriptStatus::Found
+            } else if matches!(
+                old.transcript_status,
+                crate::models::TranscriptStatus::TransportLost(_)
+            ) {
+                // The host reconnected and the session is present again; a
+                // stale transport error must not keep it stuck on
+                // "正在重连…" when there is no transcript path to rebind.
+                crate::models::TranscriptStatus::Pending
             } else {
                 old.transcript_status
             };
@@ -634,15 +646,7 @@ pub fn merge_live_sessions(
         out.push(fresh);
     }
 
-    for agent in existing {
-        if agent.is_live {
-            if agent.machine_id.as_deref() != Some(host_id) {
-                out.push(agent);
-            }
-        } else {
-            out.push(agent);
-        }
-    }
+    out.extend(kept_others);
     out
 }
 
@@ -757,8 +761,7 @@ pub fn convert_transcript_item(item: yard_core::ChatItem) -> ChatItem {
     }
 }
 
-/// Convert a transcript batch and infer missing thinking durations from the
-/// timestamp gap to the next item (most providers do not report a duration).
+/// Convert a transcript batch (borrowing) and infer missing thinking durations.
 pub fn convert_transcript_items(items: &[yard_core::ChatItem]) -> Vec<ChatItem> {
     let mut out: Vec<ChatItem> = Vec::with_capacity(items.len());
     for (idx, raw) in items.iter().enumerate() {
@@ -772,6 +775,28 @@ pub fn convert_transcript_items(items: &[yard_core::ChatItem]) -> Vec<ChatItem> 
                     }
                 }
             }
+        }
+        out.push(converted);
+    }
+    out
+}
+
+/// Owning variant of [`convert_transcript_items`] avoiding per-item clones on
+/// the hot streaming watch path.
+pub fn convert_transcript_items_owned(items: Vec<yard_core::ChatItem>) -> Vec<ChatItem> {
+    let next_timestamps: Vec<Option<u64>> = (0..items.len())
+        .map(|idx| items.get(idx + 1).and_then(|next| next.ts_ms))
+        .collect();
+    let mut out: Vec<ChatItem> = Vec::with_capacity(items.len());
+    for (raw, next_ts) in items.into_iter().zip(next_timestamps) {
+        let raw_ts = raw.ts_ms;
+        let mut converted = convert_transcript_item(raw);
+        if let ChatItem::Thought { duration, .. } = &mut converted
+            && duration.is_empty()
+            && let (Some(ts), Some(next_ts)) = (raw_ts, next_ts)
+            && next_ts > ts
+        {
+            *duration = format_duration_ms(Some(next_ts - ts));
         }
         out.push(converted);
     }

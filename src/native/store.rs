@@ -243,16 +243,29 @@ impl RowSlot {
 
 enum HubEvent {
     Connected {
+        generation: u64,
         client: Arc<HcClient>,
         machines: Vec<Value>,
         event_rx: std::sync::mpsc::Receiver<StreamEvent>,
         event_ch: u32,
         snapshot: Value,
     },
-    ConnectFailed(String),
-    EventBytes(Vec<u8>),
-    MachinesUpdated(Vec<Value>),
-    Lost(String),
+    ConnectFailed {
+        generation: u64,
+        error: String,
+    },
+    EventBytes {
+        generation: u64,
+        bytes: Vec<u8>,
+    },
+    MachinesUpdated {
+        generation: u64,
+        machines: Vec<Value>,
+    },
+    Lost {
+        generation: u64,
+        reason: String,
+    },
 }
 
 pub struct HcHub {
@@ -271,6 +284,10 @@ pub struct HcHub {
     started: Cell<bool>,
     reconnect_pending: Cell<bool>,
     machine_poll_gen: Cell<u64>,
+    /// Generation of the current hub connection attempt/instance. Events from
+    /// an older connection (late `Lost`/`EventBytes`/`Connected`) are ignored
+    /// so they can never tear down or corrupt a newer connection.
+    connection_gen: Cell<u64>,
     owner: Owner,
 }
 
@@ -294,6 +311,7 @@ impl HcHub {
                 started: Cell::new(false),
                 reconnect_pending: Cell::new(false),
                 machine_poll_gen: Cell::new(0),
+                connection_gen: Cell::new(0),
                 owner,
             })
         })
@@ -364,6 +382,8 @@ impl HcHub {
             return;
         }
         self.started.set(true);
+        let my_gen = self.connection_gen.get().wrapping_add(1);
+        self.connection_gen.set(my_gen);
         self.owner.run(|| {
             let mut s = self.state.get_untracked();
             s.connecting = true;
@@ -397,6 +417,7 @@ impl HcHub {
                         .unwrap_or_default();
                     let (event_ch, snapshot, event_rx) = client.events_subscribe()?;
                     Ok(HubEvent::Connected {
+                        generation: my_gen,
                         client,
                         machines,
                         event_rx,
@@ -409,7 +430,10 @@ impl HcHub {
                         let _ = tx_conn.unbounded_send(connected);
                     }
                     Err(err) => {
-                        let _ = tx_conn.unbounded_send(HubEvent::ConnectFailed(err));
+                        let _ = tx_conn.unbounded_send(HubEvent::ConnectFailed {
+                            generation: my_gen,
+                            error: err,
+                        });
                     }
                 }
             })
@@ -419,12 +443,33 @@ impl HcHub {
         let _ = tx;
     }
 
-    pub fn reconnect(self: &Rc<Self>) {
+    /// Close the current connection (if any) and stop reconnecting. Used on
+    /// application exit so the `hc connect` child process is not orphaned.
+    pub fn shutdown(self: &Rc<Self>) {
+        self.connection_gen
+            .set(self.connection_gen.get().wrapping_add(1));
         self.started.set(false);
         self.reconnect_pending.set(false);
         self.machine_poll_gen
             .set(self.machine_poll_gen.get().wrapping_add(1));
-        *self.client.borrow_mut() = None;
+        if let Some(old) = self.client.borrow_mut().take() {
+            old.close();
+        }
+    }
+
+    pub fn reconnect(self: &Rc<Self>) {
+        // Bump the generation immediately so any in-flight connect or event
+        // thread from the previous connection becomes stale, and close the
+        // old client so its reader/event threads terminate instead of leaking.
+        self.connection_gen
+            .set(self.connection_gen.get().wrapping_add(1));
+        self.started.set(false);
+        self.reconnect_pending.set(false);
+        self.machine_poll_gen
+            .set(self.machine_poll_gen.get().wrapping_add(1));
+        if let Some(old) = self.client.borrow_mut().take() {
+            old.close();
+        }
         self.ensure_started();
     }
 
@@ -441,6 +486,7 @@ impl HcHub {
         let Some(client) = self.client() else {
             return;
         };
+        let generation = self.connection_gen.get();
         let me = Rc::clone(self);
         self.owner.run(|| {
             spawn(async move {
@@ -452,7 +498,7 @@ impl HcHub {
                 })
                 .await;
                 if let Ok(machines) = res {
-                    me.handle_hub_event(HubEvent::MachinesUpdated(machines));
+                    me.handle_hub_event(HubEvent::MachinesUpdated { generation, machines });
                 }
             });
         });
@@ -479,11 +525,17 @@ impl HcHub {
         if self.reconnect_pending.replace(true) {
             return;
         }
+        let generation = self.connection_gen.get();
         let me = Rc::clone(self);
         self.owner.run(|| {
             spawn(async move {
                 timer(Duration::from_secs(3)).await;
                 me.reconnect_pending.set(false);
+                // Ignore this timer if a manual reconnect or a newer
+                // connection attempt has already superseded the generation.
+                if me.connection_gen.get() != generation || me.client().is_some() {
+                    return;
+                }
                 me.started.set(false);
                 me.ensure_started();
             });
@@ -491,15 +543,32 @@ impl HcHub {
     }
 
     fn handle_hub_event(self: &Rc<Self>, ev: HubEvent) {
+        let ev_gen = match &ev {
+            HubEvent::Connected { generation, .. }
+            | HubEvent::ConnectFailed { generation, .. }
+            | HubEvent::EventBytes { generation, .. }
+            | HubEvent::MachinesUpdated { generation, .. }
+            | HubEvent::Lost { generation, .. } => *generation,
+        };
+        if ev_gen != self.connection_gen.get() {
+            // Stale event from an older connection/attempt: ignore.
+            if let HubEvent::Connected { client, .. } = ev {
+                client.close();
+            }
+            return;
+        }
         match ev {
             HubEvent::Connected {
+                generation: _,
                 client,
                 machines,
                 event_rx,
                 event_ch,
                 snapshot,
             } => {
-                *self.client.borrow_mut() = Some(Arc::clone(&client));
+                if let Some(old) = self.client.borrow_mut().replace(Arc::clone(&client)) {
+                    old.close();
+                }
                 self.reset_sync_tracking();
                 let lines = EventLines::from_snapshot(&snapshot);
                 let terminals = lines.live_terminals();
@@ -531,6 +600,7 @@ impl HcHub {
                 });
 
                 let reader_client = Arc::clone(&client);
+                let event_gen = self.connection_gen.get();
                 std::thread::Builder::new()
                     .name("yard-hc-events".into())
                     .spawn(move || {
@@ -539,23 +609,31 @@ impl HcHub {
                             match item {
                                 StreamEvent::Data(bytes) => {
                                     let len = bytes.len();
-                                    if ev_tx.unbounded_send(HubEvent::EventBytes(bytes)).is_err() {
+                                    if ev_tx
+                                        .unbounded_send(HubEvent::EventBytes {
+                                            generation: event_gen,
+                                            bytes,
+                                        })
+                                        .is_err()
+                                    {
                                         reported_lost = true;
                                         break;
                                     }
                                     reader_client.send_credit(event_ch, len);
                                 }
                                 StreamEvent::Closed(info) => {
-                                    let _ = ev_tx.unbounded_send(HubEvent::Lost(format!(
-                                        "events stream closed: {info}"
-                                    )));
+                                    let _ = ev_tx.unbounded_send(HubEvent::Lost {
+                                        generation: event_gen,
+                                        reason: format!("events stream closed: {info}"),
+                                    });
                                     reported_lost = true;
                                     break;
                                 }
                                 StreamEvent::Lost => {
-                                    let _ = ev_tx.unbounded_send(HubEvent::Lost(
-                                        "herdr-core connection lost".into(),
-                                    ));
+                                    let _ = ev_tx.unbounded_send(HubEvent::Lost {
+                                        generation: event_gen,
+                                        reason: "herdr-core connection lost".into(),
+                                    });
                                     reported_lost = true;
                                     break;
                                 }
@@ -565,9 +643,10 @@ impl HcHub {
                             // The bounded stream queue overflowed/lost its
                             // sender; tell the hub so it reconnects and
                             // resynchronizes from a fresh snapshot.
-                            let _ = ev_tx.unbounded_send(HubEvent::Lost(
-                                "events stream ended".into(),
-                            ));
+                            let _ = ev_tx.unbounded_send(HubEvent::Lost {
+                                generation: event_gen,
+                                reason: "events stream ended".into(),
+                            });
                         }
                     })
                     .ok();
@@ -579,16 +658,16 @@ impl HcHub {
                 // Refresh `machine.list` periodically (events.subscribe only pushes terminals/docs).
                 self.start_machine_poll();
             }
-            HubEvent::ConnectFailed(err) => {
+            HubEvent::ConnectFailed { generation: _, error } => {
                 self.started.set(false);
                 let mut s = self.state.get_untracked();
                 s.connected = false;
                 s.connecting = false;
-                s.error = Some(err);
+                s.error = Some(error);
                 self.state.set(s);
                 self.schedule_reconnect();
             }
-            HubEvent::EventBytes(bytes) => {
+            HubEvent::EventBytes { generation: _, bytes } => {
                 let (changed, missed, terminals, seq, seen_delta, resynced) = {
                     let mut lines = self.events.borrow_mut();
                     let p = lines.push(&bytes);
@@ -638,7 +717,7 @@ impl HcHub {
                     self.refresh_machines();
                 }
             }
-            HubEvent::MachinesUpdated(machines) => {
+            HubEvent::MachinesUpdated { generation: _, machines } => {
                 let mut s = self.state.get_untracked();
                 if s.machines != machines {
                     s.machines = machines;
@@ -646,10 +725,12 @@ impl HcHub {
                     self.retry_sessions_after_machines();
                 }
             }
-            HubEvent::Lost(reason) => {
+            HubEvent::Lost { generation: _, reason } => {
                 self.machine_poll_gen
                     .set(self.machine_poll_gen.get().wrapping_add(1));
-                *self.client.borrow_mut() = None;
+                if let Some(old) = self.client.borrow_mut().take() {
+                    old.close();
+                }
                 let mut s = self.state.get_untracked();
                 s.connected = false;
                 s.connecting = false;
@@ -786,6 +867,10 @@ pub struct LiveTerm {
     ended: Cell<bool>,
     retry_gen: Cell<u64>,
     retry_attempt: Cell<u32>,
+    /// Generation of the current launch/attach attempt. Teardown or a newer
+    /// attempt bumps it so a late `terminal.attach`/`terminal.run` reply can
+    /// never overwrite the newer channel/client state.
+    attach_gen: Cell<u64>,
     owner: Owner,
 }
 
@@ -847,6 +932,7 @@ impl LiveTerm {
                 ended: Cell::new(false),
                 retry_gen: Cell::new(0),
                 retry_attempt: Cell::new(0),
+                attach_gen: Cell::new(0),
                 owner,
             });
             term.invalidate(true);
@@ -1241,6 +1327,8 @@ impl LiveTerm {
         if self.starting.replace(true) {
             return;
         }
+        let my_attach = self.attach_gen.get().wrapping_add(1);
+        self.attach_gen.set(my_attach);
         self.owned.set(true);
         self.set_stats_connecting(None);
         let display = self.display_facts();
@@ -1295,8 +1383,20 @@ impl LiveTerm {
                         }),
                     };
                     let local_windows = on_host.is_none() && cfg!(windows);
+                    let remote_windows = on_host.as_deref().is_some_and(|host| {
+                        let target = crate::native::ssh_hosts::remembered_ssh_target(host)
+                            .unwrap_or_else(|| host.to_owned());
+                        matches!(
+                            yard_backend::remote_target_os(&target),
+                            Some(yard_backend::RemoteTargetOs::Windows)
+                        )
+                    });
                     let (launch_argv, no_parent) = match argv.filter(|cmd| !cmd.is_empty()) {
                         Some(cmd) if local_windows => (cmd, true),
+                        Some(cmd) if remote_windows => (
+                            yard_core::programs::remote_launch_windows_argv(&cmd),
+                            false,
+                        ),
                         Some(cmd) => {
                             (yard_core::programs::remote_launch_posix_argv(&cmd), false)
                         }
@@ -1322,11 +1422,12 @@ impl LiveTerm {
                 })
                 .await;
 
+                let stale = me.attach_gen.get() != my_attach;
                 me.starting.set(false);
                 match res {
                     Ok(Ok(addr)) => {
-                        if me.stopped.get() {
-                            if me.close_requested.get() && me.owned.get() {
+                        if stale || me.stopped.get() {
+                            if me.owned.get() && (stale || me.close_requested.get()) {
                                 let c = Arc::clone(&client);
                                 let a = addr.clone();
                                 std::thread::spawn(move || {
@@ -1346,8 +1447,16 @@ impl LiveTerm {
                             me.retry_attach_now();
                         }
                     }
-                    Ok(Err(err)) => me.handle_attach_error(err),
-                    Err(err) => me.handle_attach_error(err.to_string()),
+                    Ok(Err(err)) => {
+                        if !stale {
+                            me.handle_attach_error(err);
+                        }
+                    }
+                    Err(err) => {
+                        if !stale {
+                            me.handle_attach_error(err.to_string());
+                        }
+                    }
                 }
             });
         });
@@ -1357,6 +1466,8 @@ impl LiveTerm {
         if self.starting.replace(true) {
             return;
         }
+        let my_attach = self.attach_gen.get().wrapping_add(1);
+        self.attach_gen.set(my_attach);
         self.retry_gen.set(self.retry_gen.get().wrapping_add(1));
         self.set_stats_connecting(Some(addr.clone()));
         let (cols, rows) = {
@@ -1372,11 +1483,30 @@ impl LiveTerm {
                     let a = addr.clone();
                     blocking(move || c.terminal_attach(&a, cols, rows, 800, display)).await
                 };
+                let stale = me.attach_gen.get() != my_attach || me.stopped.get();
                 me.starting.set(false);
                 match res {
-                    Ok(Ok(attached)) => me.finish_attach(client, addr, attached),
-                    Ok(Err(err)) => me.handle_attach_error(err),
-                    Err(err) => me.handle_attach_error(err.to_string()),
+                    Ok(Ok(attached)) => {
+                        if stale {
+                            let c = Arc::clone(&client);
+                            let ch = attached.channel;
+                            std::thread::spawn(move || {
+                                c.close_stream(ch);
+                            });
+                            return;
+                        }
+                        me.finish_attach(client, addr, attached);
+                    }
+                    Ok(Err(err)) => {
+                        if !stale {
+                            me.handle_attach_error(err);
+                        }
+                    }
+                    Err(err) => {
+                        if !stale {
+                            me.handle_attach_error(err.to_string());
+                        }
+                    }
                 }
             });
         });
@@ -1396,6 +1526,15 @@ impl LiveTerm {
             });
             return;
         }
+        // Close the previous stream (if any) so its reader thread/remote
+        // subscription is released instead of lingering after reattach.
+        let old_channel = self.channel.take();
+        let old_client = self.client.borrow().clone();
+        if let (Some(old_client), Some(old_channel)) = (old_client, old_channel)
+            && old_channel != attached.channel
+        {
+            std::thread::spawn(move || old_client.close_stream(old_channel));
+        }
         self.reset_for_attach();
         *self.client.borrow_mut() = Some(Arc::clone(&client));
         self.channel.set(Some(attached.channel));
@@ -1411,12 +1550,10 @@ impl LiveTerm {
         }
 
         client.send_credit(attached.channel, 1024 * 1024);
-        let ch = attached.channel;
         let stream_rx = attached.stream;
         let (tx, mut rx) = mpsc::unbounded::<Vec<u8>>();
         let (closed_tx, mut closed_rx) = mpsc::unbounded::<String>();
 
-        let reader_client = Arc::clone(&client);
         std::thread::Builder::new()
             .name(format!("yard-rx-{}", self.session_id))
             .spawn(move || {
@@ -1424,12 +1561,10 @@ impl LiveTerm {
                 for ev in stream_rx {
                     match ev {
                         StreamEvent::Data(bytes) => {
-                            let len = bytes.len();
                             if tx.unbounded_send(bytes).is_err() {
                                 reported = true;
                                 break;
                             }
-                            reader_client.send_credit(ch, len);
                         }
                         StreamEvent::Closed(info) => {
                             let reason = info
@@ -1477,6 +1612,12 @@ impl LiveTerm {
                         let events = emu.take_events();
                         let reply_client = me_rx.client.borrow().clone();
                         let reply_ch = me_rx.channel.get();
+                        // Return flow-control credit only after the emulator
+                        // consumed the bytes, so a fast producer cannot grow
+                        // the unbounded channel without bound.
+                        if let (Some(c), Some(channel)) = (reply_client.as_ref(), reply_ch) {
+                            c.send_credit(channel, total as usize);
+                        }
                         for ev in events {
                             match ev {
                                 EmuEvent::Reply(reply) => {
@@ -1694,14 +1835,20 @@ impl LiveTerm {
         }
         self.stopped.set(true);
         self.starting.set(false);
+        self.attach_gen.set(self.attach_gen.get().wrapping_add(1));
         self.retry_gen.set(self.retry_gen.get().wrapping_add(1));
         self.pending_start.borrow_mut().take();
         let ch = self.channel.take();
         let addr = self.address.borrow_mut().take();
         let owned = self.owned.get();
-        let client = self.client.borrow_mut().take();
+        let kill = kill_owned && owned && addr.is_some();
+        let client = self.client.borrow_mut().take().or_else(|| {
+            // If the stream was never attached (still connecting / hub had no
+            // client), fall back to the current hub client so an explicit kill
+            // still reaches the remote terminal.
+            if kill { hc_hub().client() } else { None }
+        });
         if let Some(client) = client {
-            let kill = kill_owned && owned && addr.is_some();
             std::thread::spawn(move || {
                 if let Some(ch) = ch {
                     client.close_stream(ch);

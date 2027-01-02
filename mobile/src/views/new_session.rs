@@ -9,7 +9,7 @@ use yard_core::programs::{DetectedAgent, startable_agents};
 
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, parse_hex_color, radius, rgba_u8, with_alpha};
-use crate::ui::icons::{IconName, icon, icon_dyn, icon_static};
+use crate::ui::icons::{IconName, icon, icon_static};
 use crate::ui::{
     CardRim, PillTone, action_pill, action_pill_icon, bottom_sheet_sized, content_card, press_fx,
 };
@@ -142,6 +142,32 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let custom_line = signal(String::new());
     let session_name = signal(String::new());
     let keep_alive = signal(true);
+    let launching = std::rc::Rc::new(std::cell::Cell::new(false));
+    let launch_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+
+    let try_begin_launch = {
+        let launching = launching.clone();
+        let launch_seq = launch_seq.clone();
+        let st_l = state.clone();
+        std::rc::Rc::new(move || -> bool {
+            if launching.replace(true) {
+                return false;
+            }
+            let g = launch_seq.get().wrapping_add(1);
+            launch_seq.set(g);
+            if st_l.runtime_available {
+                let launching_ref = launching.clone();
+                let seq_ref = launch_seq.clone();
+                spawn(async move {
+                    timer(std::time::Duration::from_secs(4)).await;
+                    if seq_ref.get() == g {
+                        launching_ref.set(false);
+                    }
+                });
+            }
+            true
+        })
+    };
 
     // --- Host picker row ---
     let st_hosts = state.clone();
@@ -225,11 +251,32 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
     {
         let st_sheet = state.clone();
         let picker_close = picker.clone();
+        let launching_reset = launching.clone();
+        let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
         effect(move || {
-            if !st_sheet.new_session_open.get() {
+            let sheet_open = st_sheet.new_session_open.get();
+            let picker_open = st_sheet.new_session_dir_picker_open.get();
+            if !sheet_open || !picker_open {
+                let g = seq.get().wrapping_add(1);
+                seq.set(g);
+                let seq_ref = seq.clone();
                 let picker = picker_close.clone();
+                let launching_ref = launching_reset.clone();
                 spawn(async move {
-                    picker.close();
+                    if seq_ref.get() != g {
+                        return;
+                    }
+                    if !picker_open || !sheet_open {
+                        picker.close();
+                    }
+                    if !sheet_open {
+                        launching_ref.set(false);
+                        show_uninstalled.set(false);
+                        advanced_open.set(false);
+                        custom_line.set(String::new());
+                        session_name.set(String::new());
+                        keep_alive.set(true);
+                    }
                 });
             }
         });
@@ -490,21 +537,27 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
         )
         .role(AccessibilityRole::Button)
         .label("打开终端")
-        .on_press(move || {
-            let host_id = st_term_press.new_session_host_id.get_untracked();
-            let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
-            let name = Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
-            st_term_press.create_remote_session(
-                &host_id,
-                Vec::new(),
-                None,
-                cwd,
-                name,
-                keep_alive.get_untracked(),
-                "Shell",
-                true,
-                false,
-            );
+        .on_press({
+            let guard = try_begin_launch.clone();
+            move || {
+                if !guard() {
+                    return;
+                }
+                let host_id = st_term_press.new_session_host_id.get_untracked();
+                let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
+                let name = Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
+                st_term_press.create_remote_session(
+                    &host_id,
+                    Vec::new(),
+                    None,
+                    cwd,
+                    name,
+                    keep_alive.get_untracked(),
+                    "Shell",
+                    true,
+                    false,
+                );
+            }
         }),
         state,
         0.98,
@@ -513,6 +566,7 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
 
     // --- hc templates (shown only when host defines templates) ---
     let st_tpl = state.clone();
+    let tpl_guard = try_begin_launch.clone();
     let templates_section = dynamic(move || {
         let host_id = st_tpl.new_session_host_id.get();
         let list = st_tpl
@@ -554,21 +608,28 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                         .gap(px(10.0))
                         .px(px(12.0))
                         .h(px(46.0))
-                        .on_press(move || {
-                            let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
-                            let sname =
-                                Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
-                            st_p.create_remote_session(
-                                &host_launch,
-                                vec![name_launch.clone()],
-                                None,
-                                cwd,
-                                sname,
-                                keep_alive.get_untracked(),
-                                &name_launch,
-                                false,
-                                true,
-                            );
+                        .on_press({
+                            let guard = tpl_guard.clone();
+                            move || {
+                                if !guard() {
+                                    return;
+                                }
+                                let cwd =
+                                    Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
+                                let sname = Some(session_name.get_untracked())
+                                    .filter(|s| !s.trim().is_empty());
+                                st_p.create_remote_session(
+                                    &host_launch,
+                                    vec![name_launch.clone()],
+                                    None,
+                                    cwd,
+                                    sname,
+                                    keep_alive.get_untracked(),
+                                    &name_launch,
+                                    false,
+                                    true,
+                                );
+                            }
                         })
                         .child(
                             view()
@@ -613,6 +674,7 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
 
     // --- Installed Agent CLIs (cached immediately + refreshed in background) ---
     let st_agents = state.clone();
+    let agents_guard = try_begin_launch.clone();
     let agents_section = dynamic(move || {
         let host_id = st_agents.new_session_host_id.get();
         let probing = st_agents.agents_probing_host.get().as_deref() == Some(host_id.as_str());
@@ -668,21 +730,27 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             let argv = a.run.clone();
             let label = a.name.clone();
             rows.push(
-                agent_row(&st_agents, a, true, move || {
-                    let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
-                    let sname =
-                        Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
-                    st_launch.create_remote_session(
-                        &host_launch,
-                        argv.clone(),
-                        None,
-                        cwd,
-                        sname,
-                        keep_alive.get_untracked(),
-                        &label,
-                        false,
-                        false,
-                    );
+                agent_row(&st_agents, a, true, {
+                    let guard = agents_guard.clone();
+                    move || {
+                        if !guard() {
+                            return;
+                        }
+                        let cwd = Some(selected_cwd.get_untracked()).filter(|s| !s.is_empty());
+                        let sname =
+                            Some(session_name.get_untracked()).filter(|s| !s.trim().is_empty());
+                        st_launch.create_remote_session(
+                            &host_launch,
+                            argv.clone(),
+                            None,
+                            cwd,
+                            sname,
+                            keep_alive.get_untracked(),
+                            &label,
+                            false,
+                            false,
+                        );
+                    }
                 })
                 .into_element(),
             );
@@ -757,54 +825,63 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
 
         if !uninstalled.is_empty() {
             let count = uninstalled.len();
-            let expanded = show_uninstalled.get();
             let st_tog = st_agents.clone();
             let st_tog_ico = st_agents.clone();
-            container = container.child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .on_press(move || show_uninstalled.update(|v| *v = !*v))
-                    .child(icon(
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        13.0,
-                        move || st_tog_ico.palette.get().fg_muted,
-                    ))
-                    .child(
-                        text(format!("未安装（{count}）"))
-                            .text_size(px(12.0))
-                            .text_color(move || st_tog.palette.get().fg_muted),
-                    ),
-            );
-            if expanded {
-                let mut urows: Vec<AnyElement> = Vec::new();
-                for (idx, a) in uninstalled.iter().enumerate() {
-                    if idx > 0 {
-                        let s2 = st_agents.clone();
-                        urows.push(
-                            view()
-                                .h(px(1.0))
-                                .mx(px(12.0))
-                                .bg(move || s2.palette.get().separator)
-                                .into_element(),
-                        );
+            let st_uninst_body = st_agents.clone();
+            let initial_open = show_uninstalled.get_untracked();
+            let (uninst_progress, uninst_body) = crate::ui::collapsible_section(
+                &st_agents,
+                initial_open,
+                move || show_uninstalled.get(),
+                move || {
+                    let mut urows: Vec<AnyElement> = Vec::new();
+                    for (idx, a) in uninstalled.iter().enumerate() {
+                        if idx > 0 {
+                            let s2 = st_uninst_body.clone();
+                            urows.push(
+                                view()
+                                    .h(px(1.0))
+                                    .mx(px(12.0))
+                                    .bg(move || s2.palette.get().separator)
+                                    .into_element(),
+                            );
+                        }
+                        urows.push(agent_row(&st_uninst_body, a, false, || {}).into_element());
                     }
-                    urows.push(agent_row(&st_agents, a, false, || {}).into_element());
-                }
-                container = container.child(content_card(
+                    view()
+                        .pt(px(4.0))
+                        .child(content_card(&st_uninst_body, CardRim::Default, view().children(urows)))
+                },
+            );
+            container = container
+                .child(press_fx(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .on_press(move || show_uninstalled.update(|v| *v = !*v))
+                        .child(
+                            view()
+                                .items_center()
+                                .justify_center()
+                                .bind_rotate(&uninst_progress.interpolate(&[0.0, 1.0], &[0.0, 90.0]))
+                                .child(icon(IconName::ChevronRight, 13.0, move || {
+                                    st_tog_ico.palette.get().fg_muted
+                                })),
+                        )
+                        .child(
+                            text(format!("未安装（{count}）"))
+                                .text_size(px(12.0))
+                                .text_color(move || st_tog.palette.get().fg_muted),
+                        ),
                     &st_agents,
-                    CardRim::Default,
-                    view().children(urows),
-                ));
-            }
+                    0.97,
+                    0.85,
+                ))
+                .child(uninst_body);
         }
         container
     });
@@ -813,35 +890,12 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let st_adv_tog = state.clone();
     let st_adv_ico = state.clone();
     let st_adv_body = state.clone();
-    let advanced_section = view()
-        .gap(px(6.0))
-        .child(
-            view()
-                .role(AccessibilityRole::Button)
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(6.0))
-                .py(px(4.0))
-                .on_press(move || advanced_open.update(|v| *v = !*v))
-                .child(icon_dyn(
-                    move || {
-                        if advanced_open.get() {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        }
-                    },
-                    13.0,
-                    move || st_adv_ico.palette.get().fg_muted,
-                ))
-                .child(
-                    text("更多选项（自定义命令 / 名称 / 断线恢复）")
-                        .text_size(px(12.0))
-                        .text_color(move || st_adv_tog.palette.get().fg_muted),
-                ),
-        )
-        .child(when(move || advanced_open.get(), move || {
+    let custom_guard = try_begin_launch.clone();
+    let (adv_progress, adv_body) = crate::ui::collapsible_section(
+        state,
+        false,
+        move || advanced_open.get(),
+        move || {
             let st_cmd_lbl = st_adv_body.clone();
             let st_cmd_box = st_adv_body.clone();
             let st_cmd_in = st_adv_body.clone();
@@ -853,8 +907,9 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             let st_keep_btn = st_adv_body.clone();
             let st_keep_txt = st_adv_body.clone();
             let st_run_custom = st_adv_body.clone();
+            let guard_custom = custom_guard.clone();
 
-            content_card(
+            view().pt(px(4.0)).child(content_card(
                 &st_adv_body,
                 CardRim::Default,
                 view()
@@ -919,6 +974,9 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                                             let cmd = custom_line.get_untracked().trim().to_owned();
                                             if cmd.is_empty() {
                                                 st_run_custom.show_toast("请输入自定义命令");
+                                                return;
+                                            }
+                                            if !guard_custom() {
                                                 return;
                                             }
                                             let host_id =
@@ -1048,13 +1106,63 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
                                 1.0,
                             )),
                     ),
-            )
-        }));
+            ))
+        },
+    );
+    let advanced_section = view()
+        .gap(px(4.0))
+        .child(press_fx(
+            view()
+                .role(AccessibilityRole::Button)
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(6.0))
+                .py(px(4.0))
+                .on_press(move || advanced_open.update(|v| *v = !*v))
+                .child(
+                    view()
+                        .items_center()
+                        .justify_center()
+                        .bind_rotate(&adv_progress.interpolate(&[0.0, 1.0], &[0.0, 90.0]))
+                        .child(icon(IconName::ChevronRight, 13.0, move || {
+                            st_adv_ico.palette.get().fg_muted
+                        })),
+                )
+                .child(
+                    text("更多选项（自定义命令 / 名称 / 断线恢复）")
+                        .text_size(px(12.0))
+                        .text_color(move || st_adv_tog.palette.get().fg_muted),
+                ),
+            state,
+            0.97,
+            0.85,
+        ))
+        .child(adv_body);
 
+    let picker_anim = animated_value(0.0);
+    {
+        let st_p = state.clone();
+        let pa = picker_anim.clone();
+        effect(move || {
+            let open = st_p.new_session_dir_picker_open.get();
+            let mode = st_p.motion_mode.get_untracked();
+            if crate::theme::motion_enabled(mode) {
+                let _ = pa.spring(
+                    if open { 1.0 } else { 0.0 },
+                    crate::theme::spring_for(mode, "snappy"),
+                );
+            } else {
+                pa.set(if open { 1.0 } else { 0.0 });
+            }
+        });
+    }
     let st_main_hide = state.clone();
     let st_picker_show = state.clone();
     let main_content = view()
         .gap(px(14.0))
+        .bind_opacity(&picker_anim.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
+        .bind_translate_x(&picker_anim.interpolate(&[0.0, 1.0], &[0.0, -14.0]))
         .child(host_row)
         .child(cwd_section)
         .child(terminal_card)
@@ -1069,6 +1177,8 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
             }
         });
     let picker_content = view()
+        .bind_opacity(&picker_anim)
+        .bind_translate_x(&picker_anim.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
         .style_with(move |s| {
             if st_picker_show.new_session_dir_picker_open.get() {
                 s

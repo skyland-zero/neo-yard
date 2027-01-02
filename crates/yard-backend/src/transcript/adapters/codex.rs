@@ -1,6 +1,6 @@
 //! Codex CLI rollout transcript adapter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,15 +11,33 @@ use super::super::discovery::*;
 use super::super::shared::*;
 use super::super::types::*;
 
+const MAX_CODEX_TOOL_CACHE: usize = 256;
+const MAX_CODEX_RECENT_TEXT: usize = 4;
+const MAX_CODEX_CWD_PROBES: usize = 128;
+
 #[derive(Default)]
 pub(crate) struct CodexState {
     pub(crate) tools: HashMap<String, ToolMeta>,
+    pub(crate) tool_order: VecDeque<String>,
     pub(crate) recent_codex_text: Vec<u64>,
     pub(crate) last_model: Option<String>,
 }
 
 impl CodexState {
-    /// Returns true when this text should be emitted (not a recent duplicate).
+    fn remember_tool(&mut self, key: String, meta: ToolMeta) {
+        if !self.tools.contains_key(&key) {
+            self.tool_order.push_back(key.clone());
+            while self.tool_order.len() > MAX_CODEX_TOOL_CACHE {
+                if let Some(oldest) = self.tool_order.pop_front() {
+                    self.tools.remove(&oldest);
+                }
+            }
+        }
+        self.tools.insert(key, meta);
+    }
+
+    /// Returns true when this text should be emitted (not an adjacent
+    /// cross-channel duplicate between `response_item` and `event_msg`).
     fn is_new_codex_text(&mut self, tag: u8, text: &str) -> bool {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -34,7 +52,7 @@ impl CodexState {
             return false;
         }
         self.recent_codex_text.push(fingerprint);
-        if self.recent_codex_text.len() > 32 {
+        if self.recent_codex_text.len() > MAX_CODEX_RECENT_TEXT {
             self.recent_codex_text.remove(0);
         }
         true
@@ -54,15 +72,21 @@ impl JsonlAdapter for CodexAdapter {
         let mut files = Vec::new();
         let mut budget = MAX_SCAN_FILES;
         collect_codex_rollouts(sessions, 0, &mut files, &mut budget);
-        for path in files {
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let mtime_ms = meta.modified().ok().map(system_time_ms);
-            let cwd_match = codex_session_cwd_matches(&path, &normalized_cwd);
+        let mut entries: Vec<(PathBuf, Option<u64>, u64)> = files
+            .into_iter()
+            .filter_map(|path| {
+                let meta = fs::metadata(&path).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let mtime_ms = meta.modified().ok().map(system_time_ms);
+                Some((path, mtime_ms, meta.len()))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)));
+        for (idx, (path, mtime_ms, size_bytes)) in entries.into_iter().enumerate() {
+            let cwd_match =
+                idx < MAX_CODEX_CWD_PROBES && codex_session_cwd_matches(&path, &normalized_cwd);
             let (score, reason) = heuristic_score(
                 TranscriptSource::Codex,
                 mtime_ms,
@@ -79,7 +103,7 @@ impl JsonlAdapter for CodexAdapter {
                     session_start_ms: None,
                     score,
                     reason,
-                    size_bytes: meta.len(),
+                    size_bytes,
                 },
             );
         }
@@ -113,7 +137,9 @@ pub(crate) fn collect_codex_rollouts(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for entry in entries {
         if *budget == 0 {
             break;
         }
@@ -164,14 +190,15 @@ pub(crate) fn extract_codex_token_count(
     if used_tokens == 0 {
         return None;
     }
-    let window_tokens = info
-        .get("model_context_window")
-        .and_then(Value::as_u64)
-        .filter(|&w| w > 0);
     let model = fallback_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let window_tokens = info
+        .get("model_context_window")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+        .or_else(|| infer_context_window(model.as_deref()));
     Some(ContextUsage {
         used_tokens,
         window_tokens,
@@ -459,9 +486,9 @@ pub(crate) fn parse_codex_tool_call(
     let input_preview = if raw_input.is_null() {
         None
     } else {
-        Some(truncate_chars(&raw_input.to_string(), MAX_PREVIEW_CHARS))
+        Some(bounded_json_preview(&raw_input, MAX_PREVIEW_CHARS))
     };
-    state.tools.insert(
+    state.remember_tool(
         call_id.clone(),
         ToolMeta {
             name: name.clone(),
@@ -502,24 +529,31 @@ pub(crate) fn codex_output_status(payload: &Value, output: &str) -> ToolStatus {
     {
         return ToolStatus::Error;
     }
-    if payload.get("success") == Some(&Value::Bool(false)) {
-        return ToolStatus::Error;
+    if let Some(success) = payload.get("success").and_then(Value::as_bool) {
+        return if success {
+            ToolStatus::Done
+        } else {
+            ToolStatus::Error
+        };
     }
-    if let Some(code) = payload.get("exit_code").and_then(Value::as_i64)
-        && code != 0
-    {
-        return ToolStatus::Error;
+    if let Some(code) = payload.get("exit_code").and_then(Value::as_i64) {
+        return if code == 0 {
+            ToolStatus::Done
+        } else {
+            ToolStatus::Error
+        };
     }
     let trimmed = output.trim();
     for marker in ["Process exited with code ", "Exit code: ", "exit code "] {
         if let Some(index) = trimmed.find(marker) {
-            let rest = &trimmed[index + marker.len()..];
-            let digits: String = rest
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(code) = digits.parse::<i64>()
+            let rest = trimmed[index + marker.len()..].trim_start();
+            let mut chars = rest.chars().peekable();
+            let mut num = String::new();
+            if matches!(chars.peek(), Some('-')) {
+                num.push(chars.next().unwrap());
+            }
+            num.extend(chars.take_while(|c| c.is_ascii_digit()));
+            if let Ok(code) = num.parse::<i64>()
                 && code != 0
             {
                 return ToolStatus::Error;
@@ -787,7 +821,7 @@ pub(crate) fn parse_codex_patch_event(
     let diff_stats = change_stats.or_else(|| context.as_ref().and_then(|c| c.diff_stats));
     let diff = change_diff.or_else(|| context.as_ref().and_then(|c| c.diff.clone()));
     if !is_end {
-        state.tools.insert(
+        state.remember_tool(
             call_id.clone(),
             ToolMeta {
                 name: "Edit".to_owned(),
@@ -940,8 +974,8 @@ pub(crate) fn parse_codex_event(
             };
             let input_preview = payload
                 .get("command")
-                .map(|c| truncate_chars(&c.to_string(), MAX_PREVIEW_CHARS));
-            state.tools.insert(
+                .map(|c| bounded_json_preview(c, MAX_PREVIEW_CHARS));
+            state.remember_tool(
                 call_id.clone(),
                 ToolMeta {
                     name: "Bash".to_owned(),
@@ -1387,5 +1421,30 @@ mod tests {
                 streaming: false,
             }
         );
+    }
+
+    #[test]
+    fn codex_exit_code_zero_and_repeated_user_message_not_swallowed() {
+        assert_eq!(
+            codex_output_status(&json!({"exit_code": 0}), "Error: harmless log line"),
+            ToolStatus::Done
+        );
+        assert_eq!(
+            codex_output_status(&json!({}), "Process exited with code -1"),
+            ToolStatus::Error
+        );
+        // Non-patch custom tool with an `input` field must NOT be misclassified as Edit.
+        assert_eq!(
+            normalize_codex_tool_name("mcp_query", &json!({"input": "select 1"})),
+            "mcp_query"
+        );
+        // Repeated user message after >4 other messages is not swallowed.
+        let mut state = CodexState::default();
+        assert!(state.is_new_codex_text(1, "ok"));
+        assert!(!state.is_new_codex_text(1, "ok")); // immediate cross-channel mirror deduped
+        for i in 0..5 {
+            assert!(state.is_new_codex_text(2, &format!("reply {i}")));
+        }
+        assert!(state.is_new_codex_text(1, "ok"));
     }
 }

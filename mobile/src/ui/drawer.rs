@@ -508,6 +508,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
 
                 if !archived.is_empty() {
                     let open = more_open.get();
+                    let st_anim = st_list.clone();
                     rows.push(
                         view()
                             .items_center()
@@ -520,7 +521,21 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                                 PillTone::Neutral,
                                 true,
                                 open,
-                                move || more_open.update(|v| *v = !*v),
+                                move || {
+                                    let mode = st_anim.motion_mode.get_untracked();
+                                    if st_anim.runtime_available
+                                        && crate::theme::motion_enabled(mode)
+                                    {
+                                        animate_layout(nsh_core::LayoutAnimation {
+                                            create: None,
+                                            update: Some(nsh_core::LayoutTransition::spring(
+                                                crate::theme::spring_for(mode, "liquid"),
+                                            )),
+                                            delete: None,
+                                        });
+                                    }
+                                    more_open.update(|v| *v = !*v);
+                                },
                             )),
                     );
                     if open {
@@ -574,7 +589,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
     let mut nav_views: Vec<View> = Vec::with_capacity(3);
     let navs = [
         (MainTab::Inbox, "收件箱"),
-        (MainTab::Code, "代码 Diff"),
+        (MainTab::Code, "代码"),
         (MainTab::Machines, "主机"),
     ];
     for (main, label) in navs {

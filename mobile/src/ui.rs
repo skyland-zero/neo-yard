@@ -1093,12 +1093,114 @@ pub fn overlay_open(state: &AppState) -> bool {
         || state.rename_host_open.get()
         || state.tab_action_open.get()
         || state.new_session_open.get()
+        || state.new_session_dir_picker_open.get()
         || state.settings_open.get()
         || state.regen_key_confirm_open.get()
         || state.model_switch_open.get()
         || state.context_sheet_open.get()
         || state.commit_open.get()
         || state.terminal_compose_open.get()
+}
+
+/// Reusable spring-driven expand/collapse reveal for sheets and drawers.
+/// Keeps content mounted through its collapse spring, triggers `animate_layout`
+/// on the exact mount/unmount frame, and returns `progress` (`0.0..=1.0`) for
+/// lockstep chevron rotation.
+pub fn collapsible_section(
+    state: &AppState,
+    initial: bool,
+    is_open: impl Fn() -> bool + 'static,
+    render_body: impl Fn() -> View + 'static,
+) -> (AnimatedValue, AnyElement) {
+    let progress = animated_value(if initial { 1.0 } else { 0.0 });
+    let mounted = signal(initial);
+    {
+        let st = state.clone();
+        let p = progress.clone();
+        let m = mounted;
+        let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let initialized = std::rc::Rc::new(std::cell::Cell::new(false));
+        effect(move || {
+            let open = is_open();
+            if !initialized.replace(true) {
+                return;
+            }
+            let mode = st.motion_mode.get_untracked();
+            let anim = motion_enabled(mode);
+            let g = seq.get().wrapping_add(1);
+            seq.set(g);
+            let seq_ref = seq.clone();
+            let p_run = p.clone();
+            let st_layout = st.clone();
+            spawn(async move {
+                if seq_ref.get() != g {
+                    return;
+                }
+                if open {
+                    let was = m.get_untracked();
+                    if !was {
+                        if anim && st_layout.runtime_available {
+                            animate_layout(nsh_core::LayoutAnimation {
+                                create: None,
+                                update: Some(nsh_core::LayoutTransition::spring(
+                                    crate::theme::spring_for(mode, "liquid"),
+                                )),
+                                delete: None,
+                            });
+                        }
+                        m.set(true);
+                    }
+                    if anim {
+                        if !was {
+                            p_run.set(0.0);
+                        }
+                        let _ = p_run.spring(1.0, crate::theme::spring_for(mode, "liquid"));
+                    } else {
+                        p_run.set(1.0);
+                    }
+                } else if anim {
+                    let _ = p_run.spring(0.0, crate::theme::spring_for(mode, "snappy"));
+                    timer(std::time::Duration::from_millis(160)).await;
+                    if seq_ref.get() == g {
+                        if st_layout.runtime_available
+                            && motion_enabled(st_layout.motion_mode.get_untracked())
+                        {
+                            animate_layout(nsh_core::LayoutAnimation {
+                                create: None,
+                                update: Some(nsh_core::LayoutTransition::spring(
+                                    crate::theme::spring_for(
+                                        st_layout.motion_mode.get_untracked(),
+                                        "gentle",
+                                    ),
+                                )),
+                                delete: None,
+                            });
+                        }
+                        m.set(false);
+                    }
+                } else {
+                    p_run.set(0.0);
+                    m.set(false);
+                }
+            });
+        });
+    }
+    let progress_body = progress.clone();
+    let body_el = dynamic(move || {
+        if !mounted.get() {
+            return None;
+        }
+        Some(
+            view()
+                .w(relative(1.0))
+                .overflow_hidden()
+                .bind_opacity(&progress_body)
+                .bind_translate_y(&progress_body.interpolate(&[0.0, 1.0], &[-6.0, 0.0]))
+                .child(render_body()),
+        )
+    })
+    .into_element();
+    (progress, body_el)
 }
 
 /// A frosted glass circle/pill button with press feedback.

@@ -75,7 +75,10 @@ pub fn slash_suggestion_bar(
                         } else {
                             p_run.set(1.0);
                         }
-                    } else if !anim {
+                    } else if anim {
+                        // Re-shown during the hide animation: restore target opacity.
+                        p_run.spring(1.0, spring_for(mode, "snappy"));
+                    } else {
                         p_run.set(1.0);
                     }
                 } else if anim {

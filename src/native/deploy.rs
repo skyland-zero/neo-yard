@@ -36,7 +36,17 @@ pub fn silent_ssh_cmd() -> std::process::Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]);
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]);
     cmd
 }
 
@@ -48,7 +58,8 @@ pub fn ssh_cmd_for(target: &str) -> std::process::Command {
     if let Some(port) = port {
         cmd.arg("-p").arg(port.to_string());
     }
-    cmd.arg(dest);
+    // `--` prevents a host starting with `-` from being parsed as an option.
+    cmd.arg("--").arg(dest);
     cmd
 }
 
@@ -60,12 +71,41 @@ fn scp_cmd_for(target: &str, local: &std::path::Path, remote: &str) -> std::proc
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.args(["-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]);
+    cmd.args([
+        "-q",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]);
     let (dest, port) = yard_core::split_ssh_target(target);
     if let Some(port) = port {
         cmd.arg("-P").arg(port.to_string());
     }
-    cmd.arg(local).arg(format!("{dest}:{remote}"));
+    // `split_ssh_target` keeps IPv6 literals bracketed when they came in that
+    // form; a bare IPv6 literal must be bracketed for scp's host:path syntax.
+    let dest = if dest.contains(':')
+        && !dest
+            .rsplit_once('@')
+            .map_or(dest.as_str(), |(_, host)| host)
+            .starts_with('[')
+    {
+        match dest.rsplit_once('@') {
+            Some((user, host)) => format!("{user}@[{host}]"),
+            None => format!("[{dest}]"),
+        }
+    } else {
+        dest
+    };
+    // Stage paths never contain spaces (callers use %ProgramData%); still pass
+    // `--` so neither argument can be parsed as an scp option.
+    cmd.arg("--")
+        .arg(local)
+        .arg(format!("{dest}:{remote}"));
     cmd
 }
 
@@ -379,21 +419,30 @@ pub fn deploy_agent_blocking(ssh_target: &str, remote_agent_path: Option<&str>) 
 
     if spec == RemoteAgentSpec::WindowsX86_64 {
         // Binary stdin through a remote PowerShell script stalls on Windows
-        // sshd (~1 MB), so upload the executable with scp instead.
+        // sshd (~1 MB), so upload the executable with scp instead. Stage under
+        // %ProgramData% so the scp path never contains spaces.
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let resolve = "$d=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard'}else{Join-Path $env:USERPROFILE '.local\\share\\neo-yard'};New-Item -ItemType Directory -Force -Path $d|Out-Null;$tmp=Join-Path $d 'yard-agent-__STAMP__.exe.new';[Console]::Out.Write(($tmp -replace '\\\\','/'))".replace("__STAMP__", &stamp.to_string());
+        let resolve = "$d=Join-Path $env:ProgramData 'neo-yard';New-Item -ItemType Directory -Force -Path $d|Out-Null;$tmp=Join-Path $d 'yard-agent-__STAMP__.exe.new';[Console]::Out.Write(($tmp -replace '\\\\','/'))".replace("__STAMP__", &stamp.to_string());
         if let Err(e) = scp_upload_windows(target, &bytes, &resolve) {
             return json!({ "ok": false, "error": format!("upload failed: {e}") });
         }
-        let move_script = "$t=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard\\yard-agent.exe'}else{Join-Path $env:USERPROFILE '.local\\share\\neo-yard\\yard-agent.exe'};$tmp=Join-Path (Split-Path -Parent $t) 'yard-agent-__STAMP__.exe.new';if(-not(Test-Path -LiteralPath $tmp)){throw 'uploaded file missing'};Move-Item -Force -Path $tmp -Destination $t;Write-Output 'neo-yard-ok'".replace("__STAMP__", &stamp.to_string());
+        let target_expr = match remote_agent_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => yard_backend::ps_single_quote(custom),
+            None => "$(if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard\\yard-agent.exe'}else{Join-Path $env:USERPROFILE '.local\\share\\neo-yard\\yard-agent.exe'})".to_owned(),
+        };
+        let expected_len = bytes.len();
+        let move_script = format!(
+            "$ErrorActionPreference='Stop';$t={target_expr};$d=Split-Path -Parent $t;if($d){{New-Item -ItemType Directory -Force -Path $d|Out-Null}};$tmp=Join-Path (Join-Path $env:ProgramData 'neo-yard') 'yard-agent-__STAMP__.exe.new';if(-not(Test-Path -LiteralPath $tmp)){{throw 'uploaded file missing'}};$len=(Get-Item -LiteralPath $tmp).Length;if($len -ne {expected_len}){{Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue;throw \"incomplete upload: $len/{expected_len} bytes\"}};try{{Move-Item -Force -Path $tmp -Destination $t}}catch{{Get-Process -Name 'yard-agent' -ErrorAction SilentlyContinue|Stop-Process -Force -ErrorAction SilentlyContinue;Start-Sleep -Milliseconds 350;Move-Item -Force -Path $tmp -Destination $t}};Write-Output 'neo-yard-ok'"
+        )
+        .replace("__STAMP__", &stamp.to_string());
         if let Err(e) = ps_remote_output(target, &move_script) {
             return json!({ "ok": false, "error": format!("remote install failed: {e}") });
         }
     } else {
-        let remote_cmd = yard_backend::posix_deploy_command(remote_agent_path);
+        let remote_cmd = yard_backend::posix_deploy_command(remote_agent_path, bytes.len());
         let mut child = match ssh_cmd_for(target)
             .arg(&remote_cmd)
             .stdin(Stdio::piped())
@@ -407,7 +456,9 @@ pub fn deploy_agent_blocking(ssh_target: &str, remote_agent_path: Option<&str>) 
         if let Some(mut stdin) = child.stdin.take()
             && let Err(e) = stdin.write_all(&bytes)
         {
+            drop(stdin);
             let _ = child.kill();
+            let _ = child.wait();
             return json!({ "ok": false, "error": format!("upload write failed: {e}") });
         }
         let out = match child.wait_with_output() {
@@ -828,7 +879,11 @@ pub fn ensure_remote_herdr_core(ssh_target: &str, spec: RemoteAgentSpec, force: 
                     return json!({ "ok": false, "error": format!("read `{}`: {e}", bundled.display()) });
                 }
             };
-            let remote_cmd = "sh -c 'set -e; bin=\"$HOME/.local/bin\"; mkdir -p \"$bin\"; tmp=\"$bin/herdr-core.new.$$\"; trap \"rm -f \\\"$tmp\\\"\" EXIT; cat > \"$tmp\"; chmod 755 \"$tmp\"; if [ -x \"$bin/herdr-core\" ]; then \"$bin/herdr-core\" update --from \"$tmp\" >/dev/null || mv -f \"$tmp\" \"$bin/herdr-core\"; else mv -f \"$tmp\" \"$bin/herdr-core\"; fi; if ! command -v hc >/dev/null 2>&1 && [ ! -e \"$bin/hc\" ]; then ln -s herdr-core \"$bin/hc\"; fi; \"$bin/herdr-core\" --version'";
+            let remote_cmd = format!(
+                "sh -c 'set -e; bin=\"$HOME/.local/bin\"; mkdir -p \"$bin\"; tmp=\"$bin/herdr-core.new.$$\"; trap \"rm -f \\\"$tmp\\\"\" EXIT INT TERM HUP; cat > \"$tmp\"; n=$(wc -c < \"$tmp\" | tr -d \" \"); if [ \"$n\" != \"{}\" ]; then echo \"incomplete upload: $n/{} bytes\" >&2; exit 1; fi; chmod 755 \"$tmp\"; if [ -x \"$bin/herdr-core\" ]; then \"$bin/herdr-core\" update --from \"$tmp\" >/dev/null || mv -f \"$tmp\" \"$bin/herdr-core\"; else mv -f \"$tmp\" \"$bin/herdr-core\"; fi; if ! command -v hc >/dev/null 2>&1 && [ ! -e \"$bin/hc\" ]; then ln -s herdr-core \"$bin/hc\"; fi; \"$bin/herdr-core\" --version'",
+                bytes.len(),
+                bytes.len()
+            );
             let mut child = match ssh_cmd_for(target)
                 .arg(remote_cmd)
                 .stdin(Stdio::piped())
@@ -842,7 +897,9 @@ pub fn ensure_remote_herdr_core(ssh_target: &str, spec: RemoteAgentSpec, force: 
             if let Some(mut stdin) = child.stdin.take()
                 && let Err(e) = stdin.write_all(&bytes)
             {
+                drop(stdin);
                 let _ = child.kill();
+                let _ = child.wait();
                 return json!({ "ok": false, "error": format!("hc upload write failed: {e}") });
             }
             let out = match child.wait_with_output() {
@@ -881,11 +938,12 @@ pub fn ensure_remote_herdr_core(ssh_target: &str, spec: RemoteAgentSpec, force: 
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let resolve = "$d=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard'}else{Join-Path $env:USERPROFILE '.local\\share\\neo-yard'};New-Item -ItemType Directory -Force -Path $d|Out-Null;$tmp=Join-Path $d 'hc-install-__STAMP__.tar';[Console]::Out.Write(($tmp -replace '\\\\','/'))".replace("__STAMP__", &stamp.to_string());
+            let resolve = "$d=Join-Path $env:ProgramData 'neo-yard';New-Item -ItemType Directory -Force -Path $d|Out-Null;$tmp=Join-Path $d 'hc-install-__STAMP__.tar';[Console]::Out.Write(($tmp -replace '\\\\','/'))".replace("__STAMP__", &stamp.to_string());
             if let Err(e) = scp_upload_windows(target, &tar_bytes, &resolve) {
                 return json!({ "ok": false, "error": format!("hc upload failed: {e}") });
             }
-            let script = "$ErrorActionPreference='Stop';$sd=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard'}else{Join-Path $env:USERPROFILE '.local\\share\\neo-yard'};$arc=Join-Path $sd 'hc-install-__STAMP__.tar';$tmp=Join-Path ([IO.Path]::GetTempPath()) ('yard-hc-'+$PID);$ex=Join-Path $tmp 'x';New-Item -ItemType Directory -Force -Path $ex|Out-Null;try{& (Join-Path $env:SystemRoot 'System32\\tar.exe') -xf $arc -C $ex;if($LASTEXITCODE -ne 0){throw 'tar extract failed'};$d=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'Programs\\herdr-core'}else{Join-Path $env:USERPROFILE '.local\\bin'};New-Item -ItemType Directory -Force -Path $d|Out-Null;$exe=Join-Path $d 'herdr-core.exe';if(Test-Path -LiteralPath $exe){& $exe update --from (Join-Path $ex 'herdr-core.exe')|Out-Null;if($LASTEXITCODE -ne 0){throw 'herdr-core update failed'}}else{Copy-Item -Force (Join-Path $ex 'herdr-core.exe') $exe;Copy-Item -Recurse -Force (Join-Path $ex 'conpty') $d};foreach($f in 'LICENSE','THIRD-PARTY-NOTICES'){$p=Join-Path $ex $f;if(Test-Path -LiteralPath $p){Copy-Item -Force $p $d}};if(-not(Get-Command hc -ErrorAction SilentlyContinue) -and -not(Test-Path -LiteralPath (Join-Path $d 'hc.exe'))){New-Item -ItemType HardLink -Path (Join-Path $d 'hc.exe') -Target $exe|Out-Null};& $exe --version}finally{Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $arc -Force -ErrorAction SilentlyContinue}".replace("__STAMP__", &stamp.to_string());
+            let script = "$ErrorActionPreference='Stop';$sd=Join-Path $env:ProgramData 'neo-yard';$arc=Join-Path $sd 'hc-install-__STAMP__.tar';if(-not(Test-Path -LiteralPath $arc)){throw 'uploaded archive missing'};if((Get-Item -LiteralPath $arc).Length -ne __BYTES__){throw 'incomplete archive upload'};$tmp=Join-Path ([IO.Path]::GetTempPath()) ('yard-hc-'+$PID);$ex=Join-Path $tmp 'x';New-Item -ItemType Directory -Force -Path $ex|Out-Null;try{& (Join-Path $env:SystemRoot 'System32\\tar.exe') -xf $arc -C $ex;if($LASTEXITCODE -ne 0){throw 'tar extract failed'};$d=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'Programs\\herdr-core'}else{Join-Path $env:USERPROFILE '.local\\bin'};New-Item -ItemType Directory -Force -Path $d|Out-Null;$exe=Join-Path $d 'herdr-core.exe';if(Test-Path -LiteralPath $exe){& $exe update --from (Join-Path $ex 'herdr-core.exe')|Out-Null;if($LASTEXITCODE -ne 0){throw 'herdr-core update failed'}}else{Copy-Item -Force (Join-Path $ex 'herdr-core.exe') $exe;Copy-Item -Recurse -Force (Join-Path $ex 'conpty') $d};foreach($f in 'LICENSE','THIRD-PARTY-NOTICES'){$p=Join-Path $ex $f;if(Test-Path -LiteralPath $p){Copy-Item -Force $p $d}};if(-not(Get-Command hc -ErrorAction SilentlyContinue) -and -not(Test-Path -LiteralPath (Join-Path $d 'hc.exe'))){New-Item -ItemType HardLink -Path (Join-Path $d 'hc.exe') -Target $exe|Out-Null};& $exe --version}finally{Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $arc -Force -ErrorAction SilentlyContinue}".replace("__STAMP__", &stamp.to_string())
+                .replace("__BYTES__", &tar_bytes.len().to_string());
             let cmd = yard_backend::ps_encoded_remote_command(&script);
             let out = match ssh_cmd_for(target)
                 .arg(&cmd)

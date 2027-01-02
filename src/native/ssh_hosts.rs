@@ -114,20 +114,25 @@ fn directive(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_ssh_config(text: &str) -> Vec<LocalSshHost> {
+    let base = ssh_dir().unwrap_or_default();
+    let expanded = expand_ssh_includes(text, &base, 0);
     let mut out = Vec::new();
     let mut cur: Option<ConfigHost> = None;
     let flush = |cur: &mut Option<ConfigHost>, out: &mut Vec<LocalSshHost>| {
         let Some(host) = cur.take() else { return };
-        if host.aliases.is_empty() {
-            return;
+        // Emit one picker entry per non-wildcard alias (`Host a b`).
+        for alias in host.aliases {
+            let mut one = ConfigHost {
+                aliases: vec![alias],
+                hostname: host.hostname.clone(),
+                user: host.user.clone(),
+                port: host.port,
+            };
+            let _ = &mut one;
+            out.push(one.into_local());
         }
-        // One picker entry per non-wildcard alias (usually the first).
-        let mut host = host;
-        let alias = host.aliases.remove(0);
-        host.aliases = vec![alias];
-        out.push(host.into_local());
     };
-    for line in text.lines() {
+    for line in expanded.lines() {
         let Some((key, value)) = directive(line) else {
             continue;
         };
@@ -151,6 +156,12 @@ fn parse_ssh_config(text: &str) -> Vec<LocalSshHost> {
                     port: None,
                 });
             }
+            // A Match block ends the previous Host section; its options must
+            // not leak into the preceding host.
+            "match" => {
+                flush(&mut cur, &mut out);
+                cur = None;
+            }
             "hostname" => {
                 if let Some(h) = cur.as_mut() {
                     h.hostname = Some(value.to_owned());
@@ -171,6 +182,101 @@ fn parse_ssh_config(text: &str) -> Vec<LocalSshHost> {
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// Expand `Include` directives in an ssh_config stream (recursively, with a
+/// depth cap). Supports `~`, relative paths (resolved against the including
+/// file's directory), whitespace-separated patterns, and simple `*`/`?` globs.
+fn expand_ssh_includes(text: &str, base_dir: &Path, depth: usize) -> String {
+    if depth > 8 {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let Some((key, value)) = directive(line) else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        if key.eq_ignore_ascii_case("include") {
+            for pattern in value.split_whitespace() {
+                for path in expand_ssh_include_pattern(pattern, base_dir) {
+                    if let Ok(included) = std::fs::read_to_string(&path) {
+                        let next_base = path.parent().unwrap_or(base_dir);
+                        out.push_str(&expand_ssh_includes(&included, next_base, depth + 1));
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn expand_ssh_include_pattern(pattern: &str, base_dir: &Path) -> Vec<PathBuf> {
+    let expanded = if let Some(rest) = pattern.strip_prefix("~/") {
+        ssh_dir()
+            .map(|dir| dir.join(rest))
+            .unwrap_or_else(|| PathBuf::from(pattern))
+    } else if Path::new(pattern).is_absolute() {
+        PathBuf::from(pattern)
+    } else {
+        base_dir.join(pattern)
+    };
+    let raw = expanded.to_string_lossy().into_owned();
+    if !raw.contains('*') && !raw.contains('?') {
+        return vec![expanded];
+    }
+    let dir = expanded.parent().unwrap_or(base_dir);
+    let file_pat = expanded
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<PathBuf> = rd
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|name| glob_match(&file_pat, &name.to_string_lossy()))
+                .unwrap_or(false)
+        })
+        .collect();
+    matches.sort();
+    matches
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 const PUBLIC_HOST_SKIP: &[&str] = &[
@@ -194,12 +300,18 @@ fn parse_known_hosts(text: &str) -> Vec<LocalSshHost> {
         let Some(token) = line.split_whitespace().next() else {
             continue;
         };
-        if token.starts_with('|') {
-            continue; // hashed known_hosts entry cannot be listed
+        // Marker lines (`@cert-authority`, `@revoked`) are not host entries;
+        // hashed entries (`|1|...`) cannot be listed.
+        if token.starts_with('|') || token.starts_with('@') {
+            continue;
         }
         for host in token.split(',') {
             let host = host.trim();
-            if host.is_empty() || host.contains('*') || host.contains('?') {
+            if host.is_empty()
+                || host.starts_with('!')
+                || host.contains('*')
+                || host.contains('?')
+            {
                 continue;
             }
             let (hostname, port) = if let Some(rest) = host.strip_prefix('[') {
@@ -226,20 +338,25 @@ fn parse_known_hosts(text: &str) -> Vec<LocalSshHost> {
             if !seen.insert(id) {
                 continue;
             }
+            let bracketed = if hostname.contains(':') {
+                format!("[{hostname}]")
+            } else {
+                hostname.clone()
+            };
             let name = if port == 22 {
                 hostname.clone()
             } else {
-                format!("{hostname}:{port}")
+                format!("{bracketed}:{port}")
             };
             let target = if port == 22 {
                 hostname.clone()
             } else {
-                format!("{hostname}:{port}")
+                format!("{bracketed}:{port}")
             };
             let detail = if port == 22 {
                 hostname.clone()
             } else {
-                format!("{hostname}:{port}")
+                format!("{bracketed}:{port}")
             };
             out.push(LocalSshHost {
                 name,
@@ -272,10 +389,22 @@ pub fn compose_ssh_target(host: &str, port: &str, user: &str) -> String {
     let port = port.trim();
     if port.is_empty() || port == "22" {
         dest
-    } else if dest.starts_with('[') || dest.contains(']') {
-        format!("{dest}:{port}")
     } else {
-        format!("{dest}:{port}")
+        // `user@host` or bare host: bracket an IPv6 literal before appending
+        // the port (`user@[2001:db8::1]:2222`), leave existing brackets alone.
+        let (user, host) = match dest.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, dest.as_str()),
+        };
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        match user {
+            Some(u) => format!("{u}@{host}:{port}"),
+            None => format!("{host}:{port}"),
+        }
     }
 }
 
@@ -287,6 +416,8 @@ pub fn machine_name_for_host(host: &str, port: &str) -> String {
     let port = port.trim();
     if port.is_empty() || port == "22" {
         host.to_owned()
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     }
@@ -330,25 +461,31 @@ fn ssh_with_password(
     let (dest, port) = yard_core::split_ssh_target(target);
     let mut cmd = Command::new("ssh");
     windowless(&mut cmd);
-    cmd.arg("-T")
-        .args([
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "PreferredAuthentications=password,keyboard-interactive",
-            "-o",
-            "NumberOfPasswordPrompts=1",
-            "-o",
-            "ConnectTimeout=10",
-        ]);
+    cmd.arg("-T").args([
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "PreferredAuthentications=password,keyboard-interactive",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]);
     if let Some(port) = port {
         cmd.arg("-p").arg(port.to_string());
     }
-    cmd.arg(dest)
+    cmd.arg("--").arg(dest)
         .arg(remote_cmd)
         .env("SSH_ASKPASS", askpass)
         .env("SSH_ASKPASS_REQUIRE", "force")
-        .env_remove("DISPLAY")
+        // OpenSSH < 8.4 ignores `SSH_ASKPASS_REQUIRE=force` and only uses
+        // askpass when DISPLAY is set; a dummy non-empty value keeps both old
+        // and new OpenSSH on the askpass path.
+        .env("DISPLAY", "neo-yard:0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -370,7 +507,15 @@ fn sanitize_pubkey(raw: &str) -> Option<String> {
     let mut parts = raw.split_whitespace();
     let kind = parts.next()?;
     let key = parts.next()?;
-    if kind.is_empty() || key.is_empty() {
+    let valid_kind = kind.starts_with("ssh-")
+        || kind.starts_with("ecdsa-sha2-")
+        || kind.starts_with("sk-");
+    let valid_key = key.len() >= 32
+        && key.len() <= 4096
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    if !valid_kind || !valid_key {
         return None;
     }
     Some(format!("{kind} {key} neo-yard"))
@@ -466,11 +611,33 @@ pub fn ensure_ssh_key_auth(target: &str, password: &str) -> Result<(), String> {
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create askpass dir: {e}"))?;
     let _guard = TempDir(dir.clone());
-    let askpass = dir.join("askpass.cmd");
-    std::fs::write(&askpass, "@type \"%~dp0pass.txt\"\r\n").map_err(|e| e.to_string())?;
+    let askpass = if cfg!(windows) {
+        let path = dir.join("askpass.cmd");
+        std::fs::write(&path, "@type \"%~dp0pass.txt\"\r\n").map_err(|e| e.to_string())?;
+        path
+    } else {
+        // Unix OpenSSH execs SSH_ASKPASS directly: it must be an executable
+        // shell script with a shebang, not a `.cmd` file.
+        let path = dir.join("askpass.sh");
+        std::fs::write(&path, "#!/bin/sh\nexec cat \"$(dirname \"$0\")/pass.txt\"\n")
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        path
+    };
     let mut pass_bytes = password.as_bytes().to_vec();
     pass_bytes.extend_from_slice(b"\r\n");
-    std::fs::write(dir.join("pass.txt"), &pass_bytes).map_err(|e| e.to_string())?;
+    let pass_path = dir.join("pass.txt");
+    std::fs::write(&pass_path, &pass_bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     let posix = format!(
         "sh -c 'umask 077; mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\" && (grep -qF \"{pubkey}\" \"$HOME/.ssh/authorized_keys\" 2>/dev/null || printf \"%s\\n\" \"{pubkey}\" >> \"$HOME/.ssh/authorized_keys\") && chmod 600 \"$HOME/.ssh/authorized_keys\" && echo neo-yard-ok'"
@@ -486,8 +653,11 @@ pub fn ensure_ssh_key_auth(target: &str, password: &str) -> Result<(), String> {
             return Err(format!("SSH 认证失败: {err}"));
         }
         // Windows OpenSSH remotes run cmd/powershell as their default shell.
+        // Administrator accounts authenticate against
+        // `%ProgramData%\ssh\administrators_authorized_keys` (created here
+        // when missing, with the SYSTEM/Administrators-only ACL sshd requires).
         let script = format!(
-            "$ErrorActionPreference='Stop';$d=Join-Path $env:USERPROFILE '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$f=Join-Path $d 'authorized_keys';$k='{pubkey}';$lines=@();if(Test-Path -LiteralPath $f){{$lines=@(Get-Content -LiteralPath $f)}};if(-not($lines|Where-Object{{$_.Trim() -eq $k}})){{Add-Content -LiteralPath $f -Value $k}};$adm=Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys';if(Test-Path -LiteralPath $adm){{$al=@(Get-Content -LiteralPath $adm);if(-not($al|Where-Object{{$_.Trim() -eq $k}})){{Add-Content -LiteralPath $adm -Value $k}}}};Write-Output 'neo-yard-ok'"
+            "$ErrorActionPreference='Stop';$k='{pubkey}';$d=Join-Path $env:USERPROFILE '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$f=Join-Path $d 'authorized_keys';$lines=@();if(Test-Path -LiteralPath $f){{$lines=@(Get-Content -LiteralPath $f)}};if(-not($lines|Where-Object{{$_.Trim() -eq $k}})){{Add-Content -LiteralPath $f -Value $k}};$isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);if($isAdmin){{$sd=Join-Path $env:ProgramData 'ssh';New-Item -ItemType Directory -Force -Path $sd|Out-Null;$adm=Join-Path $sd 'administrators_authorized_keys';$al=@();if(Test-Path -LiteralPath $adm){{$al=@(Get-Content -LiteralPath $adm)}};if(-not($al|Where-Object{{$_.Trim() -eq $k}})){{Add-Content -LiteralPath $adm -Value $k}};icacls $adm /inheritance:r /grant '*S-1-5-18:(F)' /grant '*S-1-5-32-544:(F)'|Out-Null}};Write-Output 'neo-yard-ok'"
         );
         let cmd = format!(
             "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
@@ -602,13 +772,40 @@ Host remote-cf remote.example.com
   User dev
 "#;
         let hosts = parse_ssh_config(cfg);
-        assert_eq!(hosts.len(), 3);
+        // Multi-alias `Host remote-cf remote.example.com` yields one picker
+        // entry per alias instead of dropping the second alias.
+        assert_eq!(hosts.len(), 4);
         assert_eq!(hosts[0].name, "devbox");
         assert_eq!(hosts[0].target, "devbox");
         assert_eq!(hosts[0].detail, "alice@10.0.0.10");
         assert_eq!(hosts[1].detail, "root@frp.example.com:27933");
         assert_eq!(hosts[2].name, "remote-cf");
         assert_eq!(hosts[2].detail, "dev@remote.example.com");
+        assert_eq!(hosts[3].name, "remote.example.com");
+        assert_eq!(hosts[3].detail, "dev@remote.example.com");
+    }
+
+    #[test]
+    fn match_block_does_not_leak_into_previous_host() {
+        let cfg = "Host a\n  HostName 10.0.0.1\n  User alice\nMatch exec true\n  HostName 10.0.0.9\n  User mallory\n";
+        let hosts = parse_ssh_config(cfg);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "a");
+        assert_eq!(hosts[0].detail, "alice@10.0.0.1");
+    }
+
+    #[test]
+    fn known_hosts_skips_markers_negation_and_brackets_ipv6_port() {
+        let known = "\
+@cert-authority *.example.com ssh-ed25519 AAAA
+@revoked 10.0.0.9 ssh-ed25519 AAAA
+!bad.example.com,10.0.0.8 ssh-ed25519 AAAA
+[2001:db8::1]:2222 ssh-ed25519 AAAA
+";
+        let hosts = parse_known_hosts(known);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].name, "[2001:db8::1]:2222");
+        assert_eq!(hosts[1].name, "10.0.0.8");
     }
 
     #[test]

@@ -18,6 +18,7 @@ use yard_core::{
 struct CachedTail {
     state: TailState,
     cursor_offset: u64,
+    last_used: std::time::Instant,
 }
 
 fn handle(
@@ -143,14 +144,23 @@ fn handle(
             cursor,
             max_items,
         } => {
-            if tail_cache.len() > 16 {
-                tail_cache.clear();
+            if !tail_cache.contains_key(&path) && tail_cache.len() >= 16 {
+                // LRU eviction instead of wiping all 16 active sessions at once.
+                if let Some(oldest_key) = tail_cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    tail_cache.remove(&oldest_key);
+                }
             }
             let requested_offset = cursor.as_ref().map(|c| c.offset).unwrap_or(0);
             let entry = tail_cache.entry(path.clone()).or_insert_with(|| CachedTail {
                 state: TailState::default(),
                 cursor_offset: 0,
+                last_used: std::time::Instant::now(),
             });
+            entry.last_used = std::time::Instant::now();
             if cursor.is_none() || requested_offset == 0 || requested_offset != entry.cursor_offset {
                 entry.state.reset();
             }
@@ -188,10 +198,19 @@ fn main() {
                 id: env.id,
                 result: handle(env.request, &mut tail_cache),
             },
-            Err(e) => AgentReply {
-                id: 0,
-                result: Err(format!("invalid request: {e}")),
-            },
+            Err(e) => {
+                // Preserve the request id when the envelope JSON still has one,
+                // so the client does not see an id mismatch and tear down an
+                // otherwise healthy connection.
+                let id = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|id| id.as_u64()))
+                    .unwrap_or(0);
+                AgentReply {
+                    id,
+                    result: Err(format!("invalid request: {e}")),
+                }
+            }
         };
         let json = match serde_json::to_string(&reply) {
             Ok(s) => s,

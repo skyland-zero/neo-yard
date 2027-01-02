@@ -21,7 +21,7 @@ use crate::models::{
     AgentSession, ChatItem, Machine, TermLine, TranscriptStatus, sort_agent_sessions,
 };
 
-pub const CACHE_VERSION: u32 = 3;
+pub const CACHE_VERSION: u32 = 4;
 pub const MAX_CACHED_CHAT_ITEMS: usize = 200;
 pub const MAX_CACHED_TERMINAL_LINES: usize = 400;
 pub const MAX_CACHED_SESSIONS: usize = 120;
@@ -59,6 +59,10 @@ pub struct SessionBlob {
     #[serde(default)]
     pub session_id: String,
     #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub transcript_cursor: Option<yard_core::TranscriptCursor>,
+    #[serde(default)]
     pub chat: Vec<ChatItem>,
     #[serde(default)]
     pub terminal: Vec<TermLine>,
@@ -69,6 +73,10 @@ struct SessionBlobFile {
     version: u32,
     #[serde(default)]
     session_id: String,
+    #[serde(default)]
+    transcript_path: Option<String>,
+    #[serde(default)]
+    transcript_cursor: Option<yard_core::TranscriptCursor>,
     #[serde(default)]
     chat: Vec<ChatItem>,
     #[serde(default)]
@@ -224,18 +232,18 @@ pub fn load_session_blob(data_dir: &Path, session_id: &str) -> Option<SessionBlo
     if !file.session_id.is_empty() && file.session_id != session_id {
         return None;
     }
-    let mut chat = file.chat;
-    let mut terminal = file.terminal;
-    fit_chat(&mut chat);
-    fit_terminal(&mut terminal);
     Some(SessionBlob {
         session_id: session_id.to_owned(),
-        chat,
-        terminal,
+        transcript_path: file.transcript_path,
+        transcript_cursor: file.transcript_cursor,
+        chat: file.chat,
+        terminal: file.terminal,
     })
 }
 
-/// Persist one session's chat + terminal blob with count/byte bounds.
+/// Persist one session's chat + terminal blob with count/byte bounds and the
+/// exact transcript path/cursor that produced `chat` (preventing index/blob
+/// cursor split-brain across restarts).
 pub fn save_session_blob(data_dir: &Path, session: &AgentSession) -> Result<(), String> {
     if !session.is_live || session.machine_id.is_none() {
         return Ok(());
@@ -247,6 +255,8 @@ pub fn save_session_blob(data_dir: &Path, session: &AgentSession) -> Result<(), 
     let file = SessionBlobFile {
         version: CACHE_VERSION,
         session_id: session.id.clone(),
+        transcript_path: session.transcript_path.clone(),
+        transcript_cursor: session.transcript_cursor.clone(),
         chat,
         terminal,
     };
@@ -311,13 +321,10 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_owned()
-    } else {
-        let mut out: String = text.chars().take(max_chars).collect();
-        out.push('…');
-        out
+fn truncate_chars_in_place(text: &mut String, max_chars: usize) {
+    if let Some((idx, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(idx);
+        text.push('…');
     }
 }
 
@@ -328,7 +335,7 @@ fn cap_chat_item(item: &mut ChatItem) {
         | ChatItem::Assistant { text, .. }
         | ChatItem::SystemNote { text, .. }
         | ChatItem::RawFallback { text, .. } => {
-            *text = truncate_chars(text, MAX_CHAT_FIELD_CHARS);
+            truncate_chars_in_place(text, MAX_CHAT_FIELD_CHARS);
         }
         ChatItem::Tool {
             name,
@@ -337,22 +344,38 @@ fn cap_chat_item(item: &mut ChatItem) {
             diff,
             ..
         } => {
-            *name = truncate_chars(name, 256);
-            *summary = truncate_chars(summary, 1_000);
+            truncate_chars_in_place(name, 256);
+            truncate_chars_in_place(summary, 1_000);
             if let Some(output) = output {
-                *output = truncate_chars(output, MAX_TOOL_OUTPUT_CHARS);
+                truncate_chars_in_place(output, MAX_TOOL_OUTPUT_CHARS);
             }
             if let Some(diff) = diff {
-                *diff = truncate_chars(diff, MAX_TOOL_OUTPUT_CHARS * 4);
+                truncate_chars_in_place(diff, MAX_TOOL_OUTPUT_CHARS * 4);
             }
         }
     }
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn json_len<T: Serialize>(value: &T) -> usize {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .unwrap_or(usize::MAX)
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
 }
 
 fn fit_chat(chat: &mut Vec<ChatItem>) {
@@ -375,7 +398,7 @@ fn fit_terminal(terminal: &mut Vec<TermLine>) {
         terminal.drain(..keep_from);
     }
     for line in terminal.iter_mut() {
-        line.text = truncate_chars(&line.text, MAX_TERMINAL_LINE_CHARS);
+        truncate_chars_in_place(&mut line.text, MAX_TERMINAL_LINE_CHARS);
     }
     while json_len(terminal) > MAX_SESSION_TERMINAL_BYTES && terminal.len() > 1 {
         let drop_n = (terminal.len() / 4).max(1).min(terminal.len() - 1);

@@ -26,6 +26,14 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maximum accepted payload of one framed message. A corrupt or desynced
+/// stream must fail the connection instead of allocating up to 4 GiB.
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Timeout for the initial `hello` handshake so a hung `hc connect` or
+/// half-open SSH channel cannot block a caller forever.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Extract the OSC 7501 status word from a `status` field (object `{ "state": ... }` or plain string).
 pub fn status_word(report: &Value) -> Option<&str> {
     report
@@ -123,6 +131,12 @@ pub fn read_frame(r: &mut impl Read) -> std::io::Result<(u32, u8, Vec<u8>)> {
     let channel = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
     let kind = header[4];
     let len = u32::from_le_bytes(header[5..9].try_into().expect("4 bytes")) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("hc frame payload too large: {len} bytes (max {MAX_FRAME_LEN})"),
+        ));
+    }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
     Ok((channel, kind, payload))
@@ -358,6 +372,10 @@ struct Routes {
     /// Channels detached/closed; late frames for them are dropped instead of
     /// accumulating forever in `early`.
     closed_streams: HashSet<u32>,
+    /// FIFO order of `closed_streams` for bounded eviction (oldest closed id
+    /// is evicted first, unlike `clear()` which could immediately misroute a
+    /// late frame to a freshly registered channel).
+    closed_order: std::collections::VecDeque<u32>,
     automatic_input: HashSet<u32>,
 }
 
@@ -376,10 +394,14 @@ impl Routes {
             self.early_bytes = self.early_bytes.saturating_sub(bytes);
             self.early_events = self.early_events.saturating_sub(dropped.len());
         }
-        if self.closed_streams.len() >= 4096 {
-            self.closed_streams.clear();
+        if self.closed_streams.insert(channel) {
+            self.closed_order.push_back(channel);
+            while self.closed_order.len() > 4096 {
+                if let Some(old) = self.closed_order.pop_front() {
+                    self.closed_streams.remove(&old);
+                }
+            }
         }
-        self.closed_streams.insert(channel);
     }
 
     fn fail_all(&mut self, reason: &str) {
@@ -394,6 +416,8 @@ impl Routes {
         self.early_bytes = 0;
         self.early_events = 0;
         self.early_overflow.clear();
+        self.closed_streams.clear();
+        self.closed_order.clear();
         self.automatic_input.clear();
     }
 
@@ -517,9 +541,8 @@ impl HcClient {
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
-        let mut reader = BufReader::new(reader);
-
-        let hello_res = (|| -> Result<Value, String> {
+        let reader = BufReader::new(reader);
+        let write_res = (|| -> Result<(), String> {
             writer
                 .write_all(
                     b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n",
@@ -528,21 +551,53 @@ impl HcClient {
             writer
                 .flush()
                 .map_err(|e| format!("hc hello flush failed: {e}"))?;
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("hc hello read failed: {e}"))?;
-            if n == 0 {
-                return Err("hc connect closed stdout during hello".into());
-            }
-            serde_json::from_str(&line).map_err(|e| format!("bad hc hello reply: {e}"))
+            Ok(())
         })();
+        if let Err(e) = write_res {
+            kill_child(child);
+            return Err(e);
+        }
 
-        let hello_msg = match hello_res {
+        // Read the hello reply on a helper thread so a hung pipe/remote cannot
+        // block the caller forever. On timeout the writer (and owned child) is
+        // dropped/killed, which unblocks the helper thread's read.
+        let (hello_tx, hello_rx) = mpsc::channel::<Result<(BufReader<R>, String), String>>();
+        let spawned = thread::Builder::new()
+            .name("yard-hc-hello".into())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut line = String::new();
+                let res = match reader.read_line(&mut line) {
+                    Ok(0) => Err("hc connect closed stdout during hello".to_owned()),
+                    Ok(_) => Ok((reader, line)),
+                    Err(e) => Err(format!("hc hello read failed: {e}")),
+                };
+                let _ = hello_tx.send(res);
+            });
+        if let Err(e) = spawned {
+            kill_child(child);
+            return Err(format!("failed to start hc hello reader: {e}"));
+        }
+        let (mut reader, line) = match hello_rx.recv_timeout(HELLO_TIMEOUT) {
+            Ok(Ok(value)) => value,
+            Ok(Err(e)) => {
+                kill_child(child);
+                return Err(e);
+            }
+            Err(_) => {
+                drop(writer);
+                kill_child(child);
+                return Err(format!(
+                    "hc hello timed out after {}s",
+                    HELLO_TIMEOUT.as_secs()
+                ));
+            }
+        };
+        let hello_msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
                 kill_child(child);
-                return Err(e);
+                return Err(format!("bad hc hello reply: {e}"));
             }
         };
         if let Some(err) = hello_msg.get("error") {
@@ -599,7 +654,7 @@ impl HcClient {
                                 Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                             };
                             if let Some(waiter) =
-                                reader_routes.lock().unwrap().replies.remove(&id)
+                                reader_routes.lock().unwrap_or_else(|err| err.into_inner()).replies.remove(&id)
                             {
                                 let _ = waiter.send(reply);
                             }
@@ -614,7 +669,7 @@ impl HcClient {
                         }
                         _ => continue,
                     };
-                    let mut guard = reader_routes.lock().unwrap();
+                    let mut guard = reader_routes.lock().unwrap_or_else(|err| err.into_inner());
                     if guard.closed || guard.closed_streams.contains(&channel) {
                         continue;
                     }
@@ -627,7 +682,7 @@ impl HcClient {
                         guard.push_early(channel, ev);
                     }
                 }
-                let mut guard = reader_routes.lock().unwrap();
+                let mut guard = reader_routes.lock().unwrap_or_else(|err| err.into_inner());
                 guard.fail_all("hc connection lost");
             })
         {
@@ -673,6 +728,7 @@ impl HcClient {
         if let Ok(mut guard) = self.routes.lock() {
             guard.fail_all("hc connection closed");
             guard.closed_streams.clear();
+            guard.closed_order.clear();
             guard.early_overflow.clear();
         }
         if let Ok(mut guard) = self.tx.lock() {
@@ -704,7 +760,7 @@ impl HcClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (rtx, rrx) = mpsc::channel();
         {
-            let mut guard = self.routes.lock().unwrap();
+            let mut guard = self.routes.lock().unwrap_or_else(|err| err.into_inner());
             if guard.closed {
                 return Err(format!("hc RPC `{method}`: connection closed"));
             }
@@ -719,13 +775,13 @@ impl HcClient {
         });
         let frame = encode_frame(0, FRAME_DATA, body.to_string().as_bytes());
         if !self.send_frame(frame) {
-            self.routes.lock().unwrap().replies.remove(&id);
+            self.routes.lock().unwrap_or_else(|err| err.into_inner()).replies.remove(&id);
             return Err("hc writer closed".into());
         }
         match rrx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(_) => {
-                self.routes.lock().unwrap().replies.remove(&id);
+                self.routes.lock().unwrap_or_else(|err| err.into_inner()).replies.remove(&id);
                 Err(format!("hc RPC `{method}` timed out"))
             }
         }
@@ -733,7 +789,7 @@ impl HcClient {
 
     fn register_stream(&self, channel: u32, automatic_input: bool) -> Receiver<StreamEvent> {
         let (stx, srx) = mpsc::channel();
-        let mut guard = self.routes.lock().unwrap();
+        let mut guard = self.routes.lock().unwrap_or_else(|err| err.into_inner());
         if guard.closed || guard.closed_streams.contains(&channel) {
             let _ = stx.send(StreamEvent::Lost);
             return srx;
@@ -783,7 +839,7 @@ impl HcClient {
         if bytes.is_empty() {
             return true;
         }
-        let kind = if self.routes.lock().unwrap().automatic_input.contains(&channel) {
+        let kind = if self.routes.lock().unwrap_or_else(|err| err.into_inner()).automatic_input.contains(&channel) {
             FRAME_AUTOMATIC_INPUT
         } else {
             FRAME_DATA
@@ -820,7 +876,7 @@ impl HcClient {
 
     pub fn close_stream(&self, channel: u32) {
         {
-            let mut guard = self.routes.lock().unwrap();
+            let mut guard = self.routes.lock().unwrap_or_else(|err| err.into_inner());
             guard.mark_stream_closed(channel);
         }
         let _ = self.send_frame(encode_frame(channel, FRAME_CLOSE, &[]));

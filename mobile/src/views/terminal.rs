@@ -300,13 +300,17 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         let st_sync = state.clone();
         effect(move || {
             let _ = st_sync.active_tab.get();
+            // Track only the active id, not the whole `active_agent` memo:
+            // status/transcript updates must not re-run terminal attach checks
+            // (which used to emit redundant resize frames).
+            let active_id = st_sync.active_agent_id.get();
             let mode = st_sync.panel_mode.get();
             let want = if st_sync.terminal_surface_active() && mode == PanelMode::Terminal {
-                st_sync
-                    .active_agent
-                    .get()
-                    .filter(|agent| agent.is_live)
-                    .and_then(|agent| live_target(&agent))
+                st_sync.agents.with_untracked(|list| {
+                    list.iter()
+                        .find(|agent| agent.id == active_id && agent.is_live)
+                        .and_then(live_target)
+                })
             } else {
                 None
             };
@@ -429,22 +433,15 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         effect(move || {
             let active = st_kb.panel_mode.get() == PanelMode::Terminal
                 && (st_kb.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
-            let show = active && keyboard_height().0 > 0.0;
+            // Subscribe to the debounced keyboard lift rather than raw
+            // `keyboard_height()` so IME animation frames never churn timers.
+            let show = active && st_kb.settled_keyboard_lift.get() > 0.5;
             let g = seq.get().wrapping_add(1);
             seq.set(g);
             let seq_ref = seq.clone();
             spawn(async move {
-                if !show {
-                    if seq_ref.get() == g && kb_settled.get_untracked() {
-                        kb_settled.set(false);
-                    }
-                    return;
-                }
-                // Let the IME opening animation finish before springing in
-                // the empty-draft slash-command suggestions.
-                timer(std::time::Duration::from_millis(280)).await;
-                if seq_ref.get() == g {
-                    kb_settled.set(true);
+                if seq_ref.get() == g && kb_settled.get_untracked() != show {
+                    kb_settled.set(show);
                 }
             });
         });

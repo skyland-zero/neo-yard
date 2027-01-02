@@ -3351,6 +3351,7 @@ dependencies = [
  "yard-backend",
  "yard-core",
  "yard-hc",
+ "zeroize",
 ]
 
 [[package]]

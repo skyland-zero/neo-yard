@@ -213,7 +213,15 @@ impl TofuStore {
 }
 
 fn normalize_host(host: &str) -> String {
-    host.trim().to_ascii_lowercase()
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(addr) = bare.parse::<std::net::Ipv6Addr>() {
+        return addr.to_string();
+    }
+    bare.to_ascii_lowercase()
 }
 
 fn endpoint_key(host: &str, port: u16) -> String {
@@ -234,7 +242,14 @@ fn persist_entries(entries: &BTreeMap<String, KnownHost>, path: &Path) -> Result
 
 fn load_tofu_file(path: &Path) -> Result<BTreeMap<String, KnownHost>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(BTreeMap::new()),
+        Ok(text) if text.trim().is_empty() => Err(format!(
+            // Writes are atomic + fsync'd and always contain JSON, so an empty
+            // file means corruption. Silently treating it as "no pinned keys"
+            // would downgrade every host to trust-on-first-use (MITM window).
+            "TOFU store `{}` is empty or corrupted; refusing to forget pinned host keys \
+             (restore or delete the file explicitly to re-trust hosts)",
+            path.display()
+        )),
         Ok(text) => {
             let file: TofuFile = serde_json::from_str(&text)
                 .map_err(|err| format!("invalid TOFU store `{}`: {err}", path.display()))?;

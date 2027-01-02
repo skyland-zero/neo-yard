@@ -12,13 +12,13 @@ use crate::models::{
 };
 use crate::state::{AppState, short_pubkey};
 use crate::theme::{
-    FONT_MONO, WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, radius,
+    FONT_MONO, HOVER_MS, WALLPAPERS, SwatchPaint, allow_box_shadows, black_a, radius, scaled_ms,
     wallpaper_swatch_paint, white_a, with_alpha,
 };
 use crate::ui::status_indicator::status_indicator;
 use crate::ui::{
-    CardRim, PillTone, action_pill, bottom_sheet, box_shadow, confirm_dialog, content_card,
-    press_fx,
+    CardRim, PillTone, action_pill, bottom_sheet, box_shadow, collapsible_section, confirm_dialog,
+    content_card, press_fx,
 };
 
 fn seg_row<T: Copy + PartialEq + 'static>(
@@ -39,6 +39,7 @@ fn seg_row<T: Copy + PartialEq + 'static>(
             let action = Rc::clone(&action);
             let st_style = st_row.clone();
             let st_text = st_row.clone();
+            let st_motion = st_row.clone();
             press_fx(
                 view()
                     .role(AccessibilityRole::Button)
@@ -68,6 +69,9 @@ fn seg_row<T: Copy + PartialEq + 'static>(
                         }
                         out
                     })
+                    .transition()
+                    .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+                    .ease_bezier(0.22, 1.0, 0.36, 1.0)
                     .child(
                         text(opt_label)
                             .font_weight(FontWeight::MEDIUM)
@@ -116,6 +120,7 @@ fn agent_anim_picker(state: &AppState) -> View {
         let st_press = state.clone();
         let st_style = state.clone();
         let st_text = state.clone();
+        let st_motion = state.clone();
         grid = grid.child(press_fx(
             view()
                 .role(AccessibilityRole::Button)
@@ -140,6 +145,9 @@ fn agent_anim_picker(state: &AppState) -> View {
                         s.bg(p.field_bg).border_color(p.glass_border)
                     }
                 })
+                .transition()
+                .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+                .ease_bezier(0.22, 1.0, 0.36, 1.0)
                 .child(
                     text(anim.label())
                         .font_weight(FontWeight::MEDIUM)
@@ -172,7 +180,10 @@ fn agent_anim_picker(state: &AppState) -> View {
                         .text_size(px(13.5))
                         .text_color(move || st_title.palette.get().foreground),
                 )
-                .child(status_indicator(state, AgentStatus::Working, 7.0, || true)),
+                .child(status_indicator(state, AgentStatus::Working, 7.0, {
+                    let st_vis = state.clone();
+                    move || st_vis.settings_open.get()
+                })),
         )
         .child(grid)
 }
@@ -185,6 +196,7 @@ fn slider_row(
     min: f64,
     max: f64,
     step: f64,
+    on_change: impl Fn(f32) + 'static,
 ) -> View {
     let st_label = state.clone();
     let st_value = state.clone();
@@ -218,7 +230,7 @@ fn slider_row(
                 .max(max)
                 .step(step)
                 .accessibility_label(label)
-                .on_change(move |v: &SliderValue| value.set(v.start().round() as f32))
+                .on_change(move |v: &SliderValue| on_change(v.start().round() as f32))
                 .track_style(|s| s.h(px(28.0)).justify_center())
                 .indicator_style(move |s| {
                     let st = st_ind.clone();
@@ -264,11 +276,12 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
             let style_id = wp.id;
             let st_on = st_swatch.clone();
             let st_paint = st_swatch.clone();
+            let st_wp_motion = st_swatch.clone();
             press_fx(
                 view()
                     .role(AccessibilityRole::Button)
                     .label(format!("壁纸 {}", wp.label))
-                    .on_press(move || st_on.bg_style.set(style_id))
+                    .on_press(move || st_on.set_bg_style(style_id))
                     .flex_1()
                     .items_center()
                     .gap(px(6.0))
@@ -306,7 +319,10 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
                                     )]);
                                 }
                                 out
-                            }),
+                            })
+                            .transition()
+                            .duration(move || scaled_ms(st_wp_motion.motion_mode.get(), HOVER_MS))
+                            .ease_bezier(0.22, 1.0, 0.36, 1.0),
                     )
                     .child(
                         text(wp.label)
@@ -367,37 +383,50 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
             ),
     );
 
-    // --- Blur & opacity card ---
-    let st_sep = state.clone();
-    let sliders_card = content_card(
+    // --- Blur & opacity card (smoothly collapses when Classic solid mode is chosen) ---
+    let st_sliders_open = state.clone();
+    let st_sliders_body = state.clone();
+    let (_, sliders_card) = collapsible_section(
         state,
-        CardRim::Default,
-        view()
-            .p(px(14.0))
-            .gap(px(12.0))
-            .child(slider_row(
-                state,
-                "玻璃模糊度",
-                state.glass_blur_px,
-                "px",
-                0.0,
-                48.0,
-                2.0,
-            ))
-            .child(
+        state.interface_style.get_untracked() == InterfaceStyle::Glass,
+        move || st_sliders_open.interface_style.get() == InterfaceStyle::Glass,
+        move || {
+            let st_sep = st_sliders_body.clone();
+            let st_blur = st_sliders_body.clone();
+            let st_op = st_sliders_body.clone();
+            content_card(
+                &st_sliders_body,
+                CardRim::Default,
                 view()
-                    .h(px(1.0))
-                    .bg(move || st_sep.palette.get().separator),
+                    .p(px(14.0))
+                    .gap(px(12.0))
+                    .child(slider_row(
+                        &st_sliders_body,
+                        "玻璃模糊度",
+                        st_sliders_body.glass_blur_px,
+                        "px",
+                        8.0,
+                        44.0,
+                        2.0,
+                        move |v| st_blur.set_glass_blur_px(v),
+                    ))
+                    .child(
+                        view()
+                            .h(px(1.0))
+                            .bg(move || st_sep.palette.get().separator),
+                    )
+                    .child(slider_row(
+                        &st_sliders_body,
+                        "回退模糊不透明度",
+                        st_sliders_body.glass_opacity,
+                        "%",
+                        25.0,
+                        95.0,
+                        1.0,
+                        move |v| st_op.set_glass_opacity(v),
+                    )),
             )
-            .child(slider_row(
-                state,
-                "玻璃不透明度",
-                state.glass_opacity,
-                "%",
-                25.0,
-                95.0,
-                1.0,
-            )),
+        },
     );
 
     // --- Theme / material / motion card ---
@@ -422,7 +451,7 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
             ("液态玻璃", InterfaceStyle::Glass),
             ("纯色", InterfaceStyle::Classic),
         ],
-        move |v| st_iface.interface_style.set(v),
+        move |v| st_iface.set_interface_style(v),
     );
     let st_motion = state.clone();
     let motion_row = seg_row(
@@ -517,6 +546,12 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
                     };
                     s.bg(bg).border_color(border)
                 })
+                .transition()
+                .duration({
+                    let st_m = state.clone();
+                    move || scaled_ms(st_m.motion_mode.get(), HOVER_MS)
+                })
+                .ease_bezier(0.22, 1.0, 0.36, 1.0)
                 .child(
                     text(move || {
                         if st_md_btn_text.render_markdown.get() {
@@ -621,6 +656,12 @@ pub fn settings_sheet(state: &AppState, progress: AnimatedValue) -> View {
                                 };
                                 s.bg(bg).border_color(border)
                             })
+                            .transition()
+                            .duration({
+                                let st_m = state.clone();
+                                move || scaled_ms(st_m.motion_mode.get(), HOVER_MS)
+                            })
+                            .ease_bezier(0.22, 1.0, 0.36, 1.0)
                             .child(
                                 text(move || {
                                     if st_hooks_btn_text.claude_hooks_enabled.get() {

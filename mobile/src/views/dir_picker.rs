@@ -184,6 +184,7 @@ impl RemoteDirPicker {
 
     pub fn open_for(&self, host_id: &str, start: &str) {
         self.host_id.set(host_id.to_owned());
+        self.path.set(String::new());
         self.win.set(looks_windows_path(start));
         self.drives_root.set(false);
         self.entries.set(Vec::new());
@@ -237,7 +238,18 @@ impl RemoteDirPicker {
     }
 
     fn selectable_path(&self) -> Option<String> {
-        if self.drives_root.get_untracked() || self.loading.get_untracked() {
+        if self.drives_root.get() || self.loading.get() || self.error.get().is_some() {
+            return None;
+        }
+        let p = self.path.get();
+        if p.trim().is_empty() { None } else { Some(p) }
+    }
+
+    fn selectable_path_untracked(&self) -> Option<String> {
+        if self.drives_root.get_untracked()
+            || self.loading.get_untracked()
+            || self.error.get_untracked().is_some()
+        {
             return None;
         }
         let p = self.path.get_untracked();
@@ -712,7 +724,7 @@ pub fn remote_dir_picker_view(
                     }
                 })
                 .on_press(move || {
-                    if let Some(path) = b_confirm.selectable_path() {
+                    if let Some(path) = b_confirm.selectable_path_untracked() {
                         dest.set(path);
                         b_confirm.close();
                     }

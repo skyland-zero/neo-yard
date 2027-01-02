@@ -848,7 +848,6 @@ pub fn inbox(state: &AppState, anim: Anim, compact: bool) -> View {
                     let st_add_text = st_add.clone();
                     let opts = GlassOpts::new(crate::theme::radius::FULL)
                         .strong()
-                        .interactive()
                         .frosted(move || {
                             !compact
                                 && st_frost.active_tab.get() == crate::models::MobileTab::Inbox

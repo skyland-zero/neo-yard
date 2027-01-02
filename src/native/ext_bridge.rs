@@ -713,7 +713,7 @@ impl YardHost {
                 Some(host) => {
                     let full = target.full.clone();
                     let text = content.clone();
-                    remote::call_remote(host, |b| {
+                    remote::call_remote_once(host, |b| {
                         b.write_file(&full, &text, "LF", "UTF-8", false)
                     })
                 }
@@ -733,7 +733,7 @@ impl YardHost {
                 None => LocalBackend::new().delete_path(&target.full),
                 Some(host) => {
                     let full = target.full.clone();
-                    remote::call_remote(host, |b| b.delete_path(&full))
+                    remote::call_remote_once(host, |b| b.delete_path(&full))
                 }
             }
         })

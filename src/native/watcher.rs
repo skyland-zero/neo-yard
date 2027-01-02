@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
@@ -62,24 +62,71 @@ fn meta_sig(p: &Path) -> String {
     }
 }
 
+fn collect_loose_refs_sig(dir: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in entries {
+        if path.is_dir() {
+            collect_loose_refs_sig(&path, out, depth + 1);
+        } else {
+            out.push(format!("{name}={}", meta_sig(&path)));
+        }
+    }
+}
+
 fn compute_fingerprint(root: &str, file_paths: &[String]) -> Fingerprint {
     let root_p = Path::new(root);
     let git_dir = root_p.join(".git");
+    // Include loose refs (`refs/heads/*`, `refs/remotes/*`, `refs/tags/*`)
+    // because commits/branches update those files without touching
+    // `packed-refs`.
+    let mut ref_parts = Vec::new();
+    for sub in ["refs/heads", "refs/remotes", "refs/tags"] {
+        let mut parts = Vec::new();
+        collect_loose_refs_sig(&git_dir.join(sub), &mut parts, 0);
+        ref_parts.push(format!("{sub}:{}", parts.join(",")));
+    }
     let git_sig = format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         meta_sig(&git_dir.join("HEAD")),
         meta_sig(&git_dir.join("index")),
         meta_sig(&git_dir.join("packed-refs")),
+        ref_parts.join("|"),
     );
     let mut dir_parts = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root_p) {
-        for item in rd.flatten().take(400) {
-            let name = item.file_name().to_string_lossy().into_owned();
-            let sig = meta_sig(&item.path());
+        let mut names: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .map(|item| {
+                (
+                    item.file_name().to_string_lossy().into_owned(),
+                    item.path(),
+                )
+            })
+            .collect();
+        // Deterministic ordering before truncation: `read_dir` order is
+        // filesystem-dependent, so `.take(400)` used to watch a random subset.
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        dir_parts.push(format!("__count={}", names.len()));
+        for (name, path) in names.into_iter().take(400) {
+            let sig = meta_sig(&path);
             dir_parts.push(format!("{name}={sig}"));
         }
     }
-    dir_parts.sort();
     let dir_sig = dir_parts.join(";");
     let mut file_sigs = HashMap::with_capacity(file_paths.len());
     for fp in file_paths {

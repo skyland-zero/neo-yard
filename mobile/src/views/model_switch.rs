@@ -234,12 +234,18 @@ fn error_card(state: &AppState, message: &str, retryable: bool) -> View {
 
 fn models_section(
     state: &AppState,
+    agent_id: String,
     kind: AgentCliKind,
     provider_filter: Signal<String>,
 ) -> AnyElement {
     let st_models = state.clone();
     dynamic(move || {
         let list_state = st_models.model_list.get();
+        // Guard against showing a previous session/CLI's cached models while
+        // the newly selected session's list is still loading.
+        if list_state.agent_id != agent_id || list_state.kind != Some(kind) {
+            return loading_card(&st_models, kind).into_element();
+        }
         let models = list_state.models;
         let loading = list_state.loading;
         let error = list_state.error;
@@ -256,20 +262,6 @@ fn models_section(
         }
 
         let providers = provider_options(&models);
-        let selected_raw = provider_filter.get();
-        let selected = if providers.iter().any(|item| item == &selected_raw) {
-            selected_raw
-        } else {
-            String::new()
-        };
-        let visible: Vec<AgentModelOption> = models
-            .iter()
-            .filter(|model| {
-                selected.is_empty()
-                    || model_provider(model).is_some_and(|provider| provider == selected)
-            })
-            .cloned()
-            .collect();
 
         let st_title = st_models.clone();
         let st_count = st_models.clone();
@@ -335,6 +327,9 @@ fn models_section(
                 .text_color(move || st_caption.palette.get().fg_muted),
         );
 
+        // Read `provider_filter` inside each chip and inside the row list
+        // `dynamic` instead of here, so tapping a provider chip keeps the chip
+        // bar mounted (preserving scroll position and smooth color transitions).
         if providers.len() > 1 {
             let mut chips: Vec<View> = Vec::new();
             let all_options = std::iter::once(String::new())
@@ -347,8 +342,11 @@ fn models_section(
                 } else {
                     provider.clone()
                 };
-                let active = selected == provider;
                 let provider_set = provider.clone();
+                let provider_style = provider.clone();
+                let provider_text = provider.clone();
+                let providers_s = providers.clone();
+                let providers_t = providers.clone();
                 let st_chip_style = st_models.clone();
                 let st_chip_text = st_models.clone();
                 let st_chip_motion = st_models.clone();
@@ -365,7 +363,13 @@ fn models_section(
                     .on_press(move || provider_filter.set(provider_set.clone()))
                     .style_with(move |s| {
                         let p = st_chip_style.palette.get();
-                        if active {
+                        let raw = provider_filter.get();
+                        let selected = if providers_s.iter().any(|x| x == &raw) {
+                            raw
+                        } else {
+                            String::new()
+                        };
+                        if selected == provider_style {
                             s.bg(p.primary).border_color(with_alpha(p.primary, 0.85))
                         } else {
                             s.bg(p.field_bg).border_color(p.glass_border)
@@ -380,7 +384,13 @@ fn models_section(
                             .text_size(px(11.0))
                             .text_color(move || {
                                 let p = st_chip_text.palette.get();
-                                if active {
+                                let raw = provider_filter.get();
+                                let selected = if providers_t.iter().any(|x| x == &raw) {
+                                    raw
+                                } else {
+                                    String::new()
+                                };
+                                if selected == provider_text {
                                     p.primary_fg
                                 } else {
                                     p.fg_secondary
@@ -397,30 +407,42 @@ fn models_section(
             );
         }
 
-        let st_sep = st_models.clone();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible.len() * 2);
-        for (index, model) in visible.iter().enumerate() {
-            if index > 0 {
-                let sep = st_sep.clone();
-                rows.push(
-                    view()
-                        .h(px(1.0))
-                        .mx(px(12.0))
-                        .bg(move || sep.palette.get().separator)
-                        .into_element(),
-                );
+        // Let `bottom_sheet_sized`'s own vertical scroll handle the list
+        // directly (no nested vertical `scroll()`, avoiding touch contention).
+        let st_rows = st_models.clone();
+        let providers_list = providers.clone();
+        let models_list = models.clone();
+        let list_card = dynamic(move || {
+            let raw = provider_filter.get();
+            let selected = if providers_list.iter().any(|item| item == &raw) {
+                raw
+            } else {
+                String::new()
+            };
+            let visible: Vec<&AgentModelOption> = models_list
+                .iter()
+                .filter(|model| {
+                    selected.is_empty()
+                        || model_provider(model).is_some_and(|provider| provider == selected)
+                })
+                .collect();
+            let st_sep = st_rows.clone();
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(visible.len() * 2);
+            for (index, model) in visible.iter().enumerate() {
+                if index > 0 {
+                    let sep = st_sep.clone();
+                    rows.push(
+                        view()
+                            .h(px(1.0))
+                            .mx(px(12.0))
+                            .bg(move || sep.palette.get().separator)
+                            .into_element(),
+                    );
+                }
+                rows.push(model_row(&st_rows, kind, model).into_element());
             }
-            rows.push(model_row(&st_models, kind, model).into_element());
-        }
-        let list_height = (visible.len() as f32 * 53.0 + 6.0).clamp(64.0, 330.0);
-        let list_card = content_card(
-            &st_models,
-            CardRim::Default,
-            scroll()
-                .h(px(list_height))
-                .scrollbar(false)
-                .child(view().children(rows)),
-        );
+            content_card(&st_rows, CardRim::Default, view().children(rows))
+        });
         section = section.child(list_card);
         section.into_element()
     })
@@ -428,6 +450,7 @@ fn models_section(
 
 fn cli_body(
     state: &AppState,
+    agent_id: String,
     kind: AgentCliKind,
     title: &str,
     model_input: Signal<String>,
@@ -491,7 +514,7 @@ fn cli_body(
     let mut content = view()
         .gap(px(12.0))
         .child(info_card(state, kind, title))
-        .child(models_section(state, kind, provider_filter))
+        .child(models_section(state, agent_id, kind, provider_filter))
         .child(picker)
         .child(note);
 
@@ -502,6 +525,16 @@ fn cli_body(
         let st_input_text = state.clone();
         let st_send = state.clone();
         let st_hint = state.clone();
+        let submit_direct: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+            let value = model_input.get_untracked();
+            let Some(cmd) = build_direct_model_command(kind, &value) else {
+                st_send.show_toast("请输入模型名称或 ID");
+                return;
+            };
+            if st_send.send_cli_slash_command(&cmd) {
+                model_input.set(String::new());
+            }
+        });
 
         let field = view()
             .px(px(10.0))
@@ -523,6 +556,10 @@ fn cli_body(
                     .auto_capitalize(AutoCapitalize::None)
                     .auto_correct(false)
                     .on_change(move |v: &str| model_input.set(v.to_owned()))
+                    .on_submit({
+                        let submit = submit_direct.clone();
+                        move |_: &str| submit()
+                    })
                     .font_family(FONT_MONO)
                     .text_size(px(12.5))
                     .text_color(move || st_input_text.palette.get().foreground)
@@ -536,15 +573,9 @@ fn cli_body(
             PillTone::Primary,
             false,
             false,
-            move || {
-                let value = model_input.get_untracked();
-                let Some(cmd) = build_direct_model_command(kind, &value) else {
-                    st_send.show_toast("请输入模型名称或 ID");
-                    return;
-                };
-                if st_send.send_cli_slash_command(&cmd) {
-                    model_input.set(String::new());
-                }
+            {
+                let submit = submit_direct.clone();
+                move || submit()
             },
         );
 
@@ -570,13 +601,7 @@ fn cli_body(
             );
     }
 
-    let st_foot = state.clone();
-    content.child(
-        text("仅发送 CLI 斜杠命令；不会修改配置文件、环境变量或会话日志。")
-            .text_size(px(11.0))
-            .line_height(px(15.0))
-            .text_color(move || st_foot.palette.get().fg_dim),
-    )
+    content
 }
 
 fn unsupported(state: &AppState) -> View {
@@ -606,19 +631,43 @@ fn unsupported(state: &AppState) -> View {
 pub fn model_switch_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let model_input = signal(String::new());
     let provider_filter = signal(String::new());
+    {
+        let st_reset = state.clone();
+        let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let last_agent = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        effect(move || {
+            let open = st_reset.model_switch_open.get();
+            let active = st_reset.active_agent_id.get();
+            let switched = *last_agent.borrow() != active;
+            if switched {
+                *last_agent.borrow_mut() = active;
+            }
+            if !open || switched {
+                let g = seq.get().wrapping_add(1);
+                seq.set(g);
+                let seq_ref = seq.clone();
+                spawn(async move {
+                    if seq_ref.get() == g {
+                        model_input.set(String::new());
+                        provider_filter.set(String::new());
+                    }
+                });
+            }
+        });
+    }
     let st_info = state.clone();
     let info = computed(move || {
         let agent = st_info.active_agent.get()?;
         let kind = AgentCliKind::from_hint(agent.app_hint.as_deref())?;
-        Some((kind, agent.title.clone(), agent.is_live))
+        Some((agent.id.clone(), kind, agent.title.clone(), agent.is_live))
     });
 
     let st_body = state.clone();
     let body = dynamic(move || {
         let st = st_body.clone();
         match info.get() {
-            Some((kind, title, true)) => {
-                Some(cli_body(&st, kind, &title, model_input, provider_filter))
+            Some((agent_id, kind, title, true)) => {
+                Some(cli_body(&st, agent_id, kind, &title, model_input, provider_filter))
             }
             _ => Some(unsupported(&st)),
         }

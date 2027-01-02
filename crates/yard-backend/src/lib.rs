@@ -151,8 +151,13 @@ pub fn posix_default_agent_command() -> &'static str {
 }
 
 /// Shell-agnostic POSIX atomic upload command (works under `sh`, `bash`, `zsh`, `fish`, and Linux `nu`).
-pub fn posix_deploy_command(remote_agent_path: Option<&str>) -> String {
-    match remote_agent_path.map(str::trim).filter(|s| !s.is_empty()) {
+///
+/// The upload is staged in a unique `*.new.$$` file, its byte count is verified
+/// against `expected_len` before `chmod`/`mv`, and a trap cleans it up on
+/// failure — an interrupted SSH session can never replace the installed binary
+/// with a truncated upload.
+pub fn posix_deploy_command(remote_agent_path: Option<&str>, expected_len: usize) -> String {
+    let target = match remote_agent_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => {
             // Double-quote inside outer single-quoted `sh -c '...'` (escaping `$`, `` ` ``, `\`, `"`, `'`).
             let dq = custom
@@ -161,14 +166,13 @@ pub fn posix_deploy_command(remote_agent_path: Option<&str>) -> String {
                 .replace('$', "\\$")
                 .replace('`', "\\`")
                 .replace('\'', "'\\''");
-            format!(
-                "sh -c 'p=\"{dq}\"; d=$(dirname \"$p\"); mkdir -p \"$d\" && cat > \"$p.new\" && chmod +x \"$p.new\" && mv \"$p.new\" \"$p\"'"
-            )
+            format!("p=\"{dq}\"")
         }
-        None => {
-            "sh -c 'mkdir -p \"$HOME/.local/share/neo-yard\" && cat > \"$HOME/.local/share/neo-yard/yard-agent.new\" && chmod +x \"$HOME/.local/share/neo-yard/yard-agent.new\" && mv \"$HOME/.local/share/neo-yard/yard-agent.new\" \"$HOME/.local/share/neo-yard/yard-agent\"'".to_owned()
-        }
-    }
+        None => "p=\"$HOME/.local/share/neo-yard/yard-agent\"".to_owned(),
+    };
+    format!(
+        "sh -c 'set -e; {target}; d=$(dirname \"$p\"); mkdir -p \"$d\"; tmp=\"$p.new.$$\"; trap \"rm -f \\\"$tmp\\\"\" EXIT INT TERM HUP; cat > \"$tmp\"; n=$(wc -c < \"$tmp\" | tr -d \" \"); if [ \"$n\" != \"{expected_len}\" ]; then echo \"incomplete upload: $n/{expected_len} bytes\" >&2; exit 1; fi; chmod +x \"$tmp\"; mv -f \"$tmp\" \"$p\"; trap - EXIT'"
+    )
 }
 
 /// Shell-agnostic Windows OS/arch probe (prints e.g. `Windows AMD64`).
@@ -179,7 +183,11 @@ pub fn windows_probe_command() -> String {
 }
 
 /// Shell-agnostic Windows atomic binary upload command reading exact raw bytes from stdin.
-pub fn windows_deploy_command(remote_agent_path: Option<&str>) -> String {
+///
+/// Verifies the uploaded byte count before replacing the target, uses a unique
+/// staging name, and retries the replace after stopping a running
+/// `yard-agent.exe` that locks the destination executable.
+pub fn windows_deploy_command(remote_agent_path: Option<&str>, expected_len: usize) -> String {
     let target_expr = match remote_agent_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => ps_single_quote(custom),
         None => {
@@ -188,7 +196,7 @@ pub fn windows_deploy_command(remote_agent_path: Option<&str>) -> String {
         }
     };
     let script = format!(
-        "$ErrorActionPreference='Stop';$t={target_expr};$d=Split-Path -Parent $t;if($d){{New-Item -ItemType Directory -Force -Path $d|Out-Null}};$tmp=$t+'.new';$in=[Console]::OpenStandardInput();$fs=[IO.File]::Open($tmp,[IO.FileMode]::Create,[IO.FileAccess]::Write);try{{$in.CopyTo($fs)}}finally{{$fs.Dispose();$in.Dispose()}};Move-Item -Force -Path $tmp -Destination $t"
+        "$ErrorActionPreference='Stop';$t={target_expr};$d=Split-Path -Parent $t;if($d){{New-Item -ItemType Directory -Force -Path $d|Out-Null}};$tmp=$t+'.new.'+$PID;$in=[Console]::OpenStandardInput();$fs=[IO.File]::Open($tmp,[IO.FileMode]::Create,[IO.FileAccess]::Write);try{{$in.CopyTo($fs)}}finally{{$fs.Dispose();$in.Dispose()}};$len=(Get-Item -LiteralPath $tmp).Length;if($len -ne {expected_len}){{Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue;throw \"incomplete upload: $len/{expected_len} bytes\"}};try{{Move-Item -Force -Path $tmp -Destination $t}}catch{{Get-Process -Name 'yard-agent' -ErrorAction SilentlyContinue|Stop-Process -Force -ErrorAction SilentlyContinue;Start-Sleep -Milliseconds 350;Move-Item -Force -Path $tmp -Destination $t}}"
     );
     ps_encoded_remote_command(&script)
 }
@@ -201,7 +209,9 @@ pub fn windows_agent_launch_command(remote_agent_path: Option<&str>) -> String {
             ps_single_quote(custom)
         ),
         None => {
-            "$p=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard\\yard-agent.exe'}else{''};if((-not $p)-or(-not(Test-Path -LiteralPath $p))){$p=Join-Path $env:USERPROFILE '.local\\share\\neo-yard\\yard-agent.exe'};if(-not(Test-Path -LiteralPath $p)){{[Console]::Error.WriteLine('yard-agent not found');exit 127}};& $p"
+            // Same search order as the mobile probe: `PATH`, then
+            // `%LOCALAPPDATA%`, then `%USERPROFILE%\.local\share`.
+            "$c=Get-Command yard-agent -ErrorAction SilentlyContinue;if($c){$p=$c.Source}else{$p=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'neo-yard\\yard-agent.exe'}else{''};if((-not $p)-or(-not(Test-Path -LiteralPath $p))){$p=Join-Path $env:USERPROFILE '.local\\share\\neo-yard\\yard-agent.exe'}};if(-not(Test-Path -LiteralPath $p)){[Console]::Error.WriteLine('yard-agent not found');exit 127};& $p"
                 .to_owned()
         }
     };
@@ -556,6 +566,18 @@ impl StdioAgentBackend {
         self.poisoned.load(Ordering::SeqCst)
     }
 
+    /// Mark the backend unusable and terminate its child process so a reader
+    /// blocked on a half-open pipe unblocks and no zombie process is left.
+    fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     fn ssh_command(ssh_target: &str, remote_cmd: &str) -> Command {
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut cmd = Command::new("ssh");
@@ -565,12 +587,21 @@ impl StdioAgentBackend {
             cmd.creation_flags(0x0800_0000);
         }
         let (dest, port) = yard_core::split_ssh_target(ssh_target);
-        cmd.arg("-T")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]);
+        cmd.arg("-T").args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=4",
+        ]);
         if let Some(port) = port {
             cmd.arg("-p").arg(port.to_string());
         }
-        cmd.arg(dest).arg(remote_cmd);
+        // `--` prevents a host beginning with `-` from being parsed as an option.
+        cmd.arg("--").arg(dest).arg(remote_cmd);
         cmd
     }
 
@@ -627,43 +658,67 @@ impl StdioAgentBackend {
         let mut wire = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
         wire.push('\n');
 
-        let mut io = self.io.lock().map_err(|_| "agent io lock poisoned".to_owned())?;
+        let mut io = self
+            .io
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        // Re-check after acquiring the IO lock: a concurrent caller that timed
+        // out while holding the lock already poisoned the backend, so queued
+        // callers must fail fast instead of each waiting another full timeout.
+        if self.is_closed() {
+            return Err("yard-agent connection closed".into());
+        }
         if let Err(err) = io
             .stdin
             .write_all(wire.as_bytes())
             .and_then(|_| io.stdin.flush())
         {
-            self.poisoned.store(true, Ordering::SeqCst);
+            drop(io);
+            self.poison();
             return Err(format!("yard-agent write failed: {err}"));
         }
 
         let line = match io.lines.recv_timeout(AGENT_RPC_TIMEOUT) {
             Ok(Ok(line)) => line,
             Ok(Err(err)) => {
-                self.poisoned.store(true, Ordering::SeqCst);
+                drop(io);
+                self.poison();
                 return Err(err);
             }
             Err(RecvTimeoutError::Timeout) => {
-                self.poisoned.store(true, Ordering::SeqCst);
+                drop(io);
+                self.poison();
                 return Err(format!(
                     "yard-agent RPC timed out after {}s",
                     AGENT_RPC_TIMEOUT.as_secs()
                 ));
             }
             Err(RecvTimeoutError::Disconnected) => {
-                self.poisoned.store(true, Ordering::SeqCst);
+                drop(io);
+                self.poison();
                 return Err("yard-agent connection closed".into());
             }
         };
         let reply: AgentReply = match serde_json::from_str(&line) {
             Ok(reply) => reply,
             Err(err) => {
-                self.poisoned.store(true, Ordering::SeqCst);
+                drop(io);
+                self.poison();
                 return Err(format!("bad yard-agent reply: {err}"));
             }
         };
         if reply.id != id {
-            self.poisoned.store(true, Ordering::SeqCst);
+            drop(io);
+            if reply.id == 0 {
+                // The agent rejected the request envelope before reading its
+                // id; the stream is still aligned, so report the error without
+                // poisoning the connection.
+                return Err(reply
+                    .result
+                    .err()
+                    .unwrap_or_else(|| "yard-agent rejected request".to_owned()));
+            }
+            self.poison();
             return Err(format!(
                 "yard-agent reply id mismatch: expected {id}, got {}",
                 reply.id
@@ -1140,7 +1195,7 @@ mod tests {
 
             // 2. Atomic binary upload (path contains spaces!)
             let dest = tmp_dir.join(format!("bin {shell}")).join("yard-agent.exe");
-            let deploy_cmd = windows_deploy_command(Some(&dest.to_string_lossy()));
+            let deploy_cmd = windows_deploy_command(Some(&dest.to_string_lossy()), orig_bytes.len());
             let mut up = Command::new(shell)
                 .args(prefix)
                 .arg(&deploy_cmd)

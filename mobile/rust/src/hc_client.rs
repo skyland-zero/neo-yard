@@ -44,7 +44,23 @@ impl MobileHcClient {
                 connection_id: Some(ssh.instance_id()),
             }),
             Err(err) => {
+                let status = channel.exit_status();
+                let stderr = channel.stderr_text();
+                let detail = stderr.trim();
                 channel.close();
+                if status == Some(127) || detail.contains("hc not found") {
+                    return Err(
+                        "hc not found on remote host (checked PATH and ~/.local/bin/hc)"
+                            .to_owned(),
+                    );
+                }
+                if let Some(code) = status.filter(|code| *code != 0) {
+                    return Err(if detail.is_empty() {
+                        format!("hc connect exited with status {code}")
+                    } else {
+                        format!("hc connect exited with status {code}: {detail}")
+                    });
+                }
                 Err(err)
             }
         }

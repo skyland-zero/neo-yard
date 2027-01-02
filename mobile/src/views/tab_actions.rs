@@ -7,11 +7,31 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::state::AppState;
-use crate::theme::{FONT_MONO, radius, with_alpha};
+use crate::theme::{FONT_MONO, HOVER_MS, radius, scaled_ms, with_alpha};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{CardRim, PillTone, action_pill, bottom_sheet_sized, content_card, press_fx};
 
 pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
+    let kill_armed = signal(false);
+    let kill_arm_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    {
+        let st_open = state.clone();
+        let seq = kill_arm_seq.clone();
+        effect(move || {
+            let open = st_open.tab_action_open.get();
+            let _id = st_open.tab_action_agent_id.get();
+            if !open || kill_armed.get_untracked() {
+                let g = seq.get().wrapping_add(1);
+                seq.set(g);
+                let seq_ref = seq.clone();
+                spawn(async move {
+                    if seq_ref.get() == g && kill_armed.get_untracked() {
+                        kill_armed.set(false);
+                    }
+                });
+            }
+        });
+    }
     let st_desc = state.clone();
     let st_box = state.clone();
     let st_input = state.clone();
@@ -56,6 +76,9 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
         );
 
     let target_desc = text(move || {
+        if !st_desc.tab_action_open.get() {
+            return String::new();
+        }
         let id = st_desc.tab_action_agent_id.get();
         let target = st_desc
             .agents
@@ -134,6 +157,9 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
         0.88,
     );
 
+    let st_kill_bg = state.clone();
+    let st_kill_motion = state.clone();
+    let seq_kill = kill_arm_seq.clone();
     let kill_row = press_fx(
         view()
             .role(AccessibilityRole::Button)
@@ -143,10 +169,35 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
             .gap(px(10.0))
             .px(px(14.0))
             .py(px(12.0))
+            .style_with(move |s| {
+                let p = st_kill_bg.palette.get();
+                if kill_armed.get() {
+                    s.bg(with_alpha(p.error, if p.dark { 0.16 } else { 0.10 }))
+                } else {
+                    s.bg(transparent_black())
+                }
+            })
+            .transition()
+            .duration(move || scaled_ms(st_kill_motion.motion_mode.get(), HOVER_MS))
+            .ease_bezier(0.22, 1.0, 0.36, 1.0)
             .on_press(move || {
-                let id = st_kill.tab_action_agent_id.get_untracked();
-                st_kill.tab_action_open.set(false);
-                st_kill.close_tab_session(&id, true);
+                if kill_armed.get_untracked() {
+                    kill_armed.set(false);
+                    let id = st_kill.tab_action_agent_id.get_untracked();
+                    st_kill.tab_action_open.set(false);
+                    st_kill.close_tab_session(&id, true);
+                } else {
+                    kill_armed.set(true);
+                    let g = seq_kill.get().wrapping_add(1);
+                    seq_kill.set(g);
+                    let seq_ref = seq_kill.clone();
+                    spawn(async move {
+                        timer(std::time::Duration::from_secs(3)).await;
+                        if seq_ref.get() == g {
+                            kill_armed.set(false);
+                        }
+                    });
+                }
             })
             .child(icon(IconName::Trash, 16.0, move || {
                 st_kill_ico.palette.get().error
@@ -157,15 +208,27 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
                     .min_w(px(0.0))
                     .gap(px(2.0))
                     .child(
-                        text("关闭并结束进程")
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.5))
-                            .text_color(move || st_kill_title.palette.get().error),
+                        text(move || {
+                            if kill_armed.get() {
+                                "再次点击确认结束进程"
+                            } else {
+                                "关闭并结束进程"
+                            }
+                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.5))
+                        .text_color(move || st_kill_title.palette.get().error),
                     )
                     .child(
-                        text("双端关闭该 Tab，并终止远端终端 / Agent")
-                            .text_size(px(11.5))
-                            .text_color(move || with_alpha(st_kill_sub.palette.get().error, 0.78)),
+                        text(move || {
+                            if kill_armed.get() {
+                                "3 秒内未确认将自动取消 · 将立即终止远端终端 / Agent"
+                            } else {
+                                "双端关闭该 Tab，并终止远端终端 / Agent"
+                            }
+                        })
+                        .text_size(px(11.5))
+                        .text_color(move || with_alpha(st_kill_sub.palette.get().error, 0.78)),
                     ),
             ),
         state,

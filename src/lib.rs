@@ -18,6 +18,13 @@ use crate::ui::splitter::splitter;
 use crate::ui::tokens::{GAP, INSET};
 use crate::views::{content::content_area, overlays::overlays, sidebar::right_agents_dock, sidebar::sidebar, status_bar::status_bar};
 
+/// Best-effort cleanup of background child processes/connections when the app
+/// exits (pooled remote `yard-agent` SSH pipes and the local `hc connect` hub).
+pub fn shutdown_background_services() {
+    crate::native::remote::disconnect_all_remotes();
+    crate::native::store::hc_hub().shutdown();
+}
+
 #[native_module("neo-yard")]
 fn neo_yard_native(registry: &mut Registry) {
     registry

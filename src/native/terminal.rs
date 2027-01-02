@@ -1281,6 +1281,10 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
         let on_host = props.on_host;
         let address = props.address;
         let view_size = Rc::clone(&view_size);
+        // Layout changes happen on every resize; auto-start must only launch
+        // once (failures are retried by `schedule_retry`, not by re-running
+        // `terminal.run` on every layout pass).
+        let auto_started = Rc::new(std::cell::Cell::new(false));
         move |b: &Bounds<Points>| {
             view_size.set((b.size.width.0, b.size.height.0));
             if (view_h.get_untracked() - b.size.height.0).abs() > 0.5 {
@@ -1292,7 +1296,8 @@ pub fn YardTerminal(props: YardTerminalProps, cx: Scope<YardTerminalEvent>) -> i
             let cols = (w / m.cell_w).floor().clamp(20.0, 400.0) as u16;
             let rows = (h / m.line_h).floor().clamp(4.0, 200.0) as u16;
             term.resize(cols, rows);
-            if auto.get_untracked() {
+            if auto.get_untracked() && !auto_started.get() {
+                auto_started.set(true);
                 let dir = cwd.get_untracked().map(|s| s.to_string());
                 let host = on_host.get_untracked().map(|s| s.to_string());
                 let addr = address.get_untracked().map(|s| s.to_string());

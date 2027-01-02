@@ -35,16 +35,18 @@ pub fn resolve(agent: &AgentSession, machine: Option<&Machine>) -> SessionDispla
             };
         }
     }
-    if agent.stale {
-        if let Some(m) = machine {
-            if !m.online {
-                return SessionDisplayState::OfflineCached {
-                    machine_id,
-                    host: m.name.clone(),
-                    error: m.last_error.clone(),
-                };
-            }
+    // Offline machines always show their cached sessions read-only, whether
+    // or not the per-session `stale` flag was set (matches `resolve_summary`).
+    if let Some(m) = machine {
+        if !m.online {
+            return SessionDisplayState::OfflineCached {
+                machine_id,
+                host: m.name.clone(),
+                error: m.last_error.clone(),
+            };
         }
+    }
+    if agent.stale {
         return SessionDisplayState::Reconnecting { machine_id, host };
     }
     if !agent.cache_hydrated {
@@ -124,18 +126,27 @@ pub fn active_dock_display(state: &AppState, mode: PanelMode) -> Option<SessionD
     let display = resolve(&agent, machine);
     match mode {
         PanelMode::Chat => {
-            if agent.status == crate::models::AgentStatus::Blocked
-                && agent.blocked_prompt.is_some()
-            {
-                None
-            } else if !matches!(
+            let connection_state = matches!(
                 display,
                 SessionDisplayState::Reconnecting { .. }
                     | SessionDisplayState::OfflineCached { .. }
                     | SessionDisplayState::LoadingCache
-                    | SessionDisplayState::WaitingTranscript
-                    | SessionDisplayState::TranscriptError { .. }
-            ) && state.is_chat_syncing(&agent.id)
+            );
+            // A blocked approval prompt only replaces the normal agent status;
+            // it must never hide an offline/reconnecting capsule (which also
+            // carries the reconnect action).
+            if !connection_state
+                && agent.status == crate::models::AgentStatus::Blocked
+                && agent.blocked_prompt.is_some()
+            {
+                None
+            } else if !connection_state
+                && !matches!(
+                    display,
+                    SessionDisplayState::WaitingTranscript
+                        | SessionDisplayState::TranscriptError { .. }
+                )
+                && state.is_chat_syncing(&agent.id)
             {
                 Some(SessionDisplayState::SyncingChat)
             } else {

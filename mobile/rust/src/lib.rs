@@ -240,7 +240,27 @@ impl MobileCore {
         self.hosts.add(config)
     }
 
+    /// Forget cached remote-OS detection for a host (call when its endpoint
+    /// changes so the next probe re-detects POSIX vs Windows).
+    pub fn clear_windows_host_cache(&self, host_id: &str) {
+        if let Ok(mut set) = self.windows_hosts.lock() {
+            set.remove(host_id);
+        }
+    }
+
     pub fn hosts_remove(&self, id: &str) -> Result<bool, String> {
+        // A removed host must not leave a live (or still-connecting) SSH
+        // session, cached attachments or platform flags behind.
+        self.disconnect_host(Some(id));
+        if let Ok(mut set) = self.windows_hosts.lock() {
+            set.remove(id);
+        }
+        if let Ok(mut map) = self.hc_locks.lock() {
+            map.remove(id);
+        }
+        if let Ok(mut map) = self.backend_locks.lock() {
+            map.remove(id);
+        }
         self.hosts.remove(id)
     }
 
@@ -257,15 +277,15 @@ impl MobileCore {
         let mut normalized = config.clone();
         normalized.normalize()?;
         let pool_key = crate::ssh::connection_key(&normalized);
-        let previous_instance = self.ssh.get(&pool_key).map(|conn| conn.instance_id());
+        let _ = pool_key;
         let connection = self.ssh.connect(&normalized, &self.keys, &self.tofu)?;
         let host_id = connection.host_id().to_owned();
 
-        // Reusing a live connection must keep its hc/agent/event/terminal
-        // channels attached. Only a fresh SSH instance invalidates them.
-        if previous_instance != Some(connection.instance_id()) {
-            self.clear_attachments(&host_id);
-        }
+        // Reusing a live connection keeps its hc/agent/event/terminal channels
+        // attached; only attachments that belong to a *different* (older) SSH
+        // instance are dropped. Scoping by instance id means a concurrent
+        // attach to this very connection is never torn down.
+        self.clear_attachments_except(&host_id, connection.instance_id());
 
         if let Some(mut stored) = self.hosts.get(&host_id) {
             stored.fingerprint = connection.fingerprint().to_owned();
@@ -403,16 +423,33 @@ impl MobileCore {
         let is_win = self.is_windows_host(Some(&resolved_id));
         if !is_win {
             let command = yard_core::programs::remote_check_posix_command(&commands);
-            if let Ok(output) = connection.run_exec_capture(&command)
-                && let Ok(installed) = yard_core::programs::parse_installed_output(&commands, &output)
-            {
-                return Ok(yard_core::programs::merge_detected(&installed));
+            match connection.run_exec_capture(&command) {
+                Ok(output) => {
+                    if let Ok(installed) =
+                        yard_core::programs::parse_installed_output(&commands, &output)
+                    {
+                        return Ok(yard_core::programs::merge_detected(&installed));
+                    }
+                }
+                // Do not burn another timeout on PowerShell when the SSH
+                // session/channel is the thing that failed.
+                Err(err) if is_connection_lost_error(&err) || is_timeout_error(&err) => {
+                    self.note_transport_error(&resolved_id, Some(connection.instance_id()), &err);
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
         let ps_args = yard_core::programs::remote_check_ps_args(&commands);
         let encoded = encode_powershell_command(&ps_args[2]);
-        let ps_cmd = format!("powershell.exe -NoLogo -NoProfile -EncodedCommand {encoded}");
-        let output = connection.run_exec_capture(&ps_cmd)?;
+        let ps_cmd = format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}");
+        let output = match connection.run_exec_capture(&ps_cmd) {
+            Ok(output) => output,
+            Err(err) => {
+                self.note_transport_error(&resolved_id, Some(connection.instance_id()), &err);
+                return Err(err);
+            }
+        };
         let installed = yard_core::programs::parse_installed_output(&commands, &output)?;
         if let Ok(mut set) = self.windows_hosts.lock() {
             set.insert(resolved_id);
@@ -479,27 +516,58 @@ impl MobileCore {
         // replaced while we waited.
         let (resolved_id, connection) = self.connection_for(Some(&resolved_id))?;
         let conn_id = connection.instance_id();
-        let stale = self
+        let cached = self
             .hc_clients
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&resolved_id));
-        if let Some(client) = stale {
+            .and_then(|map| map.get(&resolved_id).cloned());
+        if let Some(client) = cached {
             if !client.is_closed() && client.connection_id() == Some(conn_id) {
-                if let Ok(mut map) = self.hc_clients.lock() {
-                    map.insert(resolved_id.clone(), Arc::clone(&client));
-                }
                 return Ok(client);
+            }
+            if let Ok(mut map) = self.hc_clients.lock() {
+                if map
+                    .get(&resolved_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &client))
+                {
+                    map.remove(&resolved_id);
+                }
             }
             client.close();
         }
-        let client = match MobileHcClient::attach_ssh(&connection, Some(DEFAULT_HC_COMMAND)) {
+        let primary_command = if self.is_windows_host(Some(&resolved_id)) {
+            DEFAULT_HC_COMMAND
+        } else {
+            ssh::DEFAULT_HC_COMMAND_POSIX
+        };
+        let mut attach_result =
+            MobileHcClient::attach_ssh(&connection, Some(primary_command));
+        if attach_result.is_err()
+            && primary_command != DEFAULT_HC_COMMAND
+            && !attach_result
+                .as_ref()
+                .err()
+                .is_some_and(|err| is_connection_lost_error(err) || is_timeout_error(err))
+        {
+            // Non-transport failure (e.g. `sh` unavailable on a Windows host
+            // not yet probed): retry with the plain shell-agnostic command.
+            attach_result = MobileHcClient::attach_ssh(&connection, Some(DEFAULT_HC_COMMAND));
+        }
+        let client = match attach_result {
             Ok(client) => Arc::new(client),
             Err(err) => {
                 self.note_transport_error(&resolved_id, Some(conn_id), &err);
                 return Err(err);
             }
         };
+        // The SSH session may have been torn down while `hc connect` attached
+        // (5-18s): never cache a client bound to a dead/replaced connection.
+        if !self.connection_is_current(&resolved_id, conn_id) {
+            client.close();
+            return Err(format!(
+                "SSH connection is closed while attaching hc for host `{resolved_id}`"
+            ));
+        }
         if let Ok(mut map) = self.hc_clients.lock() {
             map.insert(resolved_id, Arc::clone(&client));
         }
@@ -540,10 +608,35 @@ impl MobileCore {
                 return Err(err);
             }
         };
+        if let Some(conn_id) = conn_id
+            && !self.connection_is_current(&host, conn_id)
+        {
+            session.detach();
+            return Err(format!(
+                "SSH connection is closed while attaching terminal for host `{host}`"
+            ));
+        }
         let key = terminal_session_key(&host, address);
-        if let Ok(mut list) = self.terminal_sessions.lock() {
-            list.retain(|(_, session)| session.strong_count() > 0);
-            list.push((key, Arc::downgrade(&session)));
+        // Replace (not stack) any previous attachment for the same target so
+        // its reader thread and remote stream are released.
+        let previous: Vec<Arc<MobileTerminalSession>> = self
+            .terminal_sessions
+            .lock()
+            .map(|mut list| {
+                list.retain(|(_, session)| session.strong_count() > 0);
+                let previous = list
+                    .iter()
+                    .filter(|(entry_key, _)| *entry_key == key)
+                    .filter_map(|(_, session)| session.upgrade())
+                    .collect();
+                list.push((key, Arc::downgrade(&session)));
+                previous
+            })
+            .unwrap_or_default();
+        for old in previous {
+            if !Arc::ptr_eq(&old, &session) {
+                old.detach();
+            }
         }
         Ok(session)
     }
@@ -663,17 +756,22 @@ impl MobileCore {
             .map_err(|_| "backend attach lock poisoned".to_owned())?;
         let (resolved_id, connection) = self.connection_for(Some(&resolved_id))?;
         let conn_id = connection.instance_id();
-        let stale = self
+        let cached = self
             .backends
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&resolved_id));
-        if let Some(backend) = stale {
+            .and_then(|map| map.get(&resolved_id).cloned());
+        if let Some(backend) = cached {
             if !backend.is_closed() && backend.connection_id() == Some(conn_id) {
-                if let Ok(mut map) = self.backends.lock() {
-                    map.insert(resolved_id.clone(), Arc::clone(&backend));
-                }
                 return Ok(backend);
+            }
+            if let Ok(mut map) = self.backends.lock() {
+                if map
+                    .get(&resolved_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &backend))
+                {
+                    map.remove(&resolved_id);
+                }
             }
             backend.close();
         }
@@ -707,6 +805,12 @@ impl MobileCore {
             }
         };
         let backend = Arc::new(attached);
+        if !self.connection_is_current(&resolved_id, conn_id) {
+            backend.close();
+            return Err(format!(
+                "yard-agent unavailable on host `{resolved_id}`: SSH connection is closed"
+            ));
+        }
         if let Ok(mut errors) = self.backend_attach_errors.lock() {
             errors.remove(&resolved_id);
         }
@@ -964,19 +1068,43 @@ impl MobileCore {
     /// cleanup task cannot tear down a newer connection established meanwhile.
     pub fn invalidate_host_instance(&self, host_id: &str, instance_id: Option<u64>) -> bool {
         let Some(instance_id) = instance_id else {
-            self.clear_attachments(host_id);
+            // No known instance: only clean up when the host is truly gone.
+            // A newer connection's attachments must never be wiped by a late
+            // cleanup that raced a fast reconnect.
+            self.cleanup_after_disconnect(host_id);
             return false;
         };
         if !self.ssh.disconnect_if(host_id, instance_id) {
             return false;
         }
-        self.clear_attachments(host_id);
-        if let Ok(mut active) = self.active_host.lock() {
-            if active.as_deref() == Some(host_id) {
-                *active = None;
+        self.cleanup_after_disconnect(host_id);
+        true
+    }
+
+    /// Whether `conn_id` is still the live pooled SSH instance for `host_id`.
+    fn connection_is_current(&self, host_id: &str, conn_id: u64) -> bool {
+        self.ssh
+            .get(host_id)
+            .is_some_and(|conn| conn.instance_id() == conn_id && conn.is_connected())
+    }
+
+    /// After a disconnect: if a newer live connection already replaced the old
+    /// one only drop attachments bound to other instances; otherwise drop
+    /// everything and forget the active host.
+    fn cleanup_after_disconnect(&self, host_id: &str) {
+        match self.ssh.get(host_id) {
+            Some(conn) if conn.is_connected() => {
+                self.clear_attachments_except(host_id, conn.instance_id());
+            }
+            _ => {
+                self.clear_attachments(host_id);
+                if let Ok(mut active) = self.active_host.lock() {
+                    if active.as_deref() == Some(host_id) {
+                        *active = None;
+                    }
+                }
             }
         }
-        true
     }
 
     /// Mark a transport error as fatal only when the SSH session itself is
@@ -1016,12 +1144,7 @@ impl MobileCore {
         if !removed {
             return false;
         }
-        self.clear_attachments(host_id);
-        if let Ok(mut active) = self.active_host.lock() {
-            if active.as_deref() == Some(host_id) {
-                *active = None;
-            }
-        }
+        self.cleanup_after_disconnect(host_id);
         true
     }
 
@@ -1085,6 +1208,84 @@ impl MobileCore {
         }
     }
 
+    /// Drop attachments of `host_id` that are NOT bound to SSH instance `keep`.
+    /// Attachments on the kept live connection (including one being attached
+    /// concurrently) are left untouched.
+    fn clear_attachments_except(&self, host_id: &str, keep: u64) {
+        let hc_on_keep = self
+            .hc_clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(host_id).cloned())
+            .is_some_and(|client| !client.is_closed() && client.connection_id() == Some(keep));
+        let backend_on_keep = self
+            .backends
+            .lock()
+            .ok()
+            .and_then(|map| map.get(host_id).cloned())
+            .is_some_and(|backend| !backend.is_closed() && backend.connection_id() == Some(keep));
+        if hc_on_keep && backend_on_keep {
+            return;
+        }
+        if !hc_on_keep {
+            // Terminal/event streams ride on the hc channel: without an hc
+            // client on the live connection they are dead.
+            let sessions: Vec<Arc<MobileTerminalSession>> = self
+                .terminal_sessions
+                .lock()
+                .map(|mut list| {
+                    let mut matched = Vec::new();
+                    list.retain(|(key, session)| {
+                        if terminal_session_host(key) == host_id {
+                            if let Some(session) = session.upgrade() {
+                                matched.push(session);
+                            }
+                            false
+                        } else {
+                            session.strong_count() > 0
+                        }
+                    });
+                    matched
+                })
+                .unwrap_or_default();
+            for session in sessions {
+                session.detach();
+            }
+            let events = self
+                .event_sessions
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(host_id));
+            if let Some(events) = events {
+                events.detach();
+            }
+            let client = self
+                .hc_clients
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(host_id));
+            if let Some(client) = client {
+                client.close();
+            }
+        }
+        if !backend_on_keep {
+            let backend = self
+                .backends
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(host_id));
+            if let Some(backend) = backend {
+                backend.close();
+            }
+        }
+        if let Ok(mut map) = self.backend_attach_errors.lock() {
+            map.remove(host_id);
+        }
+    }
+
+    /// Drop all attachments of a host. Platform detection (`windows_hosts`)
+    /// intentionally survives: a transient reconnect must not make the next
+    /// POSIX-vs-Windows decision wrong before the 1.5s re-probe.
     fn clear_attachments(&self, host_id: &str) {
         let sessions: Vec<Arc<MobileTerminalSession>> = self
             .terminal_sessions
@@ -1125,9 +1326,6 @@ impl MobileCore {
             .lock()
             .ok()
             .and_then(|mut map| map.remove(host_id));
-        if let Ok(mut set) = self.windows_hosts.lock() {
-            set.remove(host_id);
-        }
         if let Ok(mut map) = self.backend_attach_errors.lock() {
             map.remove(host_id);
         }
@@ -1630,7 +1828,7 @@ fn terminal_run_spec_from_params(
 }
 
 fn map_connection_error(message: String, fallback_code: &'static str) -> CmdError {
-    if message.contains("no active SSH connection") || message.contains("connection is closed") {
+    if is_connection_lost_error(&message) || is_ssh_transport_lost_error(&message) {
         CmdError::not_connected(message)
     } else {
         CmdError::new(fallback_code, message)

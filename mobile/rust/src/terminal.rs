@@ -41,6 +41,15 @@ pub struct MobileTerminalSession {
     channel: u32,
     terminal: Value,
     shared: Arc<(Mutex<Shared>, Condvar)>,
+    /// Last grid size sent to the core; identical resizes are not re-sent
+    /// (each one is a `SIGWINCH` that makes remote TUIs redraw).
+    last_size: Mutex<(u16, u16)>,
+}
+
+impl Drop for MobileTerminalSession {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 impl MobileTerminalSession {
@@ -89,6 +98,7 @@ impl MobileTerminalSession {
             channel,
             terminal: info,
             shared,
+            last_size: Mutex::new((cols, rows)),
         }))
     }
 
@@ -191,10 +201,18 @@ impl MobileTerminalSession {
         if self.state() != TerminalStreamState::Open {
             return;
         }
+        let size = (cols.max(1), rows.max(1));
+        {
+            let mut last = self.last_size.lock().unwrap_or_else(|err| err.into_inner());
+            if *last == size {
+                return;
+            }
+            *last = size;
+        }
         if !self
             .client
             .inner()
-            .send_resize(self.channel, cols.max(1), rows.max(1))
+            .send_resize(self.channel, size.0, size.1)
         {
             self.mark_lost();
         }

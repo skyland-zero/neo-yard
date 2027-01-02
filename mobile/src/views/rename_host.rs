@@ -14,6 +14,7 @@ fn field_box(
     value: impl Fn() -> String + 'static,
     placeholder: &'static str,
     on_change: impl Fn(&str) + 'static,
+    on_submit: impl Fn() + 'static,
     numeric: bool,
 ) -> View {
     let st_box = state.clone();
@@ -30,6 +31,7 @@ fn field_box(
         .auto_capitalize(AutoCapitalize::None)
         .auto_correct(false)
         .on_change(move |v: &str| on_change(v))
+        .on_submit(move |_: &str| on_submit())
         .text_size(px(14.0))
         .text_color(move || st_text.palette.get().foreground)
         .bg(transparent_black())
@@ -67,6 +69,10 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
             move || st_name_input.rename_host_name.get(),
             "显示名称，如：开发机",
             move |v| st_name_input.rename_host_name.set(v.to_owned()),
+            {
+                let st_s = state.clone();
+                move || st_s.save_host_rename()
+            },
             false,
         ));
 
@@ -92,6 +98,10 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                     v,
                 )
             },
+            {
+                let st_s = state.clone();
+                move || st_s.save_host_rename()
+            },
             false,
         ));
 
@@ -113,6 +123,10 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
                 st_port_input.rename_host_port.set(digits);
             },
+            {
+                let st_s = state.clone();
+                move || st_s.save_host_rename()
+            },
             true,
         ));
 
@@ -131,6 +145,10 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
             move || st_user_input.rename_host_user.get(),
             "root",
             move |v| st_user_input.rename_host_user.set(v.to_owned()),
+            {
+                let st_s = state.clone();
+                move || st_s.save_host_rename()
+            },
             false,
         ));
 

@@ -29,9 +29,11 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
     let st_frost = state.clone();
     let glass_opts = GlassOpts::new(radius::FULL)
         .strong()
-        .interactive()
         .frosted(move || {
-            st_frost.active_tab.get() != MobileTab::Agent && !overlay_open(&st_frost)
+            let tab = st_frost.active_tab.get();
+            tab != MobileTab::Agent
+                && !(tab == MobileTab::Inbox && st_frost.inbox_more_open.get())
+                && !overlay_open(&st_frost)
         });
 
     // Sliding Liquid Glass lens droplet matching iOS 26 TabView: subtle

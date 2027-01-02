@@ -20,6 +20,15 @@ const SIDE_TABS: [(MainTab, &str); 3] = [
     (MainTab::Machines, "主机"),
 ];
 
+fn active_side_main(state: &AppState) -> MainTab {
+    match state.active_tab.get() {
+        MobileTab::Agent => state.last_main_tab.get(),
+        MobileTab::Code => MainTab::Code,
+        MobileTab::Machines => MainTab::Machines,
+        MobileTab::Inbox => MainTab::Inbox,
+    }
+}
+
 fn side_pane(
     state: &AppState,
     anim: Anim,
@@ -33,10 +42,10 @@ fn side_pane(
         .bind_opacity(&anim.side_o[idx])
         .bind_translate_x(&anim.side_x[idx])
         .pointer_events(move || {
-            let side_idx = match st_pe.active_tab.get() {
-                MobileTab::Code => 1usize,
-                MobileTab::Machines => 2usize,
-                _ => 0usize,
+            let side_idx = match active_side_main(&st_pe) {
+                MainTab::Inbox => 0usize,
+                MainTab::Code => 1usize,
+                MainTab::Machines => 2usize,
             };
             if side_idx == idx {
                 PointerEvents::Auto
@@ -54,8 +63,8 @@ pub fn tablet_layout(state: &AppState, anim: Anim) -> View {
         .overflow_hidden()
         .min_h(px(0.0))
         .child(side_pane(state, anim, 0, inbox(state, anim, true)))
-        .child(side_pane(state, anim, 1, code_diff(state, anim)))
-        .child(side_pane(state, anim, 2, machines(state)));
+        .child(side_pane(state, anim, 1, code_diff(state, anim, true)))
+        .child(side_pane(state, anim, 2, machines(state, true)));
 
     let track_w = anim.side_track_w;
     let st_thumb = state.clone();
@@ -109,11 +118,7 @@ pub fn tablet_layout(state: &AppState, anim: Anim) -> View {
                     .text_size(px(12.0))
                     .text_color(move || {
                         let p = st_text.palette.get();
-                        let on = match st_style.active_tab.get() {
-                            MobileTab::Code => main == MainTab::Code,
-                            MobileTab::Machines => main == MainTab::Machines,
-                            _ => main == MainTab::Inbox,
-                        };
+                        let on = active_side_main(&st_style) == main;
                         if on { p.primary } else { p.fg_muted }
                     }),
             );

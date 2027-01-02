@@ -709,15 +709,34 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
     let st_content = state.clone();
     let st_sep = state.clone();
     let st_discard_seq = discard_seq.clone();
-    let st_last_id = last_item_id.clone();
+
+    // Reset per-item expansion and destructive-arm state off the render pass
+    // whenever the inspected item changes (never write signals synchronously
+    // inside `dynamic` / `effect`).
+    {
+        let st_last = last_item_id.clone();
+        let active_reset = active_item;
+        let reset_seq = Rc::new(Cell::new(0u64));
+        effect(move || {
+            let next_id = active_reset.with(|opt| opt.as_ref().map(|t| t.0.clone()));
+            let next = next_id.unwrap_or_default();
+            if *st_last.borrow() != next {
+                *st_last.borrow_mut() = next;
+                let g = reset_seq.get().wrapping_add(1);
+                reset_seq.set(g);
+                let seq_ref = reset_seq.clone();
+                spawn(async move {
+                    if seq_ref.get() == g {
+                        diff_expanded.set(false);
+                        discard_armed.set(false);
+                    }
+                });
+            }
+        });
+    }
 
     let header_slot = dynamic(move || {
         let (id, name, summary, output, status, diff_stats, file_id, diff) = active_item.get()?;
-        if *st_last_id.borrow() != id {
-            *st_last_id.borrow_mut() = id.clone();
-            diff_expanded.set(false);
-            discard_armed.set(false);
-        }
         let item = ToolDetailItem {
             id,
             name,

@@ -1,10 +1,10 @@
 //! Pi coding agent transcript adapter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use yard_core::{ChatItemKind, ContextUsage, ToolStatus, TranscriptCandidate, TranscriptSource};
@@ -13,9 +13,29 @@ use super::super::discovery::*;
 use super::super::shared::*;
 use super::super::types::*;
 
+const MAX_PI_TOOL_CACHE: usize = 256;
+const PI_CATALOG_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_PI_CWD_PROBES: usize = 128;
+
 #[derive(Default)]
 pub(crate) struct PiState {
     pub(crate) tools: HashMap<String, ToolMeta>,
+    pub(crate) tool_order: VecDeque<String>,
+    pub(crate) last_model: Option<(Option<String>, String)>,
+}
+
+impl PiState {
+    fn remember_tool(&mut self, key: String, meta: ToolMeta) {
+        if !self.tools.contains_key(&key) {
+            self.tool_order.push_back(key.clone());
+            while self.tool_order.len() > MAX_PI_TOOL_CACHE {
+                if let Some(oldest) = self.tool_order.pop_front() {
+                    self.tools.remove(&oldest);
+                }
+            }
+        }
+        self.tools.insert(key, meta);
+    }
 }
 
 pub(crate) struct PiAdapter;
@@ -41,6 +61,7 @@ impl JsonlAdapter for PiAdapter {
 
 #[derive(Default)]
 struct PiCatalogCache {
+    last_checked: Option<Instant>,
     signature: Vec<(PathBuf, Option<(u64, Option<SystemTime>)>)>,
     by_provider: HashMap<(String, String), u64>,
     by_model: HashMap<String, u64>,
@@ -154,24 +175,30 @@ fn pi_model_context_window(provider: Option<&str>, model: Option<&str>) -> Optio
     if model.is_empty() {
         return None;
     }
-    let paths = pi_catalog_paths();
-    let signature: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            let meta = fs::metadata(path).ok();
-            (
-                path.clone(),
-                meta.map(|meta| (meta.len(), meta.modified().ok())),
-            )
-        })
-        .collect();
     let cache = PI_CATALOG_CACHE.get_or_init(|| Mutex::new(PiCatalogCache::default()));
     let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
-    if guard.signature != signature {
-        let (by_provider, by_model) = load_pi_catalog(&paths);
-        guard.signature = signature;
-        guard.by_provider = by_provider;
-        guard.by_model = by_model;
+    let needs_refresh = guard
+        .last_checked
+        .is_none_or(|t| t.elapsed() >= PI_CATALOG_CHECK_INTERVAL);
+    if needs_refresh {
+        let paths = pi_catalog_paths();
+        let signature: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let meta = fs::metadata(path).ok();
+                (
+                    path.clone(),
+                    meta.map(|meta| (meta.len(), meta.modified().ok())),
+                )
+            })
+            .collect();
+        if guard.signature != signature {
+            let (by_provider, by_model) = load_pi_catalog(&paths);
+            guard.signature = signature;
+            guard.by_provider = by_provider;
+            guard.by_model = by_model;
+        }
+        guard.last_checked = Some(Instant::now());
     }
     let model_lower = model.to_ascii_lowercase();
     if let Some(provider) = provider.map(str::trim).filter(|provider| !provider.is_empty())
@@ -184,7 +211,11 @@ fn pi_model_context_window(provider: Option<&str>, model: Option<&str>) -> Optio
     guard.by_model.get(&model_lower).copied()
 }
 
-pub(crate) fn extract_pi_usage(msg: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
+pub(crate) fn extract_pi_usage(
+    msg: &Value,
+    fallback_model: Option<&(Option<String>, String)>,
+    ts_ms: Option<u64>,
+) -> Option<ContextUsage> {
     let usage = msg.get("usage")?;
     let total = json_u64(usage, "totalTokens");
     let used_tokens = if total > 0 {
@@ -202,12 +233,15 @@ pub(crate) fn extract_pi_usage(msg: &Value, ts_ms: Option<u64>) -> Option<Contex
         .get("provider")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|provider| !provider.is_empty());
+        .filter(|provider| !provider.is_empty())
+        .or_else(|| fallback_model.and_then(|(p, _)| p.as_deref()));
     let model = msg
         .get("model")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| fallback_model.map(|(_, m)| m.clone()));
     let window_tokens = pi_model_context_window(provider, model.as_deref())
         .or_else(|| infer_context_window(model.as_deref()));
     Some(ContextUsage {
@@ -270,6 +304,7 @@ pub(crate) fn collect_pi_candidates(
     };
 
     let mut budget = MAX_SCAN_FILES;
+    let mut found: Vec<(PathBuf, bool, Option<u64>, u64)> = Vec::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -280,7 +315,7 @@ pub(crate) fn collect_pi_candidates(
             .is_some_and(|n| n == encoded_dir);
         for entry in entries.flatten() {
             if budget == 0 {
-                return;
+                break;
             }
             budget = budget.saturating_sub(1);
             let path = entry.path();
@@ -294,27 +329,42 @@ pub(crate) fn collect_pi_candidates(
                 continue;
             }
             let mtime_ms = meta.modified().ok().map(system_time_ms);
-            let cwd_match = dir_matches || pi_session_cwd_matches(&path, &normalized_cwd);
-            let (score, reason) = heuristic_score(
-                TranscriptSource::Pi,
-                mtime_ms,
-                start_ts_ms,
-                app_hint,
-                cwd_match,
-            );
-            upsert_candidate(
-                map,
-                TranscriptCandidate {
-                    path: path.to_string_lossy().into_owned(),
-                    source: TranscriptSource::Pi,
-                    mtime_ms,
-                    session_start_ms: None,
-                    score,
-                    reason,
-                    size_bytes: meta.len(),
-                },
-            );
+            found.push((path, dir_matches, mtime_ms, meta.len()));
         }
+        if budget == 0 {
+            break;
+        }
+    }
+    found.sort_by(|a, b| b.2.unwrap_or(0).cmp(&a.2.unwrap_or(0)));
+    let mut probes = 0usize;
+    for (path, dir_matches, mtime_ms, size_bytes) in found {
+        let cwd_match = if dir_matches {
+            true
+        } else if probes < MAX_PI_CWD_PROBES {
+            probes += 1;
+            pi_session_cwd_matches(&path, &normalized_cwd)
+        } else {
+            false
+        };
+        let (score, reason) = heuristic_score(
+            TranscriptSource::Pi,
+            mtime_ms,
+            start_ts_ms,
+            app_hint,
+            cwd_match,
+        );
+        upsert_candidate(
+            map,
+            TranscriptCandidate {
+                path: path.to_string_lossy().into_owned(),
+                source: TranscriptSource::Pi,
+                mtime_ms,
+                session_start_ms: None,
+                score,
+                reason,
+                size_bytes,
+            },
+        );
     }
 }
 
@@ -326,6 +376,24 @@ pub(crate) fn parse_pi_record(
     ts_ms: Option<u64>,
 ) -> Vec<ItemDraft> {
     let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if typ == "model_change" {
+        if let Some(model) = value
+            .get("modelId")
+            .or_else(|| value.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let provider = value
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            state.last_model = Some((provider, model.to_owned()));
+        }
+        return Vec::new();
+    }
     if typ != "message" {
         return Vec::new();
     }
@@ -352,78 +420,94 @@ pub(crate) fn parse_pi_record(
             }]
         }
         "assistant" => {
-            if let Some(usage) = extract_pi_usage(msg, msg_ts) {
+            if let Some(usage) = extract_pi_usage(msg, state.last_model.as_ref(), msg_ts) {
                 record_usage(common, usage);
             }
             let mut drafts = Vec::new();
-            if let Some(parts) = msg.get("content").and_then(Value::as_array) {
-                for (idx, part) in parts.iter().enumerate() {
-                    match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "thinking" => {
-                            let text = part
-                                .get("thinking")
-                                .or_else(|| part.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim();
-                            if !text.is_empty() {
-                                drafts.push(ItemDraft {
-                                    id: format!("pi:thought:{rec_id}:{idx}"),
-                                    ts_ms: msg_ts,
-                                    kind: ChatItemKind::Thought {
-                                        text: truncate_chars(text, MAX_PREVIEW_CHARS),
-                                        duration_ms: None,
-                                    },
-                                });
-                            }
-                        }
-                        "text" => {
-                            let text = part
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim();
-                            if !text.is_empty() {
-                                drafts.push(ItemDraft {
-                                    id: format!("pi:msg:{rec_id}:{idx}"),
-                                    ts_ms: msg_ts,
-                                    kind: ChatItemKind::AssistantText {
-                                        markdown: text.to_owned(),
-                                        streaming: false,
-                                    },
-                                });
-                            }
-                        }
-                        "toolCall" => {
-                            let call_id = part
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("{rec_id}:{idx}"));
-                            let raw_name =
-                                part.get("name").and_then(Value::as_str).unwrap_or("Tool");
-                            let args = part.get("arguments").unwrap_or(&Value::Null);
-                            let meta = build_generic_tool_meta(raw_name, args);
-                            state.tools.insert(call_id.clone(), meta.clone());
-                            drafts.push(ItemDraft {
-                                id: format!("pi:tool:{call_id}"),
-                                ts_ms: msg_ts,
-                                kind: ChatItemKind::ToolCall {
-                                    name: meta.name,
-                                    summary: meta.summary,
-                                    input_preview: meta.input_preview,
-                                    output_preview: None,
-                                    status: ToolStatus::Running,
-                                    diff_stats: meta.diff_stats,
-                                    file_path: meta.file_path,
-                                    diff: meta.diff,
-                                },
-                            });
-                        }
-                        _ => {}
+            match msg.get("content") {
+                Some(Value::String(text)) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        drafts.push(ItemDraft {
+                            id: format!("pi:msg:{rec_id}:0"),
+                            ts_ms: msg_ts,
+                            kind: ChatItemKind::AssistantText {
+                                markdown: trimmed.to_owned(),
+                                streaming: false,
+                            },
+                        });
                     }
                 }
+                Some(Value::Array(parts)) => {
+                    for (idx, part) in parts.iter().enumerate() {
+                        match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "thinking" => {
+                                let text = part
+                                    .get("thinking")
+                                    .or_else(|| part.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                if !text.is_empty() {
+                                    drafts.push(ItemDraft {
+                                        id: format!("pi:thought:{rec_id}:{idx}"),
+                                        ts_ms: msg_ts,
+                                        kind: ChatItemKind::Thought {
+                                            text: truncate_chars(text, MAX_PREVIEW_CHARS),
+                                            duration_ms: None,
+                                        },
+                                    });
+                                }
+                            }
+                            "text" => {
+                                let text = part
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                if !text.is_empty() {
+                                    drafts.push(ItemDraft {
+                                        id: format!("pi:msg:{rec_id}:{idx}"),
+                                        ts_ms: msg_ts,
+                                        kind: ChatItemKind::AssistantText {
+                                            markdown: text.to_owned(),
+                                            streaming: false,
+                                        },
+                                    });
+                                }
+                            }
+                            "toolCall" => {
+                                let call_id = part
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("{rec_id}:{idx}"));
+                                let raw_name =
+                                    part.get("name").and_then(Value::as_str).unwrap_or("Tool");
+                                let args = part.get("arguments").unwrap_or(&Value::Null);
+                                let meta = build_generic_tool_meta(raw_name, args);
+                                state.remember_tool(call_id.clone(), meta.clone());
+                                drafts.push(ItemDraft {
+                                    id: format!("pi:tool:{call_id}"),
+                                    ts_ms: msg_ts,
+                                    kind: ChatItemKind::ToolCall {
+                                        name: meta.name,
+                                        summary: meta.summary,
+                                        input_preview: meta.input_preview,
+                                        output_preview: None,
+                                        status: ToolStatus::Running,
+                                        diff_stats: meta.diff_stats,
+                                        file_path: meta.file_path,
+                                        diff: meta.diff,
+                                    },
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
             drafts
         }
@@ -579,4 +663,31 @@ mod tests {
         assert_eq!(by_model.get("hy4-flash"), Some(&1_048_576));
     }
 
+    #[test]
+    fn pi_model_change_usage_fallback_and_string_assistant_content() {
+        let tmp = TempDir::new("pi-string");
+        let lines = [
+            json!({"type":"session","version":1,"id":"s1","cwd":"/repo"}).to_string(),
+            json!({"type":"model_change","id":"m0","provider":"anthropic","modelId":"claude-sonnet-4-5"}).to_string(),
+            json!({"type":"message","id":"a1","message":{
+                "role":"assistant",
+                "content":"Plain assistant reply",
+                "usage":{"input":1200,"output":300}
+            }})
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let path = tmp.write(".pi/agent/sessions/--repo--/ses.jsonl", &lines);
+        let res = tail(&path, None, 100);
+        assert_eq!(res.items.len(), 1);
+        assert!(matches!(
+            &res.items[0].kind,
+            ChatItemKind::AssistantText { markdown, .. } if markdown == "Plain assistant reply"
+        ));
+        let usage = res.context_usage.expect("usage with fallback model");
+        assert_eq!(usage.used_tokens, 1500);
+        assert_eq!(usage.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(usage.window_tokens.is_some());
+    }
 }

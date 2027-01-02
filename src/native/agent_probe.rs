@@ -119,6 +119,46 @@ fn decode_exec_field(exec: &Value, field: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Wait for a child with a hard timeout, killing it on expiry, and collect
+/// its piped stdout/stderr.
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "local agent probe timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(format!("local agent probe wait failed: {err}")),
+        }
+    };
+    use std::io::Read;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr);
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(windows)]
 fn probe_local(cmds: &[String]) -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
@@ -126,12 +166,15 @@ fn probe_local(cmds: &[String]) -> Result<Vec<String>, String> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let output = Command::new("powershell.exe")
+    let child = Command::new("powershell.exe")
         .args(yard_core::programs::remote_check_ps_args(cmds))
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .map_err(|err| format!("failed to launch powershell.exe: {err}"))?;
+    let output = wait_with_timeout(child, MACHINE_EXEC_TIMEOUT)?;
     if !output.status.success() {
         return Err(format!(
             "could not check installed agents locally (exit {}): {}",
@@ -150,11 +193,14 @@ fn probe_local(cmds: &[String]) -> Result<Vec<String>, String> {
     // `remote_check_posix_argv` loads `$SHELL -lic` and falls back to
     // `/bin/sh -c` for shells that do not accept POSIX syntax.
     let argv = yard_core::programs::remote_check_posix_argv(cmds);
-    let output = Command::new(&argv[0])
+    let child = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| format!("failed to launch {}: {err}", argv[0]))?;
+    let output = wait_with_timeout(child, MACHINE_EXEC_TIMEOUT)?;
     if !output.status.success() {
         return Err(format!(
             "could not check installed agents locally (exit {}): {}",

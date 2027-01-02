@@ -50,8 +50,34 @@ pub(crate) fn env_home() -> Option<PathBuf> {
 
 pub(crate) fn normalize_cwd(cwd: &str) -> String {
     let trimmed = cwd.trim();
-    if trimmed.len() > 1 {
-        trimmed.trim_end_matches(['/', '\\']).to_owned()
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Unify path separators and normalize Windows drive letter case (`C:\foo\`
+    // and `c:/foo` compare equal), while preserving root paths like `c:/` or `/`.
+    let looks_windows = trimmed.as_bytes().get(1) == Some(&b':')
+        || trimmed.starts_with(r"\\")
+        || trimmed.contains('\\');
+    if looks_windows {
+        let mut s = trimmed.replace('\\', "/");
+        if s.as_bytes().get(1) == Some(&b':') {
+            let first = s.as_bytes()[0].to_ascii_lowercase() as char;
+            s.replace_range(0..1, &first.to_string());
+        }
+        while s.len() > 3 && s.ends_with('/') {
+            s.pop();
+        }
+        if s.len() == 2 && s.as_bytes()[1] == b':' {
+            s.push('/');
+        }
+        s
+    } else if trimmed.len() > 1 {
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() {
+            "/".to_owned()
+        } else {
+            stripped.to_owned()
+        }
     } else {
         trimmed.to_owned()
     }
@@ -120,14 +146,49 @@ pub(crate) fn hash_hex(s: &str) -> String {
     format!("{:016x}", fnv1a(s.as_bytes()))
 }
 
-pub(crate) fn read_first_line_hash(path: &Path) -> std::io::Result<Option<String>> {
-    let Some(line) = read_first_line_bounded(path, MAX_FIRST_LINE_BYTES)? else {
-        return Ok(None);
-    };
-    if line.is_empty() {
+pub(crate) fn read_first_line_hash_from_file(file: &mut File) -> std::io::Result<Option<String>> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file.take(MAX_FIRST_LINE_BYTES));
+    let mut line = Vec::new();
+    let n = reader.read_until(b'\n', &mut line)?;
+    if n == 0 {
         return Ok(None);
     }
-    Ok(Some(format!("{:016x}", fnv1a(&line))))
+    let trimmed = trim_ascii(&line);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!("{:016x}", fnv1a(trimmed))))
+}
+
+pub(crate) fn file_identity_from_file(file: &File, meta: &fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        file_identity(meta)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok != 0 {
+            return Some(format!(
+                "win:{:x}:{:x}:{:x}",
+                info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+            ));
+        }
+        file_identity(meta)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        file_identity(meta)
+    }
 }
 
 pub(crate) fn file_identity(meta: &fs::Metadata) -> Option<String> {
@@ -171,12 +232,60 @@ pub(crate) fn json_u64(value: &Value, key: &str) -> u64 {
 }
 
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
+    match s.char_indices().nth(max_chars) {
+        None => s.to_owned(),
+        Some((idx, _)) => {
+            let mut out = String::with_capacity(idx + 3);
+            out.push_str(&s[..idx]);
+            out.push('…');
+            out
+        }
     }
-    let mut out: String = s.chars().take(max_chars).collect();
-    out.push('…');
-    out
+}
+
+/// Serialize a `serde_json::Value` into a preview string capped at `max_chars`
+/// without allocating a multi-megabyte full JSON serialization first.
+pub(crate) fn bounded_json_preview(value: &Value, max_chars: usize) -> String {
+    if let Value::String(s) = value {
+        return truncate_chars(s.trim(), max_chars);
+    }
+    struct BoundedWriter {
+        buf: String,
+        chars: usize,
+        limit: usize,
+        truncated: bool,
+    }
+    impl std::io::Write for BoundedWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.truncated {
+                return Err(std::io::Error::other("preview limit reached"));
+            }
+            let s = std::str::from_utf8(data).unwrap_or("");
+            for ch in s.chars() {
+                if self.chars >= self.limit {
+                    self.truncated = true;
+                    return Err(std::io::Error::other("preview limit reached"));
+                }
+                self.buf.push(ch);
+                self.chars += 1;
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedWriter {
+        buf: String::with_capacity(max_chars.min(512)),
+        chars: 0,
+        limit: max_chars,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer(&mut writer, value);
+    if writer.truncated {
+        writer.buf.push('…');
+    }
+    writer.buf
 }
 
 pub(crate) fn first_line_preview(s: &str, max_chars: usize) -> Option<String> {
@@ -201,24 +310,30 @@ pub(crate) fn parse_iso8601_ms(s: &str) -> Option<u64> {
     if bytes.len() < 19 {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse().ok()
+    };
+    let year = parse_digits(&bytes[0..4])? as i64;
     if bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let month = parse_digits(&bytes[5..7])?;
+    let day = parse_digits(&bytes[8..10])?;
     if !matches!(bytes[10], b'T' | b't' | b' ') {
         return None;
     }
-    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let hour = parse_digits(&bytes[11..13])?;
     if bytes[13] != b':' {
         return None;
     }
-    let minute: u32 = s.get(14..16)?.parse().ok()?;
+    let minute = parse_digits(&bytes[14..16])?;
     if bytes[16] != b':' {
         return None;
     }
-    let second: u32 = s.get(17..19)?.parse().ok()?;
+    let second = parse_digits(&bytes[17..19])?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
@@ -263,23 +378,26 @@ pub(crate) fn parse_iso8601_ms(s: &str) -> Option<u64> {
                 if index + 2 > bytes.len() {
                     return None;
                 }
-                let oh: i64 = s.get(index..index + 2)?.parse().ok()?;
+                let oh = parse_digits(&bytes[index..index + 2])? as i64;
                 index += 2;
                 let minutes: i64 = if index < bytes.len() && bytes[index] == b':' {
                     index += 1;
                     if index + 2 > bytes.len() {
                         return None;
                     }
-                    let m = s.get(index..index + 2)?.parse().ok()?;
+                    let m = parse_digits(&bytes[index..index + 2])? as i64;
                     index += 2;
                     m
                 } else if index + 2 <= bytes.len() {
-                    let m = s.get(index..index + 2)?.parse().ok()?;
+                    let m = parse_digits(&bytes[index..index + 2])? as i64;
                     index += 2;
                     m
                 } else {
                     0
                 };
+                if oh > 23 || minutes > 59 {
+                    return None;
+                }
                 offset_minutes = sign * (oh * 60 + minutes);
             }
             _ => return None,
@@ -297,24 +415,41 @@ pub(crate) fn parse_iso8601_ms(s: &str) -> Option<u64> {
     Some(total_secs as u64 * 1000 + millis)
 }
 
+fn normalize_epoch_u64(n: u64) -> u64 {
+    if n >= 100_000_000_000_000_000 {
+        // Nanoseconds -> ms
+        n / 1_000_000
+    } else if n >= 100_000_000_000_000 {
+        // Microseconds -> ms
+        n / 1_000
+    } else if n >= 100_000_000_000 {
+        // Milliseconds
+        n
+    } else {
+        // Seconds -> ms
+        n.saturating_mul(1_000)
+    }
+}
+
 pub(crate) fn parse_timestamp_ms(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     if let Some(n) = value.as_u64() {
-        return Some(if n >= 100_000_000_000 {
-            n
-        } else {
-            n.saturating_mul(1000)
-        });
+        return Some(normalize_epoch_u64(n));
     }
     if let Some(n) = value.as_i64()
         && n >= 0
     {
-        let n = n as u64;
-        return Some(if n >= 100_000_000_000 {
-            n
+        return Some(normalize_epoch_u64(n as u64));
+    }
+    if let Some(f) = value.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        if f >= 100_000_000_000.0 {
+            return Some(normalize_epoch_u64(f.round() as u64));
         } else {
-            n.saturating_mul(1000)
-        });
+            return Some((f * 1000.0).round() as u64);
+        }
     }
     let s = value.as_str()?.trim();
     if s.is_empty() {
@@ -1000,7 +1135,7 @@ pub(crate) fn extract_patch_text(value: &Value) -> Option<String> {
                     return Some(s.to_owned());
                 }
             }
-            obj.get("input").and_then(Value::as_str).map(str::to_owned)
+            None
         }
         _ => None,
     }
@@ -1057,7 +1192,7 @@ pub(crate) fn build_generic_tool_meta(raw_name: &str, args: &Value) -> ToolMeta 
         .map(|s| truncate_chars(s, MAX_PREVIEW_CHARS))
         .or_else(|| {
             if args.is_object() {
-                Some(truncate_chars(&args.to_string(), MAX_PREVIEW_CHARS))
+                Some(bounded_json_preview(args, MAX_PREVIEW_CHARS))
             } else {
                 None
             }

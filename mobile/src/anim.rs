@@ -664,12 +664,19 @@ pub fn install(state: &AppState) -> Anim {
         let st = state.clone();
         effect(move || {
             let tab = st.active_tab.get();
+            let last_main = st.last_main_tab.get();
             let track = anim.side_track_w.get();
             let mode = st.motion_mode.get();
-            let side_idx = match tab {
-                MobileTab::Code => 1usize,
-                MobileTab::Machines => 2usize,
-                _ => 0usize,
+            let effective = match tab {
+                MobileTab::Agent => last_main,
+                MobileTab::Code => MainTab::Code,
+                MobileTab::Machines => MainTab::Machines,
+                MobileTab::Inbox => MainTab::Inbox,
+            };
+            let side_idx = match effective {
+                MainTab::Inbox => 0usize,
+                MainTab::Code => 1usize,
+                MainTab::Machines => 2usize,
             };
             for idx in 0..3usize {
                 let active = idx == side_idx;

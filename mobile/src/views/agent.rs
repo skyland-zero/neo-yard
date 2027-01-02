@@ -255,7 +255,12 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyEle
                             } else {
                                 sp_run.set(1.0);
                             }
-                        } else if !anim {
+                        } else if anim {
+                            // Re-shown while the hide spring was still running:
+                            // drive opacity back to 1.0 instead of leaving it
+                            // stuck at 0.
+                            sp_run.spring(1.0, spring_for(motion, "snappy"));
+                        } else {
                             sp_run.set(1.0);
                         }
                     }
@@ -611,7 +616,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                                 }
                             }),
                     );
-                if pulse {
+                if pulse && st_fg.app_active.get() {
                     pill = pill.animate_pulse();
                 }
                 pill.into_element()

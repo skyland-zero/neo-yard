@@ -5021,7 +5021,7 @@ impl AppState {
                         b.create_file(&f)
                     }
                 } else {
-                    remote::call_remote(&ssh_target, |b| {
+                    remote::call_remote_once(&ssh_target, |b| {
                         if is_dir {
                             b.create_dir(&f)
                         } else {
@@ -5078,7 +5078,7 @@ impl AppState {
                 if host_id == "local" {
                     LocalBackend::new().rename_path(&op, &np)
                 } else {
-                    remote::call_remote(&ssh_target, |b| b.rename_path(&op, &np))
+                    remote::call_remote_once(&ssh_target, |b| b.rename_path(&op, &np))
                 }
             })
             .await;
@@ -5127,7 +5127,7 @@ impl AppState {
                 if host_id == "local" {
                     LocalBackend::new().delete_path(&p)
                 } else {
-                    remote::call_remote(&ssh_target, |b| b.delete_path(&p))
+                    remote::call_remote_once(&ssh_target, |b| b.delete_path(&p))
                 }
             })
             .await;
@@ -5206,7 +5206,7 @@ impl AppState {
                 if host_id == "local" {
                     run(&LocalBackend::new())
                 } else {
-                    remote::call_remote(&ssh_target, run)
+                    remote::call_remote_once(&ssh_target, run)
                 }
             })
             .await;
@@ -5245,7 +5245,7 @@ impl AppState {
                 if host_id == "local" {
                     LocalBackend::new().git_commit(&cwd, &msg)
                 } else {
-                    remote::call_remote(&ssh_target, |b| b.git_commit(&cwd, &msg))
+                    remote::call_remote_once(&ssh_target, |b| b.git_commit(&cwd, &msg))
                 }
             })
             .await;
@@ -6152,7 +6152,7 @@ impl AppState {
             if host_id == "local" {
                 LocalBackend::new().write_file(&p, &c, eol.as_str(), &enc, bom)
             } else {
-                remote::call_remote(&ssh_target, |b| {
+                remote::call_remote_once(&ssh_target, |b| {
                     b.write_file(&p, &c, eol.as_str(), &enc, bom)
                 })
             }

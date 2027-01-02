@@ -56,48 +56,58 @@ pub(crate) fn collect_agy_candidates(
     start_ts_ms: Option<u64>,
     map: &mut HashMap<String, TranscriptCandidate>,
 ) {
-    let mut budget = MAX_SCAN_FILES;
+    let mut dirs: Vec<(PathBuf, u64)> = Vec::new();
     for root in brain_roots {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
         for entry in entries.flatten() {
-            if budget == 0 {
-                return;
-            }
-            budget = budget.saturating_sub(1);
-            let path = entry
-                .path()
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let mtime_ms = meta.modified().ok().map(system_time_ms);
-            let (score, reason) = heuristic_score(
-                TranscriptSource::Antigravity,
-                mtime_ms,
-                start_ts_ms,
-                app_hint,
-                false,
-            );
-            upsert_candidate(
-                map,
-                TranscriptCandidate {
-                    path: path.to_string_lossy().into_owned(),
-                    source: TranscriptSource::Antigravity,
-                    mtime_ms,
-                    session_start_ms: None,
-                    score,
-                    reason,
-                    size_bytes: meta.len(),
-                },
-            );
+            let dir_mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(system_time_ms)
+                .unwrap_or(0);
+            dirs.push((entry.path(), dir_mtime));
         }
+    }
+    dirs.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut budget = MAX_SCAN_FILES;
+    for (dir, _) in dirs {
+        if budget == 0 {
+            break;
+        }
+        budget = budget.saturating_sub(1);
+        let path = dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_ms = meta.modified().ok().map(system_time_ms);
+        let (score, reason) = heuristic_score(
+            TranscriptSource::Antigravity,
+            mtime_ms,
+            start_ts_ms,
+            app_hint,
+            false,
+        );
+        upsert_candidate(
+            map,
+            TranscriptCandidate {
+                path: path.to_string_lossy().into_owned(),
+                source: TranscriptSource::Antigravity,
+                mtime_ms,
+                session_start_ms: None,
+                score,
+                reason,
+                size_bytes: meta.len(),
+            },
+        );
     }
 }
 
@@ -657,14 +667,31 @@ pub(crate) fn parse_agy_result_diff_stats(content: &str) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn parse_agy_result_path(content: &str) -> Option<String> {
-    let start = content.find(" in ")? + 4;
-    let rest = &content[start..];
+    let first_line = content.lines().next()?.trim();
+    const KNOWN_PREFIXES: &[&str] = &[
+        "Made ",
+        "Applied ",
+        "Created ",
+        "Updated ",
+        "Wrote ",
+        "Edited ",
+        "Showing ",
+        "Deleted ",
+    ];
+    if !KNOWN_PREFIXES
+        .iter()
+        .any(|prefix| first_line.starts_with(prefix))
+    {
+        return None;
+    }
+    let start = first_line.find(" in ")? + 4;
+    let rest = &first_line[start..];
     let end = rest
         .find(" starting at line")
         .or_else(|| rest.find(" (+"))
         .unwrap_or(rest.len());
-    let path = rest[..end].trim();
-    (!path.is_empty()).then(|| path.to_owned())
+    let path = rest[..end].trim().trim_end_matches('.');
+    (!path.is_empty() && path.len() <= 512 && !path.contains('\n')).then(|| path.to_owned())
 }
 
 pub(crate) fn parse_agy_command_exit_failed(content: &str) -> bool {
@@ -672,11 +699,14 @@ pub(crate) fn parse_agy_command_exit_failed(content: &str) -> bool {
     let Some(idx) = content.find(PREFIX) else {
         return false;
     };
-    let digits: String = content[idx + PREFIX.len()..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse::<i32>().is_ok_and(|code| code != 0)
+    let rest = content[idx + PREFIX.len()..].trim_start();
+    let mut chars = rest.chars().peekable();
+    let mut num = String::new();
+    if matches!(chars.peek(), Some('-')) {
+        num.push(chars.next().unwrap());
+    }
+    num.extend(chars.take_while(char::is_ascii_digit));
+    num.parse::<i32>().is_ok_and(|code| code != 0)
 }
 
 pub(crate) fn strip_agy_read_header(content: &str) -> String {
@@ -758,6 +788,10 @@ pub(crate) fn parse_agy_record(
                 });
             }
             if let Some(calls) = value.get("tool_calls").and_then(Value::as_array) {
+                let call_status = match status_str {
+                    "ERROR" | "INVALID" => ToolStatus::Error,
+                    _ => ToolStatus::Running,
+                };
                 for (idx, tc) in calls.iter().enumerate() {
                     let raw_name = tc.get("name").and_then(Value::as_str).unwrap_or("Tool");
                     let args = decode_agy_args(tc.get("args").unwrap_or(&Value::Null));
@@ -774,7 +808,7 @@ pub(crate) fn parse_agy_record(
                             summary: meta.summary,
                             input_preview: meta.input_preview,
                             output_preview: None,
-                            status: tool_status.clone(),
+                            status: call_status.clone(),
                             diff_stats: meta.diff_stats,
                             file_path: meta.file_path,
                             diff: meta.diff,
@@ -805,10 +839,11 @@ pub(crate) fn parse_agy_record(
                 .get("exit_code")
                 .and_then(Value::as_i64)
                 .is_some_and(|code| code != 0);
-            let content_failed = cleaned_raw.starts_with("Encountered error")
-                || cleaned_raw.starts_with("Error:")
-                || cleaned_raw.contains("no edits were applied")
-                || parse_agy_command_exit_failed(cleaned_raw);
+            let content_failed = meta.name != "Read"
+                && (cleaned_raw.starts_with("Encountered error")
+                    || cleaned_raw.starts_with("Error:")
+                    || cleaned_raw.contains("no edits were applied")
+                    || parse_agy_command_exit_failed(cleaned_raw));
             let status = if exit_failed || content_failed {
                 ToolStatus::Error
             } else {
@@ -832,9 +867,16 @@ pub(crate) fn parse_agy_record(
         "ERROR_MESSAGE" => {
             let err = value
                 .get("error")
-                .or_else(|| value.get("content"))
                 .and_then(Value::as_str)
                 .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    value
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("");
             if err.is_empty() {
                 return Vec::new();
@@ -1004,7 +1046,7 @@ mod tests {
             matches!(&res.items[3].kind, ChatItemKind::ToolCall { name, .. } if name == "Plan")
         );
         assert!(
-            matches!(&res.items[4].kind, ChatItemKind::ToolCall { name, summary, status: ToolStatus::Done, .. } if name == "Bash" && summary == "Run tests")
+            matches!(&res.items[4].kind, ChatItemKind::ToolCall { name, summary, status: ToolStatus::Running, .. } if name == "Bash" && summary == "Run tests")
         );
         // GENERIC tool outputs attach to the matching tool call IDs with timestamps stripped; orphan is dropped.
         assert_eq!(res.items[5].id, res.items[3].id);
@@ -1307,5 +1349,71 @@ mod tests {
         assert!(
             matches!(&second.items[0].kind, ChatItemKind::ToolCall { output_preview: Some(out), .. } if out == "fn b() {}")
         );
+    }
+
+    #[test]
+    fn agy_result_path_and_read_error_heuristics_avoid_false_positives() {
+        assert_eq!(
+            parse_agy_result_path(
+                "Made 1 replacement in D:\\repo\\src\\lib.rs starting at line 4 (+2/-1 lines)."
+            )
+            .as_deref(),
+            Some("D:\\repo\\src\\lib.rs")
+        );
+        assert_eq!(
+            parse_agy_result_path("Compiling neo-yard in D:\\repo\nFinished dev profile"),
+            None
+        );
+        assert!(parse_agy_command_exit_failed("Command exited with code -1."));
+        assert!(!parse_agy_command_exit_failed("Command exited with code 0."));
+
+        // Reading a file whose first line starts with `Error:` must stay Done, not Error.
+        let tmp = TempDir::new("agy-read-err");
+        let enc = |s: &str| serde_json::to_string(s).unwrap();
+        let lines = [
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": enc("notes.txt")}}],
+            })
+            .to_string(),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Error: example text inside file"
+            })
+            .to_string(),
+            json!({
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "ERROR_MESSAGE",
+                "error": null,
+                "content": "fallback message"
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let path = tmp.write(
+            ".gemini/antigravity-cli/brain/abc/.system_generated/logs/transcript.jsonl",
+            &lines,
+        );
+        let res = tail(&path, None, 100);
+        assert!(matches!(
+            &res.items[1].kind,
+            ChatItemKind::ToolCall {
+                name,
+                status: ToolStatus::Done,
+                ..
+            } if name == "Read"
+        ));
+        assert!(matches!(
+            &res.items[2].kind,
+            ChatItemKind::SystemNote { text } if text == "fallback message"
+        ));
     }
 }

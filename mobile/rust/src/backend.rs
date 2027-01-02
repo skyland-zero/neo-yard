@@ -38,7 +38,16 @@ impl MobileAgentBackend {
                 connection_id: Some(ssh.instance_id()),
             }),
             Err(err) => {
+                let status = channel.exit_status();
+                let stderr = channel.stderr_text();
+                let detail = stderr.trim();
                 channel.close();
+                if status == Some(127) || detail.contains("yard-agent not found") {
+                    return Err(
+                        "yard-agent not found on remote host (checked PATH and ~/.local/share/neo-yard/yard-agent)"
+                            .to_owned(),
+                    );
+                }
                 Err(err)
             }
         }

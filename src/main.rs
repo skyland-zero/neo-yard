@@ -13,7 +13,7 @@ use nsh_platform_windows as platform;
 fn main() -> impl std::process::Termination {
     env_logger::init();
     let show_fps = std::env::args().any(|a| a == "--fps");
-    platform::run_app(
+    let result = platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<neo_yard::App>()),
         platform::AppOptions {
             title: "Yard".to_owned(),
@@ -23,7 +23,9 @@ fn main() -> impl std::process::Termination {
             fps: show_fps,
             ..Default::default()
         },
-    )
+    );
+    neo_yard::shutdown_background_services();
+    result
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

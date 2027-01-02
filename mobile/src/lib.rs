@@ -126,9 +126,9 @@ fn peer_pane(
 
 fn phone_layout(state: &AppState, anim: Anim) -> View {
     let inbox_pane = peer_pane(state, anim, 0, MobileTab::Inbox, inbox(state, anim, false));
-    let code_pane = peer_pane(state, anim, 1, MobileTab::Code, code_diff(state, anim));
+    let code_pane = peer_pane(state, anim, 1, MobileTab::Code, code_diff(state, anim, false));
     let machines_pane =
-        peer_pane(state, anim, 2, MobileTab::Machines, machines(state));
+        peer_pane(state, anim, 2, MobileTab::Machines, machines(state, false));
 
     let st_tabbar_pe = state.clone();
     let st_tabbar_z = state.clone();

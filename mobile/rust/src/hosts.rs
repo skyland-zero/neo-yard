@@ -69,9 +69,10 @@ fn parse_host_port(input: &str) -> Result<(String, u16), String> {
         if host.is_empty() {
             return Err("IPv6 host must not be empty".to_owned());
         }
-        if host.parse::<Ipv6Addr>().is_err() {
-            return Err(format!("invalid IPv6 address `{host}`"));
-        }
+        let canonical = host
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("invalid IPv6 address `{host}`"))?
+            .to_string();
         let port = if after.is_empty() {
             DEFAULT_SSH_PORT
         } else if let Some(port_str) = after.strip_prefix(':') {
@@ -81,7 +82,7 @@ fn parse_host_port(input: &str) -> Result<(String, u16), String> {
                 "unexpected characters `{after}` after IPv6 address; expected `:port`"
             ));
         };
-        return Ok((host.to_owned(), port));
+        return Ok((canonical, port));
     }
 
     if input.contains('[') || input.contains(']') {
@@ -90,8 +91,8 @@ fn parse_host_port(input: &str) -> Result<(String, u16), String> {
 
     let colon_count = input.matches(':').count();
     if colon_count > 1 {
-        if input.parse::<Ipv6Addr>().is_ok() {
-            return Ok((input.to_owned(), DEFAULT_SSH_PORT));
+        if let Ok(addr) = input.parse::<Ipv6Addr>() {
+            return Ok((addr.to_string(), DEFAULT_SSH_PORT));
         }
         return Err(format!(
             "invalid SSH target `{input}`: IPv6 addresses with a port must use `[addr]:port`"
@@ -203,6 +204,19 @@ impl HostConfig {
     pub fn normalize(&mut self) -> Result<(), String> {
         self.id = self.id.trim().to_owned();
         self.host = self.host.trim().to_owned();
+        // Canonicalize IPv6 literals (strip optional brackets, compress
+        // zero-runs) so the same host always maps to one pool/TOFU key.
+        let bare = self
+            .host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&self.host)
+            .to_owned();
+        if let Ok(addr) = bare.parse::<Ipv6Addr>() {
+            self.host = addr.to_string();
+        } else if bare != self.host && !bare.is_empty() {
+            self.host = bare;
+        }
         self.name = self.name.trim().to_owned();
         self.user = self.user.trim().to_owned();
         self.fingerprint = self.fingerprint.trim().to_owned();

@@ -35,6 +35,12 @@ pub struct MobileEventSession {
     shared: Arc<Mutex<Shared>>,
 }
 
+impl Drop for MobileEventSession {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 impl MobileEventSession {
     pub fn attach(client: Arc<MobileHcClient>) -> Result<Arc<Self>, String> {
         let (channel, snapshot, stream) = client.events()?;

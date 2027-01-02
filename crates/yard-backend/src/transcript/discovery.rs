@@ -30,19 +30,65 @@ pub(crate) fn upsert_candidate(
 }
 
 pub(crate) fn normalize_hint(hint: &str) -> String {
-    let lower = hint.trim().to_ascii_lowercase();
+    let trimmed = hint.trim();
+    // Extract the executable path/token (handling quoted paths and Windows
+    // paths containing spaces like `C:\Program Files\PowerShell\7\pwsh.exe`),
+    // then strip directory prefixes and Windows executable extensions.
+    let exe_tok = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        let bytes = trimmed.as_bytes();
+        let is_win_path = (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\");
+        if is_win_path {
+            let lower_all = trimmed.to_ascii_lowercase();
+            let ext_end = [".exe", ".cmd", ".bat"].iter().find_map(|ext| {
+                let mut search_from = 0;
+                while let Some(pos) = lower_all[search_from..].find(ext) {
+                    let end = search_from + pos + ext.len();
+                    if end == trimmed.len()
+                        || trimmed.as_bytes()[end].is_ascii_whitespace()
+                    {
+                        return Some(end);
+                    }
+                    search_from = end;
+                }
+                None
+            });
+            match ext_end {
+                Some(end) => &trimmed[..end],
+                None => trimmed,
+            }
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        }
+    };
+    let base = exe_tok
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe_tok)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    let lower = trimmed.to_ascii_lowercase();
     if lower.contains("codex") {
         "codex".to_owned()
     } else if lower.contains("claude") {
         "claude".to_owned()
     } else if lower.contains("opencode") {
         "opencode".to_owned()
-    } else if lower.contains("antigravity") || lower == "agy" || lower.contains("agy ") {
+    } else if lower.contains("antigravity") || stem == "agy" || lower.contains("agy ") {
         "antigravity".to_owned()
-    } else if lower == "pi" || lower.starts_with("pi ") || lower.contains("pi-coding") {
+    } else if stem == "pi" || lower.starts_with("pi ") || lower.contains("pi-coding") {
         "pi".to_owned()
     } else {
-        lower
+        stem.to_owned()
     }
 }
 
@@ -98,17 +144,28 @@ pub(crate) fn heuristic_score(
     }
     if let Some(start) = start_ts_ms {
         if let Some(mtime) = mtime_ms {
-            let delta = mtime.abs_diff(start);
-            let (bonus, reason) = if delta <= 60_000 {
-                (45, format!("mtime within {}s of start", delta / 1000))
-            } else if delta <= 10 * 60_000 {
-                (35, format!("mtime within {}m of start", delta / 60_000))
-            } else if delta <= 60 * 60_000 {
-                (25, format!("mtime within {}m of start", delta / 60_000))
-            } else if delta <= 24 * 60 * 60_000 {
-                (12, format!("mtime within {}h of start", delta / 3_600_000))
+            let (bonus, reason) = if mtime >= start {
+                // Active session modified after terminal started: never score
+                // lower than a session that stopped before terminal start.
+                let elapsed = mtime - start;
+                if elapsed <= 60_000 {
+                    (45, format!("mtime within {}s of start", elapsed / 1000))
+                } else if elapsed <= 60 * 60_000 {
+                    (40, format!("active {}m after start", elapsed / 60_000))
+                } else if elapsed <= 24 * 60 * 60_000 {
+                    (35, format!("active {}h after start", elapsed / 3_600_000))
+                } else {
+                    (25, "active after start".to_owned())
+                }
             } else {
-                (0, "mtime far from start".to_owned())
+                let before = start - mtime;
+                if before <= 10_000 {
+                    (30, format!("mtime {}s before start", before / 1000))
+                } else if before <= 60_000 {
+                    (15, format!("mtime {}s before start", before / 1000))
+                } else {
+                    (0, "mtime predates terminal start".to_owned())
+                }
             };
             score += bonus;
             reasons.push(reason);
@@ -134,19 +191,27 @@ pub(crate) fn heuristic_score(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn scan_proc_candidates(pid: u32, map: &mut HashMap<String, TranscriptCandidate>) {
+    // BFS up to 64 descendant processes so `shell -> wrapper -> agent` trees
+    // are discovered just like OpenCode's process-tree walk.
     let mut pids = vec![pid];
-    let task_dir = PathBuf::from(format!("/proc/{pid}/task"));
-    if let Ok(tasks) = fs::read_dir(task_dir) {
-        for task in tasks.flatten() {
-            let children_file = task.path().join("children");
-            let Ok(text) = fs::read_to_string(children_file) else {
-                continue;
-            };
-            for token in text.split_whitespace() {
-                if let Ok(child) = token.parse::<u32>()
-                    && !pids.contains(&child)
-                {
-                    pids.push(child);
+    let mut cursor = 0usize;
+    while cursor < pids.len() && pids.len() < 64 {
+        let cur_pid = pids[cursor];
+        cursor += 1;
+        let task_dir = PathBuf::from(format!("/proc/{cur_pid}/task"));
+        if let Ok(tasks) = fs::read_dir(task_dir) {
+            for task in tasks.flatten() {
+                let children_file = task.path().join("children");
+                let Ok(text) = fs::read_to_string(children_file) else {
+                    continue;
+                };
+                for token in text.split_whitespace() {
+                    if let Ok(child) = token.parse::<u32>()
+                        && !pids.contains(&child)
+                        && pids.len() < 64
+                    {
+                        pids.push(child);
+                    }
                 }
             }
         }
@@ -161,10 +226,10 @@ pub(crate) fn scan_proc_candidates(pid: u32, map: &mut HashMap<String, Transcrip
             let Ok(target) = fs::read_link(entry.path()) else {
                 continue;
             };
-            if !is_jsonl_file(&target) {
+            if target.to_string_lossy().ends_with(" (deleted)") {
                 continue;
             }
-            if target.to_string_lossy().ends_with(" (deleted)") {
+            if !is_jsonl_file(&target) {
                 continue;
             }
             let Ok(meta) = fs::metadata(&target) else {
@@ -176,6 +241,11 @@ pub(crate) fn scan_proc_candidates(pid: u32, map: &mut HashMap<String, Transcrip
             let mut source = source_from_path(&target);
             if source == TranscriptSource::Unknown {
                 source = sniff_source_file(&target);
+            }
+            // Never let an unrelated open `.jsonl` log/fixture file hijack
+            // discovery with a 1000-point score.
+            if source == TranscriptSource::Unknown {
+                continue;
             }
             let mtime_ms = meta.modified().ok().map(system_time_ms);
             let (score, reason) = if index == 0 {
@@ -216,21 +286,21 @@ pub(crate) fn transcript_session_start_ms(path: &Path, source: TranscriptSource)
     }
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(START_SCAN_BYTES));
-    let mut line = String::new();
+    let mut buf = Vec::new();
     let mut checked = 0usize;
     while checked < MAX_START_LINES {
-        line.clear();
-        match reader.read_line(&mut line) {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
         }
-        let trimmed = line.trim();
+        let trimmed = trim_ascii(&buf);
         if trimmed.is_empty() {
             continue;
         }
         checked += 1;
-        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Ok(value) = serde_json::from_slice::<Value>(trimmed) {
             let ts = value
                 .get("timestamp")
                 .or_else(|| value.get("created_at"))
@@ -298,13 +368,14 @@ pub(crate) fn sniff_source_file(path: &Path) -> TranscriptSource {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn match_candidates_from(
+fn match_candidates_from_inner(
     claude_projects: Option<&Path>,
     codex_sessions: Option<&Path>,
     cwd: &str,
     app_hint: Option<&str>,
     pid_hint: Option<u32>,
     start_ts_ms: Option<u64>,
+    fill_starts: bool,
 ) -> Vec<TranscriptCandidate> {
     let mut map: CandidateMap = HashMap::new();
 
@@ -341,8 +412,30 @@ pub(crate) fn match_candidates_from(
             .then_with(|| a.path.cmp(&b.path))
     });
     out.truncate(100);
-    fill_candidate_session_starts(&mut out);
+    if fill_starts {
+        fill_candidate_session_starts(&mut out);
+    }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn match_candidates_from(
+    claude_projects: Option<&Path>,
+    codex_sessions: Option<&Path>,
+    cwd: &str,
+    app_hint: Option<&str>,
+    pid_hint: Option<u32>,
+    start_ts_ms: Option<u64>,
+) -> Vec<TranscriptCandidate> {
+    match_candidates_from_inner(
+        claude_projects,
+        codex_sessions,
+        cwd,
+        app_hint,
+        pid_hint,
+        start_ts_ms,
+        true,
+    )
 }
 
 /// Discover read-only transcript candidates for a terminal/agent session.
@@ -404,7 +497,7 @@ pub fn match_candidates(
         .filter(|p| p.is_dir())
         .collect();
 
-    let mut out = match_candidates_from(
+    let mut out = match_candidates_from_inner(
         if want_claude {
             claude_projects.as_deref()
         } else {
@@ -419,6 +512,7 @@ pub fn match_candidates(
         app_hint,
         pid_hint,
         start_ts_ms,
+        false,
     );
     let mut extra: CandidateMap = HashMap::new();
     for item in out {
@@ -527,13 +621,46 @@ mod tests {
 
     #[test]
     fn match_candidates_skips_known_shell_hints() {
-        for hint in ["bash", "zsh", "fish", "pwsh", "powershell", "cmd"] {
+        for hint in [
+            "bash",
+            "zsh",
+            "fish",
+            "pwsh",
+            "powershell",
+            "cmd",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "/bin/zsh",
+        ] {
             let candidates = match_candidates("/home/u/repo", Some(hint), None, None);
             assert!(
                 candidates.is_empty(),
                 "shell hint {hint} must not scan transcript dirs"
             );
         }
+    }
+
+    #[test]
+    fn heuristic_score_prefers_long_running_active_session_over_pre_start_session() {
+        let start = 1_800_000_000_000u64;
+        // Session active 2 hours after terminal start must beat a session that stopped 5s before start.
+        let (active_score, _) = heuristic_score(
+            TranscriptSource::Claude,
+            Some(start + 2 * 60 * 60 * 1000),
+            Some(start),
+            Some(r"C:\Users\me\AppData\Roaming\npm\claude.cmd"),
+            true,
+        );
+        let (ended_score, _) = heuristic_score(
+            TranscriptSource::Claude,
+            Some(start - 5_000),
+            Some(start),
+            Some("claude"),
+            true,
+        );
+        assert!(
+            active_score > ended_score,
+            "active={active_score} should beat ended={ended_score}"
+        );
     }
 
     #[test]

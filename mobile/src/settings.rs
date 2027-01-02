@@ -8,13 +8,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AgentAnim, ComposeSendMode, MotionMode, SessionDisplayMode, ThemePref,
+    AgentAnim, BgStyle, ComposeSendMode, InterfaceStyle, MotionMode, SessionDisplayMode, ThemePref,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MobileSettings {
     pub theme_pref: ThemePref,
+    pub interface_style: InterfaceStyle,
+    pub bg_style: BgStyle,
+    pub glass_blur_px: f32,
+    pub glass_opacity: f32,
     pub motion_mode: MotionMode,
     pub agent_anim: AgentAnim,
     pub compose_send_mode: ComposeSendMode,
@@ -27,6 +31,10 @@ impl Default for MobileSettings {
     fn default() -> Self {
         Self {
             theme_pref: ThemePref::Light,
+            interface_style: InterfaceStyle::Glass,
+            bg_style: BgStyle::Native,
+            glass_blur_px: 26.0,
+            glass_opacity: 68.0,
             motion_mode: MotionMode::Fluid,
             agent_anim: AgentAnim::Arc,
             compose_send_mode: ComposeSendMode::Steer,
@@ -85,6 +93,10 @@ mod tests {
     fn settings_roundtrip_and_defaults_for_legacy_json() {
         let legacy: MobileSettings = serde_json::from_str(r#"{"themePref":"dark"}"#).unwrap();
         assert_eq!(legacy.theme_pref, ThemePref::Dark);
+        assert_eq!(legacy.interface_style, InterfaceStyle::Glass);
+        assert_eq!(legacy.bg_style, BgStyle::Native);
+        assert_eq!(legacy.glass_blur_px, 26.0);
+        assert_eq!(legacy.glass_opacity, 68.0);
         assert_eq!(legacy.motion_mode, MotionMode::Fluid);
         assert_eq!(legacy.agent_anim, AgentAnim::Arc);
         assert_eq!(legacy.compose_send_mode, ComposeSendMode::Steer);
@@ -99,6 +111,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = MobileSettings::default();
         s.theme_pref = ThemePref::Dark;
+        s.interface_style = InterfaceStyle::Classic;
+        s.bg_style = BgStyle::Aurora;
+        s.glass_blur_px = 18.0;
+        s.glass_opacity = 55.0;
         s.motion_mode = MotionMode::Snappy;
         s.agent_anim = AgentAnim::Dots;
         s.compose_send_mode = ComposeSendMode::Queue;
@@ -108,6 +124,10 @@ mod tests {
         save(&dir, &s).expect("save settings");
         let loaded = load(&dir);
         assert_eq!(loaded.theme_pref, ThemePref::Dark);
+        assert_eq!(loaded.interface_style, InterfaceStyle::Classic);
+        assert_eq!(loaded.bg_style, BgStyle::Aurora);
+        assert_eq!(loaded.glass_blur_px, 18.0);
+        assert_eq!(loaded.glass_opacity, 55.0);
         assert_eq!(loaded.motion_mode, MotionMode::Snappy);
         assert_eq!(loaded.agent_anim, AgentAnim::Dots);
         assert_eq!(loaded.compose_send_mode, ComposeSendMode::Queue);

@@ -240,7 +240,37 @@ pub fn remote_check_ps_args(commands: &[String]) -> Vec<String> {
     let script = format!(
         "{PS_REFRESH_PATH}[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); foreach($c in @({list})){{ if(Get-Command $c -ErrorAction SilentlyContinue){{ \"herdr-has:$c\" }} }}; \"herdr-check-complete\""
     );
-    vec!["-NoLogo".into(), "-Command".into(), script]
+    // Never load the user's `$PROFILE` and never wait for interactive input:
+    // a chatty profile can pollute the probe output and slow/hang every probe.
+    vec![
+        "-NoLogo".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        script,
+    ]
+}
+
+/// Wrap a command for a remote Windows terminal so exiting the program drops
+/// into an interactive PowerShell instead of closing the terminal (the
+/// PowerShell equivalent of [`remote_launch_posix_argv`]).
+pub fn remote_launch_windows_argv(command: &[String]) -> Vec<String> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+    let quoted = command
+        .iter()
+        .map(|arg| powershell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    vec![
+        "powershell.exe".into(),
+        "-NoLogo".into(),
+        "-NoProfile".into(),
+        "-NoExit".into(),
+        "-Command".into(),
+        format!("& {quoted}"),
+    ]
 }
 
 /// Wrap a command so exiting the program drops into an interactive login shell
@@ -388,14 +418,21 @@ mod tests {
         assert!(argv[2].contains("herdr-check-complete"));
 
         let ps = remote_check_ps_args(&["claude".into(), "O’Brien".into()]);
-        assert_eq!(&ps[..2], ["-NoLogo", "-Command"]);
-        assert!(ps[2].contains("Get-Command"));
-        assert!(ps[2].contains("@('claude','O’’Brien')"));
-        assert!(ps[2].contains("herdr-check-complete"));
+        assert_eq!(&ps[..4], ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+        assert!(ps[4].contains("Get-Command"));
+        assert!(ps[4].contains("@('claude','O’’Brien')"));
+        assert!(ps[4].contains("herdr-check-complete"));
         // A stale inherited PATH (e.g. from a long-running explorer.exe) must
         // not hide newly installed CLIs: refresh it from the registry first.
-        assert!(ps[2].starts_with(PS_REFRESH_PATH));
-        assert!(ps[2].contains("GetEnvironmentVariable('Path',$_)"));
+        assert!(ps[4].starts_with(PS_REFRESH_PATH));
+        assert!(ps[4].contains("GetEnvironmentVariable('Path',$_)"));
+    }
+
+    #[test]
+    fn remote_launch_windows_argv_uses_powershell_no_exit() {
+        let argv = remote_launch_windows_argv(&["claude".into(), "fix it".into()]);
+        assert_eq!(&argv[..5], ["powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-Command"]);
+        assert_eq!(argv[5], "& 'claude' 'fix it'");
     }
 
     #[test]
