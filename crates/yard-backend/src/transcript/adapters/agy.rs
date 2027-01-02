@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use yard_core::{ChatItemKind, ToolStatus, TranscriptCandidate, TranscriptSource};
+use yard_core::{ChatItemKind, ContextUsage, ToolStatus, TranscriptCandidate, TranscriptSource};
 
 use super::super::discovery::*;
 use super::super::shared::*;
@@ -38,6 +38,9 @@ impl JsonlAdapter for AgyAdapter {
         ctx: &mut RecordCtx<'_>,
         state: &mut Self::State,
     ) -> Vec<ItemDraft> {
+        if let Some(usage) = extract_agy_usage(value, ctx.ts_ms) {
+            record_usage(ctx.common, usage);
+        }
         parse_agy_record(value, state, ctx.seed, ctx.ts_ms)
     }
 
@@ -716,6 +719,34 @@ pub(crate) fn strip_agy_read_header(content: &str) -> String {
         return rest.trim_start_matches(['\r', '\n']).to_owned();
     }
     content.to_owned()
+}
+
+/// Extract context window usage from an Antigravity `PLANNER_RESPONSE` record.
+/// Uses the documented `input_tokens` + `cache_read_tokens` + `output_tokens`
+/// fields already written to `transcript.jsonl` (matching the Claude adapter).
+pub(crate) fn extract_agy_usage(value: &Value, ts_ms: Option<u64>) -> Option<ContextUsage> {
+    if value.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+        return None;
+    }
+    let used_tokens = json_u64(value, "input_tokens")
+        .saturating_add(json_u64(value, "cache_read_tokens"))
+        .saturating_add(json_u64(value, "output_tokens"));
+    if used_tokens == 0 {
+        return None;
+    }
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let window_tokens = infer_context_window(model.as_deref());
+    Some(ContextUsage {
+        used_tokens,
+        window_tokens,
+        model,
+        ts_ms,
+    })
 }
 
 pub(crate) fn parse_agy_record(
@@ -1415,5 +1446,76 @@ mod tests {
             &res.items[2].kind,
             ChatItemKind::SystemNote { text } if text == "fallback message"
         ));
+    }
+
+    #[test]
+    fn agy_plan_response_extracts_context_usage_and_preserves_across_records() {
+        let tmp = TempDir::new("agy-usage");
+        let lines = [
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 5412,
+                "cache_read_tokens": 358063,
+                "output_tokens": 700,
+                "created_at": "2027-01-02T15:56:25Z",
+                "content": "ok"
+            })
+            .to_string(),
+            // Zero/missing tokens and non-planner records must not erase latest_usage.
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "empty usage"
+            })
+            .to_string(),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "tool output"
+            })
+            .to_string(),
+            json!({
+                "step_index": 4,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>next</USER_REQUEST>"
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let path = tmp.write(
+            ".gemini/antigravity-cli/brain/usage/.system_generated/logs/transcript.jsonl",
+            &lines,
+        );
+        let res = tail(&path, None, 100);
+        let usage = res.context_usage.expect("agy context usage");
+        assert_eq!(usage.used_tokens, 364_175);
+        assert_eq!(usage.window_tokens, None);
+        assert_eq!(usage.model.as_deref(), Some("gemini-helium-xhigh"));
+
+        let claude_usage = extract_agy_usage(
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 20_000,
+                "output_tokens": 500
+            }),
+            Some(42),
+        )
+        .expect("claude-on-agy usage");
+        assert_eq!(claude_usage.used_tokens, 30_500);
+        assert_eq!(claude_usage.window_tokens, Some(200_000));
+        assert_eq!(claude_usage.ts_ms, Some(42));
     }
 }
