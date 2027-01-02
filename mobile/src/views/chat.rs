@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_core::{LayoutAnimation, LayoutTransition};
 
 use crate::models::{
-    AgentStatus, ChatItem, MobileTab, PanelMode, SessionDisplayMode, ToolStatus,
+    AgentStatus, ChatItem, MobileTab, PanelMode, SessionDisplayMode, ToolStatus, TranscriptStatus,
 };
 use crate::state::AppState;
 use crate::theme::{
@@ -13,8 +13,10 @@ use crate::theme::{
     spring_for, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
-use crate::ui::status_indicator::{working_card_glow, working_shimmer_line};
-use crate::ui::{CardRim, box_shadow, content_card};
+use crate::ui::status_indicator::{
+    INDICATOR_FPS, PULSE_EASE, PULSE_MS, working_card_glow, working_shimmer_line,
+};
+use crate::ui::{CardRim, PillTone, action_pill, box_shadow, content_card};
 
 /// Continuous chat indicators only animate while the Chat pane is actually
 /// visible (phone Agent tab or tablet split).
@@ -148,21 +150,12 @@ fn wrap_enter(state: &AppState, en: View, animate: bool) -> View {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolGroupKind {
-    Thought,
     Read,
     Search,
     Bash,
     Other,
     EditWrite,
 }
-
-const BALANCED_BUCKET_ORDER: [ToolGroupKind; 5] = [
-    ToolGroupKind::Thought,
-    ToolGroupKind::Read,
-    ToolGroupKind::Search,
-    ToolGroupKind::Bash,
-    ToolGroupKind::Other,
-];
 
 fn tool_group_kind(name: &str) -> ToolGroupKind {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -180,31 +173,8 @@ fn tool_group_kind(name: &str) -> ToolGroupKind {
     }
 }
 
-fn group_label(kind: ToolGroupKind) -> &'static str {
-    match kind {
-        ToolGroupKind::Thought => "思考",
-        ToolGroupKind::Read => "读取",
-        ToolGroupKind::Search => "搜索",
-        ToolGroupKind::Bash => "命令",
-        ToolGroupKind::Other => "其他",
-        ToolGroupKind::EditWrite => "修改",
-    }
-}
-
-fn group_key_tag(kind: ToolGroupKind) -> &'static str {
-    match kind {
-        ToolGroupKind::Thought => "thought",
-        ToolGroupKind::Read => "read",
-        ToolGroupKind::Search => "search",
-        ToolGroupKind::Bash => "bash",
-        ToolGroupKind::Other => "other",
-        ToolGroupKind::EditWrite => "edit",
-    }
-}
-
 fn group_icon(kind: ToolGroupKind) -> IconName {
     match kind {
-        ToolGroupKind::Thought => IconName::Sparkles,
         ToolGroupKind::Read => IconName::Code,
         ToolGroupKind::Search => IconName::Search,
         ToolGroupKind::Bash => IconName::Terminal,
@@ -217,10 +187,6 @@ fn split_path_parts(raw: &str) -> Vec<&str> {
     raw.split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .collect()
-}
-
-fn normalize_path_key(raw: &str) -> String {
-    split_path_parts(raw).join("/")
 }
 
 fn extract_tool_raw_path(name: &str, file_id: Option<&str>, summary: &str) -> Option<String> {
@@ -392,63 +358,6 @@ fn resolve_item_display_labels(kind: ToolGroupKind, items: &[ChatItem]) -> Vec<S
     out
 }
 
-fn format_typed_group_summary(kind: ToolGroupKind, items: &[ChatItem]) -> String {
-    if kind == ToolGroupKind::Thought {
-        if items.len() == 1 {
-            if let ChatItem::Thought { duration, .. } = &items[0] {
-                let dur = duration.trim();
-                if !dur.is_empty() && dur != "—" {
-                    return format!("思考 · {dur}");
-                }
-            }
-            return "思考".to_owned();
-        }
-        return format!("思考 {} 次", items.len());
-    }
-    let labels = resolve_item_display_labels(kind, items);
-    let mut dedup: Vec<(String, usize)> = Vec::new();
-    for raw in labels {
-        let lbl = if raw.is_empty() {
-            group_label(kind).to_owned()
-        } else {
-            raw
-        };
-        if let Some((_, count)) = dedup.iter_mut().find(|(existing, _)| *existing == lbl) {
-            *count += 1;
-        } else {
-            dedup.push((lbl, 1));
-        }
-    }
-    let max_inline = 3usize;
-    let max_part_chars = if dedup.len() > 1 { 24 } else { 44 };
-    let mut parts: Vec<String> = dedup
-        .iter()
-        .take(max_inline)
-        .map(|(lbl, count)| {
-            let short = truncate_chars(lbl, max_part_chars);
-            if *count > 1 {
-                format!("{short} ×{count}")
-            } else {
-                short
-            }
-        })
-        .collect();
-    if dedup.len() > max_inline {
-        let unit = if kind == ToolGroupKind::Read {
-            "个"
-        } else {
-            "项"
-        };
-        parts.push(format!("等 {} {unit}", dedup.len()));
-    }
-    let joined = parts.join(", ");
-    if items.len() == 1 {
-        format!("{} · {joined}", group_label(kind))
-    } else {
-        format!("{} {} · {joined}", group_label(kind), items.len())
-    }
-}
-
 fn format_minimal_summary(items: &[ChatItem]) -> String {
     let mut read = 0usize;
     let mut search = 0usize;
@@ -508,109 +417,265 @@ fn format_minimal_summary(items: &[ChatItem]) -> String {
     summary
 }
 
-fn is_error_system_note(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    text.contains("失败") || text.contains("错误") || lower.contains("error")
+/// Empty assistant messages (tool-call-only messages in some transcripts)
+/// render nothing and act as transparent bridges: they neither break a
+/// consecutive `read` run nor separate two agy tool rows.
+fn is_transparent_chat_item(item: &ChatItem) -> bool {
+    match item {
+        ChatItem::Assistant { text, .. } => text.trim().is_empty(),
+        _ => false,
+    }
 }
 
-fn edit_merge_key(item: &ChatItem) -> Option<String> {
+/// A read that can join the agy merged-read run: any non-error read
+/// (including Running) is mergeable from its first frame, so completing it
+/// never folds a standalone row into a group.
+fn is_mergeable_read(item: &ChatItem) -> bool {
+    matches!(
+        item,
+        ChatItem::Tool { name, status, .. }
+            if tool_group_kind(name) == ToolGroupKind::Read && *status != ToolStatus::Error
+    )
+}
+
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "write" | "write_file" | "write_to_file"
+    )
+}
+
+/// Collapse a shell command to one line, like agy's `compactCommand`.
+fn compact_agy_command(raw: &str) -> String {
+    let mut text = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    // Strip noisy leading `cd dir &&` / `chdir dir;` prefixes (best effort).
+    for _ in 0..4 {
+        let lower = text.to_ascii_lowercase();
+        let rest = if lower.starts_with("cd ") || lower.starts_with("chdir ") {
+            text.find("&&")
+                .map(|i| text[i + 2..].trim())
+                .or_else(|| text.find(';').map(|i| text[i + 1..].trim()))
+        } else {
+            None
+        };
+        match rest {
+            Some(next) if !next.is_empty() && next != text => text = next.to_owned(),
+            _ => break,
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Last-line error summary in agy style (`exit 1 · reason` or the last error
+/// line). Used as the compact suffix on a failed collapsed row.
+fn compact_agy_error(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(last) = lines.last().copied() else {
+        return String::new();
+    };
+    let code = last
+        .strip_prefix("Command exited with code ")
+        .or_else(|| last.strip_prefix("Command exited with exit code "))
+        .or_else(|| last.strip_prefix("Process exited with code "))
+        .and_then(|rest| {
+            rest.trim_end_matches('.')
+                .split_whitespace()
+                .next()
+                .filter(|token| token.chars().all(|c| c.is_ascii_digit()))
+        });
+    let out = if let Some(code) = code {
+        let reason = lines
+            .get(lines.len().saturating_sub(2))
+            .copied()
+            .filter(|line| !line.eq_ignore_ascii_case(last));
+        match reason {
+            Some(reason) => format!("exit {code} · {reason}"),
+            None => format!("exit {code}"),
+        }
+    } else {
+        last.to_owned()
+    };
+    truncate_chars(out.trim(), 80)
+}
+
+fn agy_error_detail(item: &ChatItem) -> Option<String> {
     let ChatItem::Tool {
-        name,
+        status: ToolStatus::Error,
+        output,
         summary,
-        file_id,
-        status,
         ..
     } = item
     else {
         return None;
     };
-    if tool_group_kind(name) != ToolGroupKind::EditWrite || *status == ToolStatus::Error {
-        return None;
-    }
-    if let Some(raw) = extract_tool_raw_path(name, file_id.as_deref(), summary) {
-        Some(normalize_path_key(&raw))
-    } else {
-        let s = single_line_summary(summary);
-        (!s.is_empty()).then_some(s)
-    }
+    let raw = output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(summary.as_str());
+    let detail = compact_agy_error(raw);
+    (!detail.is_empty()).then_some(detail)
 }
 
-fn add_diff_stats(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    match (a, b) {
-        (Some((a1, d1)), Some((a2, d2))) => Some((a1.saturating_add(a2), d1.saturating_add(d2))),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
-fn push_or_merge_edit(out: &mut Vec<ChatRow>, item: ChatItem) {
-    let incoming_key = edit_merge_key(&item);
-    let incoming_diff = match &item {
-        ChatItem::Tool { diff_stats, .. } => *diff_stats,
-        _ => None,
-    };
-    if let (Some(new_key), Some(ChatRow::MergedEdit { count, item: prev, total_diff, .. })) =
-        (incoming_key.as_ref(), out.last_mut())
-    {
-        if edit_merge_key(prev).as_ref() == Some(new_key) {
-            *count += 1;
-            *total_diff = add_diff_stats(*total_diff, incoming_diff);
-            if let (
-                ChatItem::Tool {
-                    status: prev_status,
-                    output: prev_out,
-                    diff_stats: prev_diff,
-                    diff: prev_raw_diff,
-                    ..
-                },
-                ChatItem::Tool {
-                    status: new_status,
-                    output: new_out,
-                    diff: new_raw_diff,
-                    ..
-                },
-            ) = (prev, &item)
-            {
-                *prev_status = *new_status;
-                if new_out.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    *prev_out = new_out.clone();
+fn agy_tool_verb(name: &str, status: ToolStatus) -> &'static str {
+    match tool_group_kind(name) {
+        ToolGroupKind::Read => match status {
+            ToolStatus::Running => "正在读取",
+            ToolStatus::Error => "读取失败",
+            ToolStatus::Done => "已读取",
+        },
+        ToolGroupKind::Search => match status {
+            ToolStatus::Running => "正在搜索",
+            ToolStatus::Error => "搜索失败",
+            ToolStatus::Done => "已搜索",
+        },
+        ToolGroupKind::Bash => match status {
+            ToolStatus::Running => "正在运行",
+            ToolStatus::Error => "运行失败",
+            ToolStatus::Done => "已运行",
+        },
+        ToolGroupKind::EditWrite => {
+            if is_write_tool(name) {
+                match status {
+                    ToolStatus::Running => "正在创建",
+                    ToolStatus::Error => "创建失败",
+                    ToolStatus::Done => "已创建",
                 }
-                if let Some(nd) = new_raw_diff.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    *prev_raw_diff = Some(match prev_raw_diff.as_deref() {
-                        Some(pd) if !pd.trim().is_empty() && pd != nd => format!("{pd}\n{nd}"),
-                        _ => nd.to_owned(),
-                    });
+            } else {
+                match status {
+                    ToolStatus::Running => "正在编辑",
+                    ToolStatus::Error => "编辑失败",
+                    ToolStatus::Done => "已编辑",
                 }
-                *prev_diff = *total_diff;
             }
-            return;
+        }
+        ToolGroupKind::Other => match status {
+            ToolStatus::Running => "正在执行",
+            ToolStatus::Error => "执行失败",
+            ToolStatus::Done => "已执行",
+        },
+    }
+}
+
+fn agy_tool_target(name: &str, file_id: Option<&str>, summary: &str) -> String {
+    match tool_group_kind(name) {
+        ToolGroupKind::Read | ToolGroupKind::EditWrite => {
+            tool_display_target(name, file_id, summary)
+        }
+        ToolGroupKind::Bash => {
+            let compact = compact_agy_command(summary);
+            if compact.is_empty() {
+                "shell".to_owned()
+            } else {
+                compact
+            }
+        }
+        ToolGroupKind::Other => {
+            let line = single_line_summary(summary);
+            let trimmed_name = name.trim();
+            if line.is_empty() {
+                if trimmed_name.is_empty() {
+                    "工具".to_owned()
+                } else {
+                    trimmed_name.to_owned()
+                }
+            } else if !trimmed_name.is_empty()
+                && !trimmed_name.eq_ignore_ascii_case("Tool")
+                && !line.eq_ignore_ascii_case(trimmed_name)
+            {
+                format!("{trimmed_name} {line}")
+            } else {
+                line
+            }
+        }
+        _ => {
+            let line = single_line_summary(summary);
+            if line.is_empty() {
+                name.trim().to_owned()
+            } else {
+                line
+            }
         }
     }
-    let key = format!("edit:{}", item.id());
-    out.push(ChatRow::MergedEdit {
-        key,
-        count: 1,
-        item,
-        total_diff: incoming_diff,
+}
+
+/// agy-style merged read header parts: whether any read is still Running and
+/// the unique basename list (first three inline, `等 N 个文件` for the rest).
+fn agy_read_parts(items: &[ChatItem]) -> (bool, String) {
+    let running = items.iter().any(|item| {
+        matches!(
+            item,
+            ChatItem::Tool {
+                status: ToolStatus::Running,
+                ..
+            }
+        )
     });
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        if let ChatItem::Tool {
+            name,
+            summary,
+            file_id,
+            ..
+        } = item
+        {
+            let target = tool_display_target(name, file_id.as_deref(), summary);
+            if !target.is_empty() && !names.iter().any(|existing| existing == &target) {
+                names.push(target);
+            }
+        }
+    }
+    if names.is_empty() {
+        return (running, String::new());
+    }
+    let total = names.len();
+    let shown = names.into_iter().take(3).collect::<Vec<_>>().join(", ");
+    let target = if total > 3 {
+        format!("{shown} 等 {total} 个文件")
+    } else {
+        shown
+    };
+    (running, target)
+}
+
+fn format_agy_read_summary(items: &[ChatItem]) -> String {
+    let (running, target) = agy_read_parts(items);
+    let verb = if running { "正在读取" } else { "已读取" };
+    if target.is_empty() {
+        verb.to_owned()
+    } else {
+        format!("{verb} {target}")
+    }
+}
+
+fn is_error_system_note(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    text.contains("失败") || text.contains("错误") || lower.contains("error")
 }
 
 #[derive(Clone, PartialEq)]
 enum ChatRow {
     Item(ChatItem),
-    MergedEdit {
-        key: String,
-        count: usize,
-        item: ChatItem,
-        total_diff: Option<(u32, u32)>,
-    },
     MinimalGroup {
         key: String,
         items: Vec<ChatItem>,
     },
-    TypedGroup {
+    /// Consecutive mergeable `read` calls rendered as one agy-style timeline
+    /// row (head key = first read item id). Membership only appends at the
+    /// tail as streaming progresses, so the row key/height stay stable from
+    /// Running to Done.
+    ReadGroup {
         key: String,
-        kind: ToolGroupKind,
         items: Vec<ChatItem>,
     },
 }
@@ -619,22 +684,28 @@ impl ChatRow {
     fn key(&self) -> String {
         match self {
             Self::Item(item) => item.id().to_owned(),
-            Self::MergedEdit { key, .. }
-            | Self::MinimalGroup { key, .. }
-            | Self::TypedGroup { key, .. } => key.clone(),
+            Self::MinimalGroup { key, .. } | Self::ReadGroup { key, .. } => key.clone(),
         }
     }
 
-    /// Underlying `ChatItem` ids represented by this row so a Running tool card
-    /// that completes and folds into a group does not replay a fresh entrance
-    /// bounce under a new group key.
+    /// Underlying `ChatItem` ids represented by this row so a streaming row
+    /// whose membership grows does not replay a fresh entrance bounce.
     fn member_ids(&self) -> Vec<String> {
         match self {
-            Self::Item(item) | Self::MergedEdit { item, .. } => vec![item.id().to_owned()],
-            Self::MinimalGroup { items, .. } | Self::TypedGroup { items, .. } => {
+            Self::Item(item) => vec![item.id().to_owned()],
+            Self::MinimalGroup { items, .. } | Self::ReadGroup { items, .. } => {
                 items.iter().map(|i| i.id().to_owned()).collect()
             }
         }
+    }
+
+    /// Tool timeline rows (`Tool` item or merged read run) are tightened
+    /// together in Balanced mode like agy's tool block.
+    fn is_agy_tool_row(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadGroup { .. } | Self::Item(ChatItem::Tool { .. })
+        )
     }
 }
 
@@ -647,31 +718,13 @@ fn flush_minimal_group(pending: &mut Vec<ChatItem>, out: &mut Vec<ChatRow>) {
     out.push(ChatRow::MinimalGroup { key, items });
 }
 
-fn flush_balanced_stage(stage: &mut Vec<ChatItem>, out: &mut Vec<ChatRow>) {
-    if stage.is_empty() {
+fn flush_read_group(run: &mut Vec<ChatItem>, out: &mut Vec<ChatRow>) {
+    if run.is_empty() {
         return;
     }
-    let drained = std::mem::take(stage);
-    for kind in BALANCED_BUCKET_ORDER {
-        let bucket: Vec<ChatItem> = drained
-            .iter()
-            .filter(|item| match item {
-                ChatItem::Thought { .. } => kind == ToolGroupKind::Thought,
-                ChatItem::Tool { name, .. } => tool_group_kind(name) == kind,
-                _ => false,
-            })
-            .cloned()
-            .collect();
-        if bucket.is_empty() {
-            continue;
-        }
-        let key = format!("{}:{}", group_key_tag(kind), bucket[0].id());
-        out.push(ChatRow::TypedGroup {
-            key,
-            kind,
-            items: bucket,
-        });
-    }
+    let key = format!("read:{}", run[0].id());
+    let items = std::mem::take(run);
+    out.push(ChatRow::ReadGroup { key, items });
 }
 
 fn build_chat_rows(items: Vec<ChatItem>, mode: SessionDisplayMode) -> Vec<ChatRow> {
@@ -708,30 +761,26 @@ fn build_chat_rows(items: Vec<ChatItem>, mode: SessionDisplayMode) -> Vec<ChatRo
         return out;
     }
 
-    // Balanced: group intermediate items by tool kind within each stage,
-    // using User / Assistant / Edit / Write / Error / Running as causal boundaries.
+    // Balanced follows pi-copilot-style's `agy` timeline:
+    // - every tool call stays its own stable row (Running -> Done/Error only
+    //   updates marker/verb in place, never folds into a group);
+    // - only consecutive mergeable `read` calls merge into one ReadGroup row,
+    //   starting from their first Running frame;
+    // - chronological order is preserved (no bucket reordering);
+    // - empty assistant messages are transparent bridges and render nothing.
+    let mut read_run: Vec<ChatItem> = Vec::new();
     for item in items {
-        match &item {
-            ChatItem::Thought { .. } => pending.push(item),
-            ChatItem::Tool { name, status, .. } => {
-                let kind = tool_group_kind(name);
-                if *status == ToolStatus::Error || *status == ToolStatus::Running {
-                    flush_balanced_stage(&mut pending, &mut out);
-                    out.push(ChatRow::Item(item));
-                } else if kind == ToolGroupKind::EditWrite {
-                    flush_balanced_stage(&mut pending, &mut out);
-                    push_or_merge_edit(&mut out, item);
-                } else {
-                    pending.push(item);
-                }
-            }
-            _ => {
-                flush_balanced_stage(&mut pending, &mut out);
-                out.push(ChatRow::Item(item));
-            }
+        if is_transparent_chat_item(&item) {
+            continue;
         }
+        if is_mergeable_read(&item) {
+            read_run.push(item);
+            continue;
+        }
+        flush_read_group(&mut read_run, &mut out);
+        out.push(ChatRow::Item(item));
     }
-    flush_balanced_stage(&mut pending, &mut out);
+    flush_read_group(&mut read_run, &mut out);
     out
 }
 
@@ -1027,23 +1076,329 @@ fn minimal_group_block(
     wrap_enter(state, col, animate)
 }
 
-fn typed_group_block(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgyMarker {
+    Done,
+    Running,
+    Error,
+}
+
+impl AgyMarker {
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Done => "•",
+            Self::Running => "◦",
+            Self::Error => "✗",
+        }
+    }
+}
+
+/// Fixed-width agy timeline marker column (done dim dot / running accent dot
+/// with subtle pulse / error cross). Keeping the column width constant means
+/// status transitions never shift the row text or height.
+fn agy_marker_view(state: &AppState, marker: AgyMarker) -> AnyElement {
+    let st = state.clone();
+    dynamic(move || {
+        let p = st.palette.get();
+        let mode = st.motion_mode.get();
+        let visible = st.panel_mode.get() == PanelMode::Chat
+            && (st.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
+        let animate = motion_enabled(mode) && st.app_active.get() && visible;
+        let color = match marker {
+            AgyMarker::Done => p.fg_dim,
+            AgyMarker::Running => p.working,
+            AgyMarker::Error => p.error,
+        };
+        let mut marker_el = view()
+            .w(px(14.0))
+            .items_center()
+            .justify_center()
+            .child(
+                text(marker.glyph())
+                    .font_family(FONT_MONO)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(12.0))
+                    .text_color(color),
+            );
+        if marker == AgyMarker::Running && animate {
+            marker_el = marker_el.animation(
+                KeyframeAnimation::new(Keyframes::Pulse)
+                    .duration(PULSE_MS)
+                    .easing(PULSE_EASE)
+                    .frame_rate(INDICATOR_FPS),
+            );
+        }
+        marker_el.into_element()
+    })
+    .into_element()
+}
+
+/// One agy-style timeline row: fixed 32px height, borderless, `marker + verb +
+/// target + diff stats + optional error suffix + chevron`. Running/Done/Error
+/// only swap marker/verb/color in place, never the row type or height.
+#[allow(clippy::too_many_arguments)]
+fn agy_row_view(
+    state: &AppState,
+    marker: AgyMarker,
+    verb: &str,
+    target: &str,
+    diff_stats: Option<(u32, u32)>,
+    error_suffix: Option<&str>,
+    expand_progress: Option<&AnimatedValue>,
+    indent: f32,
+    label: String,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let st_verb = state.clone();
+    let st_target = state.clone();
+    let st_diff_add = state.clone();
+    let st_diff_del = state.clone();
+    let st_err = state.clone();
+    let st_chev = state.clone();
+    let st_motion = state.clone();
+    let verb_owned = verb.to_owned();
+    let target_owned = target.to_owned();
+    let error_owned = error_suffix.map(str::to_owned);
+    let chevron_icon = icon(IconName::ChevronRight, 11.5, move || {
+        st_chev.palette.get().fg_dim
+    });
+    let chevron: AnyElement = if let Some(progress) = expand_progress {
+        view()
+            .items_center()
+            .justify_center()
+            .bind_rotate(&progress.interpolate(&[0.0, 1.0], &[0.0, 90.0]))
+            .child(chevron_icon)
+            .into_element()
+    } else {
+        chevron_icon.into_element()
+    };
+    let mut row = view()
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(32.0))
+        .w(relative(1.0))
+        .pl(px(indent))
+        .pr(px(4.0))
+        .on_press(on_press)
+        .transition()
+        .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+        .active(|s| s.opacity(0.72))
+        .child(agy_marker_view(state, marker))
+        .child(
+            text(verb_owned)
+                .font_family(FONT_MONO)
+                .font_weight(FontWeight::MEDIUM)
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(move || st_verb.palette.get().fg_secondary),
+        )
+        .child(
+            text(target_owned)
+                .font_family(FONT_MONO)
+                .flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(12.0))
+                .text_color(move || st_target.palette.get().fg_muted),
+        );
+    if let Some((add, del)) = diff_stats {
+        if add > 0 {
+            row = row.child(
+                text(format!("+{add}"))
+                    .font_family(FONT_MONO)
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(move || st_diff_add.palette.get().git_add),
+            );
+        }
+        if del > 0 {
+            row = row.child(
+                text(format!("-{del}"))
+                    .font_family(FONT_MONO)
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(move || st_diff_del.palette.get().git_del),
+            );
+        }
+    }
+    if let Some(detail) = error_owned {
+        row = row.child(
+            text(format!("({detail})"))
+                .font_family(FONT_MONO)
+                .flex_shrink_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(11.0))
+                .text_color(move || st_err.palette.get().error),
+        );
+    }
+    row.child(chevron)
+}
+
+fn agy_tool_row(
+    state: &AppState,
+    item: &ChatItem,
+    indent: f32,
+    animate: bool,
+) -> View {
+    let ChatItem::Tool {
+        name,
+        summary,
+        status,
+        diff_stats,
+        file_id,
+        ..
+    } = item
+    else {
+        return view();
+    };
+    let status = *status;
+    let marker = match status {
+        ToolStatus::Running => AgyMarker::Running,
+        ToolStatus::Error => AgyMarker::Error,
+        ToolStatus::Done => AgyMarker::Done,
+    };
+    let verb = agy_tool_verb(name, status);
+    let target = agy_tool_target(name, file_id.as_deref(), summary);
+    let detail = agy_error_detail(item);
+    let label = match &detail {
+        Some(detail) => format!("{verb} {target} ({detail})"),
+        None => format!("{verb} {target}"),
+    };
+    let st_open = state.clone();
+    let item_owned = item.clone();
+    let row = agy_row_view(
+        state,
+        marker,
+        verb,
+        &target,
+        *diff_stats,
+        detail.as_deref(),
+        None,
+        indent,
+        label,
+        move || open_tool_detail(&st_open, &item_owned),
+    );
+    wrap_enter(state, row, animate)
+}
+
+/// Balanced-mode thought row in agy style: a single muted `思考中… / 思考 · 3s`
+/// line (no pill/card), still tappable to expand the reasoning text.
+fn agy_thought_row(
+    state: &AppState,
+    id: &str,
+    thought_text: &str,
+    duration: &str,
+    latest: bool,
+    animate: bool,
+) -> View {
+    let id_owned = id.to_owned();
+    let st_open = state.clone();
+    let open_id = id_owned.clone();
+    let st_body = state.clone();
+    let thought_body_text = thought_text.to_owned();
+    let initial_open = state.thought_is_open_untracked(&id_owned, false);
+    let (progress, body) = collapsible_reveal(
+        state,
+        initial_open,
+        move || st_open.thought_is_open(&open_id, false),
+        move || {
+            let st_text = st_body.clone();
+            let text_value = thought_body_text.clone();
+            view()
+                .w(relative(1.0))
+                .pl(px(18.0))
+                .pr(px(4.0))
+                .pb(px(6.0))
+                .pt(px(2.0))
+                .child(
+                    text(text_value)
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(move || st_text.palette.get().fg_muted),
+                )
+        },
+    );
+    let dur = duration.trim();
+    let label = if !dur.is_empty() && dur != "—" {
+        format!("思考 · {dur}")
+    } else if latest {
+        "思考中…".to_owned()
+    } else {
+        "思考".to_owned()
+    };
+    let st_press = state.clone();
+    let key_toggle = id_owned.clone();
+    let st_chev = state.clone();
+    let st_text = state.clone();
+    let st_motion = state.clone();
+    let row = view()
+        .role(AccessibilityRole::Button)
+        .label("思考过程")
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(32.0))
+        .w(relative(1.0))
+        .pl(px(2.0))
+        .pr(px(4.0))
+        .on_press(move || st_press.toggle_thought(&key_toggle, false))
+        .transition()
+        .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
+        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+        .active(|s| s.opacity(0.72))
+        .child(
+            view()
+                .w(px(14.0))
+                .items_center()
+                .justify_center()
+                .bind_rotate(&progress.interpolate(&[0.0, 1.0], &[0.0, 90.0]))
+                .child(icon(IconName::ChevronRight, 11.5, move || {
+                    st_chev.palette.get().fg_dim
+                })),
+        )
+        .child(
+            text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(12.0))
+                .text_color(move || st_text.palette.get().fg_muted),
+        );
+    wrap_enter(
+        state,
+        view()
+            .w(relative(1.0))
+            .items_start()
+            .child(row)
+            .child(body),
+        animate,
+    )
+}
+
+fn read_group_block(
     state: &AppState,
     key: &str,
-    kind: ToolGroupKind,
     items: &[ChatItem],
     animate: bool,
 ) -> View {
-    let label = format_typed_group_summary(kind, items);
-    // Single non-thought tool opens its detail drawer directly (no extra tap).
-    if items.len() == 1 && kind != ToolGroupKind::Thought {
-        let st_open = state.clone();
-        let single = items[0].clone();
-        let pill = compact_group_pill_row(state, Some(kind), label, None, move || {
-            open_tool_detail(&st_open, &single);
-        });
-        return wrap_enter(state, view().w(relative(1.0)).items_start().child(pill), animate);
+    if items.len() == 1 {
+        // A single read stays the same agy tool row; when a second consecutive
+        // read arrives it extends this same `read:<first_id>` row in place.
+        return agy_tool_row(state, &items[0], 2.0, animate);
     }
+    let (running, target) = agy_read_parts(items);
+    let verb = if running { "正在读取" } else { "已读取" };
+    let label = format_agy_read_summary(items);
+    let marker = if running {
+        AgyMarker::Running
+    } else {
+        AgyMarker::Done
+    };
     let st_press = state.clone();
     let st_open = state.clone();
     let st_body = state.clone();
@@ -1056,20 +1411,40 @@ fn typed_group_block(
         initial_open,
         move || st_open.minimal_group_is_open(&key_open),
         move || {
-            view()
-                .pt(px(5.0))
-                .child(compact_expanded_items(&st_body, Some(kind), &items_body))
+            let st = st_body.clone();
+            let mut col = view()
+                .w(relative(1.0))
+                .flex_col()
+                .gap(px(2.0))
+                .pt(px(2.0))
+                .pl(px(8.0));
+            for item in &items_body {
+                col = col.child(agy_tool_row(&st, item, 6.0, false));
+            }
+            col
         },
     );
-    let header = compact_group_pill_row(state, Some(kind), label, Some(&progress), move || {
-        st_press.toggle_minimal_group(&key_toggle);
-    });
-    let col = view()
-        .w(relative(1.0))
-        .items_start()
-        .child(header)
-        .child(body);
-    wrap_enter(state, col, animate)
+    let header = agy_row_view(
+        state,
+        marker,
+        verb,
+        &target,
+        None,
+        None,
+        Some(&progress),
+        2.0,
+        label,
+        move || st_press.toggle_minimal_group(&key_toggle),
+    );
+    wrap_enter(
+        state,
+        view()
+            .w(relative(1.0))
+            .items_start()
+            .child(header)
+            .child(body),
+        animate,
+    )
 }
 
 fn chat_block(
@@ -1078,7 +1453,6 @@ fn chat_block(
     animate: bool,
     mode: SessionDisplayMode,
     latest_thought_id: Option<&str>,
-    merged_count: usize,
 ) -> View {
     match item {
         ChatItem::User {
@@ -1137,6 +1511,16 @@ fn chat_block(
             text: thought_text,
             duration,
         } => {
+            if mode == SessionDisplayMode::Balanced {
+                return agy_thought_row(
+                    state,
+                    id,
+                    thought_text,
+                    duration,
+                    latest_thought_id == Some(id.as_str()),
+                    animate,
+                );
+            }
             let id_owned = id.clone();
             let default_open = mode == SessionDisplayMode::Detailed
                 && latest_thought_id == Some(id_owned.as_str());
@@ -1251,6 +1635,9 @@ fn chat_block(
             file_id,
             diff,
         } => {
+            if mode == SessionDisplayMode::Balanced {
+                return agy_tool_row(state, item, 2.0, animate);
+            }
             let minimal = mode == SessionDisplayMode::Minimal;
             let detailed = mode == SessionDisplayMode::Detailed;
             let id_owned = id.clone();
@@ -1500,21 +1887,7 @@ fn chat_block(
                         .items_center()
                         .gap(px(6.0))
                         .flex_shrink_0()
-                        .children({
-                            let mut tail = header_right_children;
-                            if merged_count > 1 {
-                                let st_cnt = state.clone();
-                                tail.insert(
-                                    0,
-                                    text(format!("×{merged_count}"))
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.5))
-                                        .text_color(move || st_cnt.palette.get().fg_muted)
-                                        .into_element(),
-                                );
-                            }
-                            tail
-                        }),
+                        .children(header_right_children),
                 );
 
             let mut body = view().flex_col().gap(px(8.0)).child(header_row);
@@ -1833,23 +2206,41 @@ pub fn chat_view(state: &AppState) -> AnyElement {
             let st = st_list.clone();
             let row = computed(move || {
                 chat_rows.with(|(agent_id, mode, render_md, latest_thought_id, rows)| {
+                    let current = rows.get(at.index()).cloned();
+                    // agy-style tool blocks are tight (4px); any boundary
+                    // involving a message/thought keeps the normal 12px gap.
+                    let top_gap = if *mode == SessionDisplayMode::Balanced {
+                        match at.index().checked_sub(1).and_then(|i| rows.get(i)) {
+                            None => 0.0,
+                            Some(prev) => {
+                                let cur_tool =
+                                    current.as_ref().is_some_and(ChatRow::is_agy_tool_row);
+                                if prev.is_agy_tool_row() && cur_tool {
+                                    4.0
+                                } else {
+                                    12.0
+                                }
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
                     (
                         agent_id.clone(),
                         *mode,
                         *render_md,
                         latest_thought_id.clone(),
-                        rows.get(at.index()).cloned(),
+                        current,
+                        top_gap,
                     )
                 })
             });
             dynamic(move || {
-                let (agent_id, mode, _render_md, latest_thought_id, row) = row.get();
+                let (agent_id, mode, _render_md, latest_thought_id, row, top_gap) = row.get();
                 let row = row?;
                 // Only rows with previously unseen items play the entrance
-                // animation: when a Running tool completes and folds into a
-                // TypedGroup/MinimalGroup, its member id is already seen so
-                // the newly formed group pill settles cleanly via layout
-                // animation instead of double-bouncing.
+                // animation: stable row keys mean Running -> Done updates and
+                // newly appended read-run members never replay an entrance.
                 let animate = {
                     let mut current = st.chat_anim_agent.borrow_mut();
                     if *current != agent_id {
@@ -1866,26 +2257,26 @@ pub fn chat_view(state: &AppState) -> AnyElement {
                     }
                     row_new && any_member_new
                 };
-                Some(match row {
+                let content: AnyElement = match row {
                     ChatRow::Item(item) => {
-                        chat_block(&st, &item, animate, mode, latest_thought_id.as_deref(), 1)
+                        chat_block(&st, &item, animate, mode, latest_thought_id.as_deref())
                             .into_element()
                     }
-                    ChatRow::MergedEdit { count, item, .. } => chat_block(
-                        &st,
-                        &item,
-                        animate,
-                        mode,
-                        latest_thought_id.as_deref(),
-                        count,
-                    )
-                    .into_element(),
                     ChatRow::MinimalGroup { key, items } => {
                         minimal_group_block(&st, &key, &items, animate).into_element()
                     }
-                    ChatRow::TypedGroup { key, kind, items } => {
-                        typed_group_block(&st, &key, kind, &items, animate).into_element()
+                    ChatRow::ReadGroup { key, items } => {
+                        read_group_block(&st, &key, &items, animate).into_element()
                     }
+                };
+                Some(if mode == SessionDisplayMode::Balanced && top_gap > 0.0 {
+                    view()
+                        .w(relative(1.0))
+                        .pt(px(top_gap))
+                        .child(content)
+                        .into_element()
+                } else {
+                    content
                 })
             })
         },
@@ -1921,7 +2312,9 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         let st = st_gap.clone();
         px(match st.session_display_mode.get() {
             SessionDisplayMode::Minimal => 8.0,
-            SessionDisplayMode::Balanced => 12.0,
+            // Balanced rows carry their own agy top gap (tight 4px inside a
+            // tool block, 12px across message/thought boundaries).
+            SessionDisplayMode::Balanced => 0.0,
             SessionDisplayMode::Detailed => 14.0,
         })
     })
@@ -2023,12 +2416,159 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         });
     }
 
+    // Empty-chat state: agents such as `pi` do not create a transcript file
+    // until the first message is sent, so an idle session can legitimately
+    // have no rows yet. Show an honest empty placeholder instead of leaving
+    // the pane blank (and never keep a "waiting for logs" spinner on top).
+    let st_empty = state.clone();
+    let empty_state = computed(move || -> Option<(&'static str, &'static str, bool)> {
+        let has_rows = chat_rows.with(|(agent_id, _, _, _, rows)| {
+            !agent_id.is_empty() && !rows.is_empty()
+        });
+        if has_rows {
+            return None;
+        }
+        let id = st_empty.active_agent_id.get();
+        if id.is_empty() {
+            return None;
+        }
+        let Some((status, transcript_status, is_live, cache_hydrated)) =
+            st_empty.agents.with(|list| {
+                list.iter().find(|a| a.id == id).map(|a| {
+                    (
+                        a.status,
+                        a.transcript_status.clone(),
+                        a.is_live,
+                        a.cache_hydrated,
+                    )
+                })
+            })
+        else {
+            return None;
+        };
+        if is_live && !cache_hydrated {
+            return None;
+        }
+        if matches!(
+            transcript_status,
+            TranscriptStatus::Unavailable(_) | TranscriptStatus::ReadFailed(_)
+        ) {
+            return Some((
+                "暂时无法读取对话日志",
+                "可切到终端查看实时输出，稍后会自动重试。",
+                true,
+            ));
+        }
+        if matches!(status, AgentStatus::Working | AgentStatus::Blocked) {
+            return Some((
+                "正在等待对话日志…",
+                "Agent 正在处理，日志生成后会自动显示在这里。",
+                true,
+            ));
+        }
+        if !is_live {
+            return Some((
+                "暂无对话记录",
+                "这个缓存会话没有可显示的对话内容。",
+                false,
+            ));
+        }
+        Some((
+            "还没有对话记录",
+            "在下方发送消息，或切到终端继续操作，对话会自动同步到这里。",
+            true,
+        ))
+    });
+
+    let empty_opacity = animated_value(0.0);
+    {
+        let st_anim = state.clone();
+        let op = empty_opacity.clone();
+        effect(move || {
+            let show = empty_state.get().is_some()
+                && st_anim.panel_mode.get() == PanelMode::Chat
+                && (st_anim.active_tab.get() == MobileTab::Agent
+                    || window().width.0 >= 700.0);
+            let mode = st_anim.motion_mode.get_untracked();
+            if motion_enabled(mode) {
+                op.spring(if show { 1.0 } else { 0.0 }, spring_for(mode, "snappy"));
+            } else {
+                op.set(if show { 1.0 } else { 0.0 });
+            }
+        });
+    }
+
+    let st_empty_ui = state.clone();
+    let st_empty_pe = state.clone();
+    let st_empty_pb = state.clone();
+    let empty_overlay = view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .pt(px(86.0))
+        .pb(move || {
+            px((st_empty_pb.agent_dock_h.get()
+                + st_empty_pb.settled_keyboard_lift.get()
+                + 34.0)
+                .max(116.0))
+        })
+        .pointer_events(move || {
+            if empty_state.get().is_some()
+                && st_empty_pe.panel_mode.get() == PanelMode::Chat
+                && (st_empty_pe.active_tab.get() == MobileTab::Agent
+                    || window().width.0 >= 700.0)
+            {
+                PointerEvents::BoxNone
+            } else {
+                PointerEvents::None
+            }
+        })
+        .bind_opacity(&empty_opacity)
+        .child(dynamic(move || {
+            let (title, desc, show_terminal) = empty_state.get()?;
+            let st_title = st_empty_ui.clone();
+            let st_desc = st_empty_ui.clone();
+            let st_card = st_empty_ui.clone();
+            let mut card = view()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(20.0))
+                .py(px(18.0))
+                .child(
+                    text(title)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(15.0))
+                        .text_color(move || st_title.palette.get().foreground),
+                )
+                .child(
+                    text(desc)
+                        .text_size(px(12.5))
+                        .text_center()
+                        .text_color(move || st_desc.palette.get().fg_muted),
+                );
+            if show_terminal {
+                let st_btn = st_empty_ui.clone();
+                card = card.child(action_pill(
+                    &st_card,
+                    "切到终端",
+                    PillTone::Primary,
+                    true,
+                    false,
+                    move || st_btn.set_panel_mode(PanelMode::Terminal),
+                ));
+            }
+            Some(content_card(&st_empty_ui, CardRim::Default, card).max_w(px(300.0)))
+        }));
+
     view()
+        .relative()
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
         .px(px(12.0))
         .child(rows)
+        .child(empty_overlay)
         .into_element()
 }
 
@@ -2116,42 +2656,119 @@ mod tests {
     }
 
     #[test]
-    fn balanced_groups_by_kind_within_stage_and_merges_consecutive_edits() {
+    fn balanced_uses_agy_timeline_and_merges_only_consecutive_reads() {
         let items = vec![
             named_tool("r1", "Read", "Read drawer.rs", Some("mobile/src/ui/drawer.rs"), ToolStatus::Done, None),
             named_tool("s1", "Search", "DRAWER_W", None, ToolStatus::Done, None),
             named_tool("r2", "Read", "Read anim.rs", Some("mobile/src/anim.rs"), ToolStatus::Done, None),
+            named_tool("r3", "Read", "Read lib.rs", Some("mobile/src/lib.rs"), ToolStatus::Running, None),
             named_tool("e1", "Edit", "mobile/src/ui/drawer.rs", Some("mobile/src/ui/drawer.rs"), ToolStatus::Done, Some((10, 4))),
             named_tool("e2", "Edit", "mobile/src/ui/drawer.rs", Some("mobile/src/ui/drawer.rs"), ToolStatus::Done, Some((5, 2))),
-            named_tool("b1", "Bash", "cargo test", None, ToolStatus::Done, None),
+            named_tool("b1", "Bash", "cd /tmp && cargo test", None, ToolStatus::Done, None),
         ];
         let rows = build_chat_rows(items, SessionDisplayMode::Balanced);
-        assert_eq!(rows.len(), 4);
-        assert!(matches!(&rows[0], ChatRow::TypedGroup { kind: ToolGroupKind::Read, items, .. } if items.len() == 2));
-        assert!(matches!(&rows[1], ChatRow::TypedGroup { kind: ToolGroupKind::Search, items, .. } if items.len() == 1));
-        assert!(matches!(&rows[2], ChatRow::MergedEdit { count: 2, total_diff: Some((15, 6)), .. }));
-        assert!(matches!(&rows[3], ChatRow::TypedGroup { kind: ToolGroupKind::Bash, items, .. } if items.len() == 1));
+        let keys: Vec<String> = rows.iter().map(ChatRow::key).collect();
+        assert_eq!(
+            keys,
+            vec!["read:r1", "s1", "read:r2", "e1", "e2", "b1"]
+        );
+        assert!(matches!(&rows[0], ChatRow::ReadGroup { items, .. } if items.len() == 1));
+        assert!(matches!(&rows[1], ChatRow::Item(ChatItem::Tool { id, .. }) if id == "s1"));
+        assert!(matches!(&rows[2], ChatRow::ReadGroup { items, .. } if items.len() == 2));
+        assert!(matches!(&rows[3], ChatRow::Item(ChatItem::Tool { id, .. }) if id == "e1"));
+        assert!(matches!(&rows[4], ChatRow::Item(ChatItem::Tool { id, .. }) if id == "e2"));
+        assert!(matches!(&rows[5], ChatRow::Item(ChatItem::Tool { id, .. }) if id == "b1"));
 
-        // Running and Error tools break out of typed buckets immediately.
-        let active = vec![
-            named_tool("r1", "Read", "a.rs", Some("src/a.rs"), ToolStatus::Done, None),
-            named_tool("b1", "Bash", "cargo build", None, ToolStatus::Running, None),
-            named_tool("r2", "Read", "b.rs", Some("src/b.rs"), ToolStatus::Done, None),
-        ];
-        let active_rows = build_chat_rows(active, SessionDisplayMode::Balanced);
-        assert_eq!(active_rows.len(), 3);
-        assert!(matches!(&active_rows[1], ChatRow::Item(ChatItem::Tool { status: ToolStatus::Running, .. })));
+        let ChatRow::ReadGroup { items, .. } = &rows[2] else {
+            unreachable!()
+        };
+        assert_eq!(format_agy_read_summary(items), "正在读取 anim.rs, lib.rs");
+        assert_eq!(format_agy_read_summary(&[items[0].clone()]), "已读取 anim.rs");
+
+        assert_eq!(agy_tool_verb("Bash", ToolStatus::Done), "已运行");
+        assert_eq!(agy_tool_verb("Edit", ToolStatus::Done), "已编辑");
+        assert_eq!(agy_tool_verb("Write", ToolStatus::Done), "已创建");
+        assert_eq!(agy_tool_verb("Bash", ToolStatus::Running), "正在运行");
+        assert_eq!(agy_tool_verb("Read", ToolStatus::Error), "读取失败");
+        assert_eq!(
+            agy_tool_target("Bash", None, "cd /tmp && cargo test"),
+            "cargo test"
+        );
     }
 
     #[test]
-    fn duplicate_basenames_disambiguate_and_summaries_dedup() {
+    fn balanced_rows_keep_keys_and_order_while_tools_settle() {
+        let running = vec![
+            named_tool("r1", "Read", "a.rs", Some("src/a.rs"), ToolStatus::Running, None),
+            named_tool("b1", "Bash", "cargo build", None, ToolStatus::Running, None),
+            named_tool("r2", "Read", "b.rs", Some("src/b.rs"), ToolStatus::Running, None),
+        ];
+        let done = vec![
+            named_tool("r1", "Read", "a.rs", Some("src/a.rs"), ToolStatus::Done, None),
+            named_tool("b1", "Bash", "cargo build", None, ToolStatus::Done, None),
+            named_tool("r2", "Read", "b.rs", Some("src/b.rs"), ToolStatus::Done, None),
+        ];
+        let before = build_chat_rows(running, SessionDisplayMode::Balanced);
+        let after = build_chat_rows(done, SessionDisplayMode::Balanced);
+        let keys_before: Vec<String> = before.iter().map(ChatRow::key).collect();
+        let keys_after: Vec<String> = after.iter().map(ChatRow::key).collect();
+        assert_eq!(keys_before, vec!["read:r1", "b1", "read:r2"]);
+        assert_eq!(keys_before, keys_after);
+        assert!(matches!(&before[0], ChatRow::ReadGroup { .. }));
+        assert!(matches!(&after[0], ChatRow::ReadGroup { .. }));
+        assert!(matches!(&before[1], ChatRow::Item(ChatItem::Tool { .. })));
+        assert!(matches!(&after[1], ChatRow::Item(ChatItem::Tool { .. })));
+        assert!(matches!(&before[2], ChatRow::ReadGroup { .. }));
+        assert!(matches!(&after[2], ChatRow::ReadGroup { .. }));
+
+        // Consecutive reads grow in place: same head key before and after
+        // completion, and an empty assistant message is a transparent bridge.
+        let before_reads = build_chat_rows(
+            vec![
+                named_tool("r1", "Read", "a.rs", Some("src/a.rs"), ToolStatus::Running, None),
+                named_tool("r2", "Read", "b.rs", Some("src/b.rs"), ToolStatus::Running, None),
+            ],
+            SessionDisplayMode::Balanced,
+        );
+        let after_reads = build_chat_rows(
+            vec![
+                named_tool("r1", "Read", "a.rs", Some("src/a.rs"), ToolStatus::Done, None),
+                ChatItem::Assistant {
+                    id: "empty".to_owned(),
+                    text: "  ".to_owned(),
+                },
+                named_tool("r2", "Read", "b.rs", Some("src/b.rs"), ToolStatus::Done, None),
+            ],
+            SessionDisplayMode::Balanced,
+        );
+        assert_eq!(before_reads.len(), 1);
+        assert_eq!(after_reads.len(), 1);
+        assert_eq!(before_reads[0].key(), "read:r1");
+        assert_eq!(after_reads[0].key(), "read:r1");
+        assert!(matches!(&after_reads[0], ChatRow::ReadGroup { items, .. } if items.len() == 2));
+    }
+
+    #[test]
+    fn agy_error_detail_compacts_exit_code_and_last_line() {
+        let mut item = named_tool("b1", "Bash", "npm build", None, ToolStatus::Error, None);
+        if let ChatItem::Tool { output, .. } = &mut item {
+            *output = Some("src/a.ts(1,1): error TS2322
+Command exited with code 1.".to_owned());
+        }
+        assert_eq!(
+            agy_error_detail(&item).as_deref(),
+            Some("exit 1 · src/a.ts(1,1): error TS2322")
+        );
+    }
+
+    #[test]
+    fn agy_read_summary_dedupes_and_minimal_summary_counts() {
         let items = vec![
             named_tool("r1", "Read", "src/lib.rs", Some("src/lib.rs"), ToolStatus::Done, None),
             named_tool("r2", "Read", "mobile/src/lib.rs", Some("mobile/src/lib.rs"), ToolStatus::Done, None),
             named_tool("r3", "Read", "mobile/src/lib.rs", Some("mobile/src/lib.rs"), ToolStatus::Done, None),
         ];
-        let summary = format_typed_group_summary(ToolGroupKind::Read, &items);
-        assert_eq!(summary, "读取 3 · src/lib.rs, mobile/src/lib.rs ×2");
+        assert_eq!(format_agy_read_summary(&items), "已读取 lib.rs");
 
         let min_items = vec![
             named_tool("r1", "Read", "a.rs", Some("a.rs"), ToolStatus::Done, None),

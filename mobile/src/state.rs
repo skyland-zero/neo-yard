@@ -4588,12 +4588,14 @@ impl AppState {
             });
         }
         self.panel_mode.set(mode);
+        // Refresh on both switches: entering Chat should immediately pick up a
+        // transcript file that appeared while the Terminal pane was visible.
+        if let Some(agent) = self.active_agent.get_untracked()
+            && agent.is_live
+        {
+            self.refresh_live_agent(&agent.id, false);
+        }
         if mode == PanelMode::Terminal {
-            if let Some(agent) = self.active_agent.get_untracked()
-                && agent.is_live
-            {
-                self.refresh_live_agent(&agent.id, false);
-            }
             self.request_terminal_sync();
         } else {
             self.terminal_compose_open.set(false);

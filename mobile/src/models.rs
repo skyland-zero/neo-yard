@@ -203,7 +203,7 @@ pub enum SessionDisplayState {
 pub enum SessionDisplayMode {
     /// Conversation only; thinking / tool steps collapse into a summary row.
     Minimal,
-    /// Default: compact thought pill and single-line tool cards.
+    /// Default: agy-style single-line timeline (Chinese verbs, merged reads).
     Balanced,
     /// Full trace: expanded thoughts and inline tool output previews.
     Detailed,

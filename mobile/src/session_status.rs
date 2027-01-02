@@ -7,7 +7,8 @@
 //! connected and its transcript is attached.
 
 use crate::models::{
-    AgentSession, Machine, PanelMode, SessionDisplayState, TerminalStatus, TranscriptStatus,
+    AgentSession, AgentStatus, Machine, PanelMode, SessionDisplayState, TerminalStatus,
+    TranscriptStatus,
 };
 use crate::state::AppState;
 
@@ -58,7 +59,17 @@ pub fn resolve(agent: &AgentSession, machine: Option<&Machine>) -> SessionDispla
         // perpetual spinner.
         TranscriptStatus::Pending => SessionDisplayState::from_agent_status(agent.status),
         TranscriptStatus::Found => SessionDisplayState::from_agent_status(agent.status),
-        TranscriptStatus::Waiting => SessionDisplayState::WaitingTranscript,
+        // Agents such as `pi` do not create their `.jsonl` file until the
+        // first message is sent. Only spin the "waiting for transcript"
+        // capsule while the agent is actually working/blocked; an idle
+        // session with no transcript yet should look like a normal empty
+        // session instead of a perpetual sync spinner.
+        TranscriptStatus::Waiting => match agent.status {
+            AgentStatus::Working | AgentStatus::Blocked => {
+                SessionDisplayState::WaitingTranscript
+            }
+            _ => SessionDisplayState::from_agent_status(agent.status),
+        },
         TranscriptStatus::Unavailable(err) => SessionDisplayState::TranscriptError {
             title: "远端 yard-agent 不可用".to_owned(),
             detail: format!(
@@ -275,6 +286,32 @@ mod tests {
         assert_eq!(
             resolve_summary(&agent, Some(&machine)),
             SessionDisplayState::Blocked
+        );
+    }
+
+    #[test]
+    fn waiting_transcript_only_spins_while_agent_is_active() {
+        let (mut agent, machine) = sample();
+        agent.transcript_status = TranscriptStatus::Waiting;
+
+        agent.status = AgentStatus::Idle;
+        let idle = resolve(&agent, Some(&machine));
+        assert_eq!(idle, SessionDisplayState::Idle);
+        assert!(!idle.show_strip());
+
+        agent.status = AgentStatus::Done;
+        assert_eq!(resolve(&agent, Some(&machine)), SessionDisplayState::Done);
+
+        agent.status = AgentStatus::Working;
+        assert_eq!(
+            resolve(&agent, Some(&machine)),
+            SessionDisplayState::WaitingTranscript
+        );
+
+        agent.status = AgentStatus::Blocked;
+        assert_eq!(
+            resolve(&agent, Some(&machine)),
+            SessionDisplayState::WaitingTranscript
         );
     }
 

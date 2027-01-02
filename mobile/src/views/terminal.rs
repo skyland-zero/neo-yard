@@ -552,6 +552,7 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
         .p(px(12.0))
         .rounded(px(radius::FIELD))
         .border_1()
+        .on_press(move || input_ref.focus())
         .style_with(move |s| {
             let p = st_field.palette.get();
             s.bg(p.field_bg).border_color(p.glass_border)

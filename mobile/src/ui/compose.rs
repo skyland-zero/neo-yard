@@ -436,6 +436,11 @@ pub fn compose_bar(state: &AppState) -> View {
                     .child(send),
             ),
     )
+    // Make the whole composer surface capture taps and focus the input:
+    // a non-pressable Box lets taps in the glass padding/row gaps fall
+    // through to the chat ScrollBox behind, whose keyboardShouldPersistTaps
+    // handling then dismisses the IME instead of focusing/keeping the input.
+    .on_press(move || input_ref.focus())
     .px(px(14.0))
     .py(px(10.0))
 }

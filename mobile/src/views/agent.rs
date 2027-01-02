@@ -1011,9 +1011,14 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .child(compose_bar(&st_compose_mode)),
         )
     });
-    // Outer container drives the Agent panel entrance transform; inner wrapper
-    // rides the IME purely via GPU `translate_y` (zero Taffy layout passes per
-    // keyboard frame).
+    // The outer dock container rides the IME via GPU `translate_y` (zero Taffy
+    // layout passes per keyboard frame). The keyboard offset must live on this
+    // outermost dock view: translating an inner wrapper leaves the dock's native
+    // frame at the bottom, so when the keyboard lifts it visually above that
+    // frame, Android hit-testing skips it and taps (e.g. the send button) fall
+    // through to the chat list behind and only dismiss the keyboard. The
+    // entrance slide stays on the inner wrapper so each view binds one
+    // translateY animation.
     let bottom_dock = view()
         .absolute()
         .left_0()
@@ -1024,12 +1029,12 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .z_index(20)
         .pointer_events(PointerEvents::BoxNone)
         .bind_opacity(&anim.agent_visible)
-        .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
+        .bind_translate_y(&anim.keyboard_y)
         .child(
             view()
                 .relative()
                 .pointer_events(PointerEvents::BoxNone)
-                .bind_translate_y(&anim.keyboard_y)
+                .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
                 .child(key_wrap)
                 .child(chat_dock),
         );
