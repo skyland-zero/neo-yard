@@ -9,25 +9,30 @@
 //!   (`blocked > 0`, local `hc` disconnect, port failures, unsaved edits) surface
 //!   inside a soft amber micro-capsule.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
-use nsh_base::submenu;
+use nsh_base::{PopoverEvent, popover, submenu};
 use nsh_core::prelude::*;
 
 use crate::native::store::hc_hub;
 use crate::state::store::AppState;
 use crate::state::types::{
-    AgentStatus, AppearanceMode, OverlayKind, PhaseMode, PortPhase, SidebarView, TabKind,
+    AgentItem, AgentStatus, AppearanceMode, OverlayKind, PhaseMode, PortPhase, SidebarView,
+    TabKind,
 };
 use crate::ui::glass::{card_surface_layer, hover_surface_bg, sh, status_bar_bg};
 use crate::ui::glass_menu::{
-    glass_dropdown_menu, glass_menu_item_checked, glass_submenu_trigger,
+    glass_dropdown_menu, glass_menu_ending_style, glass_menu_item_checked, glass_menu_popup_style,
+    glass_menu_starting_style, glass_submenu_trigger,
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_dot::status_dot_active;
 use crate::ui::tokens::{
     HOVER_MS, INSET, STATUS_BAR_H, black_a, color_alpha, rgba_u8, scaled_ms, slate_a, tok, white_a,
 };
+use crate::ui::tooltip::glass_tooltip;
+use crate::views::overlays::agents_popover_panel;
 
 const CAPSULE_H: f32 = 20.0;
 
@@ -232,6 +237,278 @@ fn capsule_dot(state: AppState) -> impl IntoElement {
         })
 }
 
+fn agent_status_breakdown(agents: &[AgentItem]) -> (usize, usize, usize, usize) {
+    let mut working = 0usize;
+    let mut blocked = 0usize;
+    let mut done = 0usize;
+    let mut idle = 0usize;
+    for a in agents {
+        match a.status {
+            AgentStatus::Working => working += 1,
+            AgentStatus::Blocked => blocked += 1,
+            AgentStatus::Done => done += 1,
+            AgentStatus::Idle => idle += 1,
+        }
+    }
+    (working, blocked, done, idle)
+}
+
+fn format_agents_tooltip(state: AppState, counts: (usize, usize, usize, usize)) -> String {
+    let (working, blocked, done, idle) = counts;
+    let mut parts = vec!["Agents".to_owned()];
+    if blocked > 0 {
+        let c = blocked.to_string();
+        parts.push(state.tf("agentsPopover.blockedCount", &[("count", &c)]));
+    }
+    if working > 0 {
+        let c = working.to_string();
+        parts.push(state.tf("agentsPopover.workingCount", &[("count", &c)]));
+    }
+    if done > 0 {
+        let c = done.to_string();
+        parts.push(state.tf("agentsPopover.doneCount", &[("count", &c)]));
+    }
+    if idle > 0 {
+        let c = idle.to_string();
+        parts.push(state.tf("agentsPopover.idleCount", &[("count", &c)]));
+    }
+    parts.join(" · ")
+}
+
+fn agents_status_capsule(state: AppState) -> impl IntoElement {
+    let agents_open = signal(false);
+    let has_agents = computed(move || !state.agents.get().is_empty());
+    let breakdown = computed(move || agent_status_breakdown(&state.agents.get()));
+
+    dynamic(move || {
+        if !has_agents.get() {
+            return view().into_element();
+        }
+        let hovered = signal(false);
+        let counted = Rc::new(Cell::new(false));
+        let counted_open = counted.clone();
+        let counted_close = counted.clone();
+        let counted_cleanup = counted.clone();
+        cleanup(move || {
+            if counted_cleanup.replace(false) {
+                state.open_menus.update(|n| *n = n.saturating_sub(1));
+            }
+        });
+
+        let trigger = view()
+            .role(AccessibilityRole::Button)
+            .label(move || format_agents_tooltip(state, breakdown.get()))
+            .h(px(CAPSULE_H - 4.0))
+            .px(px(5.5))
+            .rounded_full()
+            .flex_row()
+            .items_center()
+            .gap(px(4.5))
+            .flex_shrink_0()
+            .bg(move || {
+                let app = state.appearance.get();
+                let dark = app == AppearanceMode::Dark;
+                if agents_open.get() {
+                    if breakdown.get().1 > 0 {
+                        if dark {
+                            rgba_u8(245, 158, 11, 0.16)
+                        } else {
+                            rgba_u8(194, 112, 0, 0.13)
+                        }
+                    } else if dark {
+                        white_a(0.11)
+                    } else {
+                        slate_a(0.085)
+                    }
+                } else if hovered.get() {
+                    hover_surface_bg(app, state.glass_on.get())
+                } else {
+                    black_a(0.0)
+                }
+            })
+            .transition()
+            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+            .active(|s| s.scale(0.95))
+            .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+            .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+            .tooltip(glass_tooltip(state).child(
+                text(move || format_agents_tooltip(state, breakdown.get()))
+                    .text_size(move || px(state.ui_small_px()))
+                    .text_color(move || tok(state.appearance.get(), "foreground"))
+                    .number_of_lines(1),
+            ))
+            .child(dynamic(move || {
+                let (working, blocked, done, idle) = breakdown.get();
+                let open = agents_open.get();
+                let hov = hovered.get();
+                let ico_tone = if blocked > 0 {
+                    "status-blocked"
+                } else if open || hov {
+                    "foreground"
+                } else {
+                    "fg-muted"
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(IconName::Agents, 11.0, state.appearance, ico_tone))
+                    .when(working > 0, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(status_dot_active(
+                                    AgentStatus::Working,
+                                    5.5,
+                                    state.agent_anim,
+                                    state.appearance,
+                                    state.motion_mode,
+                                    state.window_minimized,
+                                    || true,
+                                ))
+                                .child(
+                                    text(working.to_string())
+                                        .text_size(move || px(state.ui_small_px()))
+                                        .text_color(move || {
+                                            let app = state.appearance.get();
+                                            if open || hov {
+                                                tok(app, "foreground")
+                                            } else {
+                                                tok(app, "fg-muted")
+                                            }
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(blocked > 0, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(status_dot_active(
+                                    AgentStatus::Blocked,
+                                    5.5,
+                                    state.agent_anim,
+                                    state.appearance,
+                                    state.motion_mode,
+                                    state.window_minimized,
+                                    || true,
+                                ))
+                                .child(
+                                    text(blocked.to_string())
+                                        .text_size(move || px(state.ui_small_px()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            tok(state.appearance.get(), "status-blocked")
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(done > 0, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(status_dot_active(
+                                    AgentStatus::Done,
+                                    5.5,
+                                    state.agent_anim,
+                                    state.appearance,
+                                    state.motion_mode,
+                                    state.window_minimized,
+                                    || false,
+                                ))
+                                .child(
+                                    text(done.to_string())
+                                        .text_size(move || px(state.ui_small_px()))
+                                        .text_color(move || {
+                                            let app = state.appearance.get();
+                                            if open || hov {
+                                                tok(app, "foreground")
+                                            } else {
+                                                tok(app, "fg-muted")
+                                            }
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(working == 0 && blocked == 0 && done == 0 && idle > 0, |v| {
+                        v.child(
+                            text(idle.to_string())
+                                .text_size(move || px(state.ui_small_px()))
+                                .text_color(move || {
+                                    let app = state.appearance.get();
+                                    if open || hov {
+                                        tok(app, "foreground")
+                                    } else {
+                                        tok(app, "fg-muted")
+                                    }
+                                }),
+                        )
+                    })
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                            .rotate(move || deg(if agents_open.get() { 180.0 } else { 0.0 }))
+                            .child(icon(
+                                IconName::ChevronUp,
+                                9.5,
+                                state.appearance,
+                                if open || hov {
+                                    "foreground"
+                                } else {
+                                    "fg-muted"
+                                },
+                            )),
+                    )
+                    .into_element()
+            }));
+
+        micro_capsule(
+            state,
+            2.5,
+            move || breakdown.get().1 > 0,
+            popover()
+                .open(move || Some(agents_open.get()))
+                .placement(Placement::Top)
+                .align(Align::Start)
+                .offset(px(6.0))
+                .margin(px(8.0))
+                .popup_style(move |s| glass_menu_popup_style(s, state, 342.0))
+                .popup_starting_style(move |s| glass_menu_starting_style(s, state, true))
+                .popup_ending_style(move |s| glass_menu_ending_style(s, state, true))
+                .on_open_change(move |e: &PopoverEvent| {
+                    if let PopoverEvent::OpenChange(next, _) = e {
+                        agents_open.set(*next);
+                    }
+                })
+                .on_open(move || {
+                    if !counted_open.replace(true) {
+                        state.open_menus.update(|n| *n = n.saturating_add(1));
+                    }
+                })
+                .on_close(move || {
+                    if counted_close.replace(false) {
+                        state.open_menus.update(|n| *n = n.saturating_sub(1));
+                    }
+                })
+                .trigger(trigger)
+                .child(agents_popover_panel(state, move || {
+                    agents_open.set(false);
+                })),
+        )
+        .into_element()
+    })
+}
+
 pub fn status_bar(state: AppState) -> impl IntoElement {
     let open_projects = move || {
         state.sidebar_open.set(true);
@@ -345,100 +622,8 @@ pub fn status_bar(state: AppState) -> impl IntoElement {
             )
             .into_element()
         }))
-        // Agents micro-capsule (hidden when all counts are zero)
-        .child(dynamic(move || {
-            let (working, blocked, done) = state.agent_counts.get();
-            if working == 0 && blocked == 0 && done == 0 {
-                return view().into_element();
-            }
-            micro_capsule(
-                state,
-                3.0,
-                move || state.agent_counts.get().1 > 0,
-                segment_btn(
-                    state,
-                    move || state.overlay.set(OverlayKind::Agents),
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(working > 0, |v| {
-                            v.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(status_dot_active(
-                                        AgentStatus::Working,
-                                        5.5,
-                                        state.agent_anim,
-                                        state.appearance,
-                                        state.motion_mode,
-                                        state.window_minimized,
-                                        || true,
-                                    ))
-                                    .child(
-                                        text(working.to_string())
-                                            .text_size(move || px(state.ui_small_px()))
-                                            .text_color(move || {
-                                                tok(state.appearance.get(), "fg-muted")
-                                            }),
-                                    ),
-                            )
-                        })
-                        .when(blocked > 0, |v| {
-                            v.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(status_dot_active(
-                                        AgentStatus::Blocked,
-                                        5.5,
-                                        state.agent_anim,
-                                        state.appearance,
-                                        state.motion_mode,
-                                        state.window_minimized,
-                                        || true,
-                                    ))
-                                    .child(
-                                        text(blocked.to_string())
-                                            .text_size(move || px(state.ui_small_px()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                tok(state.appearance.get(), "status-blocked")
-                                            }),
-                                    ),
-                            )
-                        })
-                        .when(done > 0, |v| {
-                            v.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .child(status_dot_active(
-                                        AgentStatus::Done,
-                                        5.5,
-                                        state.agent_anim,
-                                        state.appearance,
-                                        state.motion_mode,
-                                        state.window_minimized,
-                                        || false,
-                                    ))
-                                    .child(
-                                        text(done.to_string())
-                                            .text_size(move || px(state.ui_small_px()))
-                                            .text_color(move || {
-                                                tok(state.appearance.get(), "fg-muted")
-                                            }),
-                                    ),
-                            )
-                        }),
-                ),
-            )
-            .into_element()
-        }))
+        // Agents micro-capsule (shown whenever any session exists, incl. all-idle)
+        .child(agents_status_capsule(state))
         // hc status micro-capsule (hidden when healthy; quiet for idle offline remotes)
         .child(dynamic(move || {
             let conn = state.hc_connected.get();
@@ -1063,6 +1248,44 @@ fn ancestor_dirs_to_expand(file_path: &str, project_cwd: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_status_breakdown_counts_all_four_states() {
+        let mk = |status: AgentStatus| AgentItem {
+            id: "hc:a".to_owned(),
+            project_id: "p1".to_owned(),
+            name: "a".to_owned(),
+            program_key: "pi".to_owned(),
+            program_name: "pi".to_owned(),
+            session_title: "a".to_owned(),
+            status,
+            blocked_kind: None,
+            progress: None,
+            task: String::new(),
+            elapsed: String::new(),
+            since_ms: None,
+            turn: 0,
+            seen_turn: None,
+            pinned: false,
+            tab_id: None,
+            hc_address: None,
+        };
+        assert_eq!(agent_status_breakdown(&[]), (0, 0, 0, 0));
+        assert_eq!(
+            agent_status_breakdown(&[mk(AgentStatus::Idle), mk(AgentStatus::Idle)]),
+            (0, 0, 0, 2)
+        );
+        assert_eq!(
+            agent_status_breakdown(&[
+                mk(AgentStatus::Working),
+                mk(AgentStatus::Blocked),
+                mk(AgentStatus::Done),
+                mk(AgentStatus::Idle),
+                mk(AgentStatus::Working),
+            ]),
+            (2, 1, 1, 1)
+        );
+    }
 
     #[test]
     fn relative_parent_dir_formats_nested_root_and_external_paths() {

@@ -19,13 +19,12 @@ use crate::state::store::AppState;
 use crate::state::types::{
     AgentAnim, AgentStatus, AppearanceMode, DefaultShell, FileKind, FileNode,
     HcMachineUpdateState, HcUpdateState, InterfaceStyle, MotionMode, OverlayKind, PhaseMode,
-    SplitDir, ThemePref, ToastItem, UpdateState,
+    SidebarView, SplitDir, ThemePref, ToastItem, UpdateState,
 };
 use crate::ui::glass::{
     card_surface_layer, card_surface_layer_curved, hover_surface_bg, overlay_bg, overlay_shadow,
     selected_pill_bg, selected_pill_shadow, shadow_overlay,
 };
-use crate::ui::glass_menu::{glass_context_menu, glass_menu_item};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::project_badge::project_badge;
 use crate::ui::sliding_pill::SlidingPillTrack;
@@ -993,80 +992,214 @@ fn quick_open(state: AppState) -> impl IntoElement {
     )
 }
 
-fn agents_popover(state: AppState) -> impl IntoElement {
-    backdrop(
-        state,
-        "bottomLeft",
-        view()
-            .w(px(310.0))
-            .rounded(px(12.0))
-            .border_curve(BorderCurve::Continuous)
-            .p(px(6.0))
-            .relative()
-            .flex_col()
-            .gap(px(4.0))
-            .child(card_surface_layer_curved(
-                12.0,
-                BorderCurve::Continuous,
-                move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
-                move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
-            ))
-            .child(
-                view()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(move || state.t("agentsPopover.title"))
-                            .text_size(move || px(state.ui_small_px()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || tok(state.appearance.get(), "foreground")),
-                    )
-                    .child(
-                        text(move || state.t("agentsPopover.hint"))
-                            .text_size(move || px(state.ui_caption_px()))
-                            .text_color(move || tok(state.appearance.get(), "fg-muted")),
-                    ),
+pub(crate) fn agents_popover_panel(
+    state: AppState,
+    on_dismiss: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let sidebar_hovered = signal(false);
+    let summary_text = move || {
+        let list = state.agents.get();
+        let total = list.len();
+        let blocked = list
+            .iter()
+            .filter(|a| a.status == AgentStatus::Blocked)
+            .count();
+        if blocked > 0 {
+            let b = blocked.to_string();
+            let t = total.to_string();
+            format!(
+                "{} · {}",
+                state.tf("agentsPopover.blockedCount", &[("count", &b)]),
+                state.tf("agentsPopover.count", &[("count", &t)])
             )
-            .child(dynamic(move || {
-                let mut col = view().flex_col().gap(px(2.0));
-                for a in state.agents.get() {
-                    let p = state.project_by_id(&a.project_id);
-                    let ac = a.clone();
-                    let a_menu = a.clone();
-                    let status_key = match a.status {
-                        crate::state::types::AgentStatus::Working => "working",
-                        crate::state::types::AgentStatus::Blocked => "blocked",
-                        crate::state::types::AgentStatus::Done => "done",
-                        crate::state::types::AgentStatus::Idle => "idle",
-                    };
-                    let blocked_kind = a.blocked_kind.clone();
-                    let show_prog = !a.program_name.eq_ignore_ascii_case(&a.session_title)
-                        && !a.program_name.eq_ignore_ascii_case("Program");
-                    let prog_label = a.program_name.clone();
-                    let is_pinned = a.pinned;
-                    let row_card = view()
+        } else {
+            let t = total.to_string();
+            state.tf("agentsPopover.count", &[("count", &t)])
+        }
+    };
+
+    view()
+        .w(px(332.0))
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .child(
+                            text(move || state.t("agentsPopover.title"))
+                                .text_size(move || px(state.ui_small_px()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || tok(state.appearance.get(), "foreground")),
+                        )
+                        .child(
+                            text(summary_text)
+                                .text_size(move || px(state.ui_caption_px()))
+                                .text_color(move || {
+                                    if state.agent_counts.get().1 > 0 {
+                                        tok(state.appearance.get(), "status-blocked")
+                                    } else {
+                                        tok(state.appearance.get(), "fg-muted")
+                                    }
+                                })
+                                .number_of_lines(1),
+                        ),
+                )
+                .child(
+                    view()
                         .role(AccessibilityRole::Button)
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .hover(move |s| {
-                            s.bg(hover_surface_bg(
-                                state.appearance.get_untracked(),
-                                state.glass_on.get_untracked(),
-                            ))
+                        .label(move || state.t("agentsPopover.openSidebar"))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .bg(move || {
+                            if sidebar_hovered.get() {
+                                hover_surface_bg(state.appearance.get(), state.glass_on.get())
+                            } else {
+                                black_a(0.0)
+                            }
                         })
                         .transition()
                         .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                        .active(|s| s.scale(0.92))
+                        .on_mouse_enter(move |_: &MouseEvent| sidebar_hovered.set(true))
+                        .on_mouse_leave(move |_: &MouseEvent| sidebar_hovered.set(false))
                         .on_press(move || {
-                            state.overlay.set(OverlayKind::None);
-                            state.jump_to_agent(&ac);
+                            on_dismiss();
+                            state.sidebar_open.set(true);
+                            state.sidebar_view.set(SidebarView::Agents);
                         })
-                        .child(
+                        .tooltip(glass_tooltip(state).child(
+                            text(move || state.t("agentsPopover.openSidebar"))
+                                .text_size(move || px(state.ui_small_px()))
+                                .text_color(move || tok(state.appearance.get(), "foreground"))
+                                .number_of_lines(1),
+                        ))
+                        .child(dynamic(move || {
+                            let tone = if sidebar_hovered.get() {
+                                "foreground"
+                            } else {
+                                "fg-muted"
+                            };
+                            icon(IconName::Sidebar, 12.0, state.appearance, tone).into_element()
+                        })),
+                ),
+        )
+        .child(view().h(px(1.0)).mx(px(4.0)).bg(move || glass_hairline(state)))
+        .child(
+            scroll()
+                .w_full()
+                .max_h(px(340.0))
+                .min_h(px(0.0))
+                .child(dynamic(move || {
+                    let list = state.agents.get();
+                    if list.is_empty() {
+                        return view()
+                            .px(px(10.0))
+                            .py(px(18.0))
+                            .items_center()
+                            .child(
+                                text(move || state.t("sidebar.noAgents"))
+                                    .text_size(move || px(state.ui_small_px()))
+                                    .text_color(move || tok(state.appearance.get(), "fg-muted")),
+                            )
+                            .into_element();
+                    }
+                    let active_tab_id = state.active_tab.get().map(|t| t.id);
+                    let mut col = view().flex_col().gap(px(2.0)).p(px(1.0));
+                    for a in list {
+                        let p = state.project_by_id(&a.project_id);
+                        let is_current = active_tab_id.is_some()
+                            && a.tab_id.is_some()
+                            && active_tab_id.as_deref() == a.tab_id.as_deref();
+                        let is_blocked = a.status == AgentStatus::Blocked;
+                        let is_attach = a.tab_id.is_none() && a.hc_address.is_some();
+                        let is_pinned = a.pinned;
+                        let disable_unread = matches!(
+                            a.status,
+                            AgentStatus::Working | AgentStatus::Blocked
+                        );
+                        let ac = a.clone();
+                        let pin_addr = a.hc_address.clone();
+                        let unread_addr = a.hc_address.clone();
+                        let turn = a.turn;
+                        let status_key = match a.status {
+                            AgentStatus::Working => "working",
+                            AgentStatus::Blocked => "blocked",
+                            AgentStatus::Done => "done",
+                            AgentStatus::Idle => "idle",
+                        };
+                        let blocked_kind = a.blocked_kind.clone();
+                        let show_prog = !a.program_name.eq_ignore_ascii_case(&a.session_title)
+                            && !a.program_name.eq_ignore_ascii_case("Program");
+                        let prog_label = a.program_name.clone();
+                        let hovered = signal(false);
+
+                        let row_card = view()
+                            .role(AccessibilityRole::Button)
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .bg(move || {
+                                let app = state.appearance.get();
+                                let dark = app == AppearanceMode::Dark;
+                                if hovered.get() {
+                                    hover_surface_bg(app, state.glass_on.get())
+                                } else if is_blocked {
+                                    if dark {
+                                        rgba_u8(245, 158, 11, 0.09)
+                                    } else {
+                                        rgba_u8(194, 112, 0, 0.08)
+                                    }
+                                } else if is_current {
+                                    color_alpha(
+                                        tok(app, "primary"),
+                                        if dark { 0.12 } else { 0.08 },
+                                    )
+                                } else {
+                                    black_a(0.0)
+                                }
+                            })
+                            .border_color(move || {
+                                let app = state.appearance.get();
+                                let dark = app == AppearanceMode::Dark;
+                                if is_current {
+                                    color_alpha(
+                                        tok(app, "primary"),
+                                        if dark { 0.36 } else { 0.28 },
+                                    )
+                                } else {
+                                    black_a(0.0)
+                                }
+                            })
+                            .transition()
+                            .duration(move || scaled_ms(state.motion_mode.get(), HOVER_MS))
+                            .active(|s| s.scale(0.985))
+                            .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                            .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+                            .on_press(move || {
+                                on_dismiss();
+                                state.jump_to_agent(&ac);
+                            })
+                            .child(
                                 view()
                                     .flex_row()
                                     .items_center()
@@ -1076,7 +1209,7 @@ fn agents_popover(state: AppState) -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(5.5))
                                             .min_w(px(0.0))
                                             .flex_1()
                                             .when_some(p, |v, pr| {
@@ -1091,7 +1224,7 @@ fn agents_popover(state: AppState) -> impl IntoElement {
                                             .when(is_pinned, |v| {
                                                 v.child(icon(
                                                     IconName::Pin,
-                                                    10.0,
+                                                    9.5,
                                                     state.appearance,
                                                     "primary",
                                                 ))
@@ -1117,33 +1250,216 @@ fn agents_popover(state: AppState) -> impl IntoElement {
                                             ),
                                     )
                                     .child(
-                                        text(move || {
-                                            let base = status_label(state.locale.get(), status_key);
-                                            if let Some(ref bk) = blocked_kind
-                                                && a.status == crate::state::types::AgentStatus::Blocked
-                                            {
-                                                let k = match bk.as_str() {
-                                                    "permission" => state.t("agent.blocked.permission"),
-                                                    "question" => state.t("agent.blocked.question"),
-                                                    "auth" => state.t("agent.blocked.auth"),
-                                                    _ => bk.as_str(),
-                                                };
-                                                format!("{base} · {k}")
-                                            } else {
-                                                base.to_owned()
-                                            }
-                                        })
-                                        .text_size(move || px(state.ui_caption_px()))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            tok(
-                                                state.appearance.get(),
-                                                agent_color_name(a.status),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .flex_shrink_0()
+                                            .when_some(pin_addr, |v, addr| {
+                                                v.child(dynamic(move || {
+                                                    if !hovered.get() && !is_pinned {
+                                                        return view().into_element();
+                                                    }
+                                                    let addr_c = addr.clone();
+                                                    let act_hover = signal(false);
+                                                    view()
+                                                        .role(AccessibilityRole::Button)
+                                                        .label(move || {
+                                                            state.t(if is_pinned {
+                                                                "agent.unpin"
+                                                            } else {
+                                                                "agent.pin"
+                                                            })
+                                                        })
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(5.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(move || {
+                                                            if act_hover.get() {
+                                                                hover_surface_bg(
+                                                                    state.appearance.get(),
+                                                                    state.glass_on.get(),
+                                                                )
+                                                            } else {
+                                                                black_a(0.0)
+                                                            }
+                                                        })
+                                                        .transition()
+                                                        .duration(move || {
+                                                            scaled_ms(
+                                                                state.motion_mode.get(),
+                                                                HOVER_MS,
+                                                            )
+                                                        })
+                                                        .active(|s| s.scale(0.90))
+                                                        .on_mouse_enter(move |_: &MouseEvent| {
+                                                            act_hover.set(true)
+                                                        })
+                                                        .on_mouse_leave(move |_: &MouseEvent| {
+                                                            act_hover.set(false)
+                                                        })
+                                                        .on_press(move || {
+                                                            state.pin_agent(&addr_c, !is_pinned)
+                                                        })
+                                                        .child(icon(
+                                                            if is_pinned {
+                                                                IconName::PinOff
+                                                            } else {
+                                                                IconName::Pin
+                                                            },
+                                                            10.0,
+                                                            state.appearance,
+                                                            "fg-muted",
+                                                        ))
+                                                        .into_element()
+                                                }))
+                                            })
+                                            .when_some(
+                                                if disable_unread { None } else { unread_addr },
+                                                |v, addr| {
+                                                    v.child(dynamic(move || {
+                                                        if !hovered.get() {
+                                                            return view().into_element();
+                                                        }
+                                                        let addr_c = addr.clone();
+                                                        let act_hover = signal(false);
+                                                        view()
+                                                            .role(AccessibilityRole::Button)
+                                                            .label(move || {
+                                                                state.t("agent.markUnread")
+                                                            })
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(5.0))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(move || {
+                                                                if act_hover.get() {
+                                                                    hover_surface_bg(
+                                                                        state.appearance.get(),
+                                                                        state.glass_on.get(),
+                                                                    )
+                                                                } else {
+                                                                    black_a(0.0)
+                                                                }
+                                                            })
+                                                            .transition()
+                                                            .duration(move || {
+                                                                scaled_ms(
+                                                                    state.motion_mode.get(),
+                                                                    HOVER_MS,
+                                                                )
+                                                            })
+                                                            .active(|s| s.scale(0.90))
+                                                            .on_mouse_enter(
+                                                                move |_: &MouseEvent| {
+                                                                    act_hover.set(true)
+                                                                },
+                                                            )
+                                                            .on_mouse_leave(
+                                                                move |_: &MouseEvent| {
+                                                                    act_hover.set(false)
+                                                                },
+                                                            )
+                                                            .on_press(move || {
+                                                                state.mark_agent_unread(
+                                                                    &addr_c, turn,
+                                                                )
+                                                            })
+                                                            .child(icon(
+                                                                IconName::Bell,
+                                                                10.0,
+                                                                state.appearance,
+                                                                "fg-muted",
+                                                            ))
+                                                            .into_element()
+                                                    }))
+                                                },
                                             )
-                                        }),
+                                            .child(if is_attach {
+                                                view()
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(move || {
+                                                        color_alpha(
+                                                            tok(state.appearance.get(), "primary"),
+                                                            0.14,
+                                                        )
+                                                    })
+                                                    .child(
+                                                        text(move || state.t("sidebar.attach"))
+                                                            .text_size(move || {
+                                                                px(state.ui_badge_px())
+                                                            })
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || {
+                                                                tok(
+                                                                    state.appearance.get(),
+                                                                    "primary",
+                                                                )
+                                                            }),
+                                                    )
+                                                    .into_element()
+                                            } else if is_current {
+                                                view()
+                                                    .px(px(5.5))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(move || {
+                                                        color_alpha(
+                                                            tok(state.appearance.get(), "primary"),
+                                                            0.15,
+                                                        )
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            state.t("agentsPopover.current")
+                                                        })
+                                                        .text_size(move || px(state.ui_badge_px()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || {
+                                                            tok(state.appearance.get(), "primary")
+                                                        }),
+                                                    )
+                                                    .into_element()
+                                            } else {
+                                                text(move || {
+                                                    let base =
+                                                        status_label(state.locale.get(), status_key);
+                                                    if let Some(ref bk) = blocked_kind
+                                                        && a.status == AgentStatus::Blocked
+                                                    {
+                                                        let k = match bk.as_str() {
+                                                            "permission" => {
+                                                                state.t("agent.blocked.permission")
+                                                            }
+                                                            "question" => {
+                                                                state.t("agent.blocked.question")
+                                                            }
+                                                            "auth" => state.t("agent.blocked.auth"),
+                                                            _ => bk.as_str(),
+                                                        };
+                                                        format!("{base} · {k}")
+                                                    } else {
+                                                        base.to_owned()
+                                                    }
+                                                })
+                                                .text_size(move || px(state.ui_caption_px()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    tok(
+                                                        state.appearance.get(),
+                                                        agent_color_name(a.status),
+                                                    )
+                                                })
+                                                .into_element()
+                                            }),
                                     ),
                             )
-                            .when(show_prog || !a.task.is_empty(), |v| {
+                            .when(show_prog || !a.task.is_empty() || !a.elapsed.is_empty(), |v| {
                                 v.child(
                                     view()
                                         .flex_row()
@@ -1153,8 +1469,10 @@ fn agents_popover(state: AppState) -> impl IntoElement {
                                         .child(
                                             text(if !a.task.is_empty() {
                                                 a.task
-                                            } else {
+                                            } else if show_prog {
                                                 prog_label.clone()
+                                            } else {
+                                                String::new()
                                             })
                                             .text_size(move || px(state.ui_small_px()))
                                             .text_color(move || {
@@ -1164,68 +1482,42 @@ fn agents_popover(state: AppState) -> impl IntoElement {
                                             .flex_1()
                                             .min_w(px(0.0)),
                                         )
-                                        .child(
-                                            text(a.elapsed)
-                                                .text_size(move || px(state.ui_caption_px()))
-                                                .text_color(move || {
-                                                    tok(state.appearance.get(), "fg-dim")
-                                                })
-                                                .flex_shrink_0(),
-                                        ),
+                                        .when(!a.elapsed.is_empty(), |row| {
+                                            row.child(
+                                                text(a.elapsed)
+                                                    .text_size(move || px(state.ui_caption_px()))
+                                                    .text_color(move || {
+                                                        tok(state.appearance.get(), "fg-dim")
+                                                    })
+                                                    .flex_shrink_0(),
+                                            )
+                                        }),
                                 )
                             });
-                    if a_menu.hc_address.is_some() {
-                        col = col.child(glass_context_menu(
-                            state,
-                            188.0,
-                            row_card,
-                            None::<fn()>,
-                            move || {
-                                let Some(addr) = a_menu.hc_address.clone() else {
-                                    return view().into_element();
-                                };
-                                let addr_pin = addr.clone();
-                                let next_pin = !a_menu.pinned;
-                                let addr_ur = addr;
-                                let turn = a_menu.turn;
-                                let disable_unread = matches!(
-                                    a_menu.status,
-                                    crate::state::types::AgentStatus::Working
-                                        | crate::state::types::AgentStatus::Blocked
-                                );
-                                view()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(glass_menu_item(
-                                        state,
-                                        Some(if next_pin { IconName::Pin } else { IconName::PinOff }),
-                                        state
-                                            .t(if next_pin {
-                                                "agent.pin"
-                                            } else {
-                                                "agent.unpin"
-                                            })
-                                            .to_owned(),
-                                        false,
-                                        false,
-                                        move || state.pin_agent(&addr_pin, next_pin),
-                                    ))
-                                    .child(glass_menu_item(
-                                        state,
-                                        Some(IconName::Bell),
-                                        state.t("agent.markUnread").to_owned(),
-                                        disable_unread,
-                                        false,
-                                        move || state.mark_agent_unread(&addr_ur, turn),
-                                    ))
-                                    .into_element()
-                            },
-                        ));
-                    } else {
                         col = col.child(row_card);
                     }
-                }
-                col.into_element()
+                    col.into_element()
+                })),
+        )
+}
+
+fn agents_popover(state: AppState) -> impl IntoElement {
+    backdrop(
+        state,
+        "bottomLeft",
+        view()
+            .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
+            .p(px(5.0))
+            .relative()
+            .child(card_surface_layer_curved(
+                12.0,
+                BorderCurve::Continuous,
+                move || overlay_bg(state.appearance.get(), state.glass_on.get(), false),
+                move || overlay_shadow(state.appearance.get(), state.glass_on.get(), false),
+            ))
+            .child(agents_popover_panel(state, move || {
+                state.overlay.set(OverlayKind::None);
             })),
     )
 }
