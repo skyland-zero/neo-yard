@@ -3,7 +3,7 @@ exclude = ["rust"]
 
 [package]
 name = "yard-mobile"
-version = "0.0.27"
+version = "0.0.28"
 edition = "2024"
 publish = false
 
