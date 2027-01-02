@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "yard-agent"
-version = "0.1.0"
+version = "0.0.34"
 dependencies = [
  "serde_json",
  "yard-backend",

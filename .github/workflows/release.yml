@@ -1,5 +1,5 @@
 # Builds Neo Yard desktop packages, Android arm64-v8a APK, and standalone `yard-agent` binaries.
-# - Pushing a tag `vX.Y.Z` (matching Cargo.toml, nsh.json, mobile/Cargo.toml, and mobile/nsh.json)
+# - Pushing a tag `vX.Y.Z` (matching Cargo.toml, nsh.json, mobile/Cargo.toml, mobile/nsh.json, and crates/yard-agent/Cargo.toml)
 #   publishes a full GitHub Release (desktop + Android + yard-agent).
 # - Pushing a tag `android-vX.Y.Z` (matching mobile/Cargo.toml and mobile/nsh.json) builds and
 #   publishes an Android-only GitHub Release, including Android-only latest.json/latest-mirror.json.
@@ -117,8 +117,8 @@ jobs:
                 release_tag="$GITHUB_REF_NAME"
                 ;;
               v*)
-                if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
-                  echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+                if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ] || [ "$cargo_ver" != "$agent_ver" ]; then
+                  echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver), crates/yard-agent/Cargo.toml ($agent_ver)"
                   exit 1
                 fi
                 tag_ver="${GITHUB_REF_NAME#v}"
@@ -156,8 +156,8 @@ jobs:
               fi
             elif [ "$target" = "all" ]; then
               release_kind="all"
-              if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
-                echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+              if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ] || [ "$cargo_ver" != "$agent_ver" ]; then
+                echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver), crates/yard-agent/Cargo.toml ($agent_ver)"
                 exit 1
               fi
               version="$cargo_ver"
@@ -167,8 +167,8 @@ jobs:
               exit 1
             fi
           else
-            if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ]; then
-              echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver)"
+            if [ "$cargo_ver" != "$nsh_ver" ] || [ "$cargo_ver" != "$mob_cargo_ver" ] || [ "$cargo_ver" != "$mob_nsh_ver" ] || [ "$cargo_ver" != "$agent_ver" ]; then
+              echo "::error::Version mismatch: Cargo.toml ($cargo_ver), nsh.json ($nsh_ver), mobile/Cargo.toml ($mob_cargo_ver), mobile/nsh.json ($mob_nsh_ver), crates/yard-agent/Cargo.toml ($agent_ver)"
               exit 1
             fi
             version="$cargo_ver"
