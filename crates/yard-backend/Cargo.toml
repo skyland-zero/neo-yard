@@ -15,6 +15,7 @@ serde_json.workspace = true
 encoding_rs.workspace = true
 ignore.workspace = true
 regex.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

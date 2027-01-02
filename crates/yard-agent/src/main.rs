@@ -34,7 +34,11 @@ fn handle(
             hostname: std::env::var("HOSTNAME")
                 .or_else(|_| std::env::var("COMPUTERNAME"))
                 .ok(),
-            features: vec![yard_core::FEATURE_TRANSCRIPT_WATCH.to_owned()],
+            features: vec![
+                yard_core::FEATURE_TRANSCRIPT_WATCH.to_owned(),
+                yard_core::FEATURE_IMAGE_THUMBNAIL.to_owned(),
+                yard_core::FEATURE_UPLOAD_BYTES.to_owned(),
+            ],
         })),
         AgentRequest::ListDir { path } => Ok(AgentResponse::DirEntries {
             entries: read_dir_entries(&path)?,
@@ -52,6 +56,15 @@ fn handle(
         }
         AgentRequest::ReadFileBytes { path, max_bytes } => Ok(AgentResponse::FileBytes(
             files::read_file_bytes_local(&path, max_bytes)?,
+        )),
+        AgentRequest::ReadImageThumbnail { path, max_edge } => Ok(AgentResponse::ImageThumbnail(
+            files::read_image_thumbnail_local(&path, max_edge)?,
+        )),
+        AgentRequest::WriteUploadedFile {
+            filename,
+            content_base64,
+        } => Ok(AgentResponse::UploadedFile(
+            files::write_uploaded_file_local(&filename, &content_base64)?,
         )),
         AgentRequest::ReadFileChunk { path, offset, len } => Ok(AgentResponse::FileChunk(
             files::read_file_chunk_local(&path, offset, len)?,

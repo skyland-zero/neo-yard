@@ -965,6 +965,80 @@ impl MobileCore {
         self.transcript_watch_capability(host_id).unwrap_or(false)
     }
 
+    /// Return `(supports_image_thumbnail, supports_upload_bytes)` for `host_id`.
+    pub fn image_capabilities(&self, host_id: Option<&str>) -> Result<(bool, bool), String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.ping() {
+            Ok(info) => Ok((
+                info.features
+                    .iter()
+                    .any(|f| f == yard_core::FEATURE_IMAGE_THUMBNAIL),
+                info.features
+                    .iter()
+                    .any(|f| f == yard_core::FEATURE_UPLOAD_BYTES),
+            )),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Fetch a resized thumbnail preview from the remote `yard-agent`.
+    pub fn read_image_thumbnail(
+        &self,
+        host_id: Option<&str>,
+        path: &str,
+        max_edge: u32,
+    ) -> Result<yard_core::ImageThumbnailMeta, String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.read_image_thumbnail(path, max_edge) {
+            Ok(thumb) => Ok(thumb),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Fetch raw file bytes (base64) from the remote `yard-agent`.
+    pub fn read_file_bytes(
+        &self,
+        host_id: Option<&str>,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<yard_core::FileBytesMeta, String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.read_file_bytes(path, max_bytes) {
+            Ok(meta) => Ok(meta),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Upload an image payload to the remote host's Neo Yard upload cache.
+    pub fn write_uploaded_file(
+        &self,
+        host_id: Option<&str>,
+        filename: &str,
+        content_base64: &str,
+    ) -> Result<yard_core::UploadedFileMeta, String> {
+        let id = self.resolve_host_id(host_id)?;
+        let backend = self.backend_for(Some(&id))?;
+        match backend.write_uploaded_file(filename, content_base64) {
+            Ok(meta) => Ok(meta),
+            Err(err) => {
+                self.note_transport_error(&id, backend.connection_id(), &err);
+                Err(err)
+            }
+        }
+    }
+
     /// Open a dedicated `yard-agent --watch` SSH channel for `path`.
     pub fn open_transcript_watch(
         &self,

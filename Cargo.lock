@@ -4834,6 +4834,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "ignore",
+ "image",
  "regex",
  "serde",
  "serde_json",

@@ -20,13 +20,19 @@ fn silent_cmd(program: &str) -> Command {
 use encoding_rs::{BIG5, EUC_KR, Encoding, GB18030, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use yard_core::{
     FileBytesMeta, FileChunkMeta, FileContentMeta, GitBinaryDiff, GitChange, GitFileDiff,
-    GitStatusInfo, SaveFileResult,
+    GitStatusInfo, ImageThumbnailMeta, SaveFileResult, UploadedFileMeta,
 };
 
 /// Maximum text file size loaded for full editing / diffing (8 MiB).
 pub const MAX_EDIT_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum binary image / PDF payload transferred for inline preview or image diff (32 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum binary upload payload accepted by `write_uploaded_file` (20 MiB).
+pub const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum decoded image dimension accepted by `read_image_thumbnail` (bomb guard).
+const MAX_THUMB_SOURCE_DIM: u32 = 8192;
+/// Maximum decoder allocation allowed by `read_image_thumbnail` (64 MiB).
+const MAX_THUMB_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 /// Maximum byte length returned by a single `read_file_chunk` call (512 KiB).
 pub const MAX_CHUNK_BYTES: u64 = 512 * 1024;
 
@@ -477,6 +483,194 @@ pub fn read_file_bytes_local(path: &str, max_bytes: u64) -> Result<FileBytesMeta
         content_base64: crate::encode_base64_standard(&bytes),
         size: actual,
         truncated: false,
+    })
+}
+
+/// Generate a compact resized thumbnail for inline chat preview so mobile clients
+/// never download multi-megabyte originals until the user explicitly taps to view.
+pub fn read_image_thumbnail_local(path: &str, max_edge: u32) -> Result<ImageThumbnailMeta, String> {
+    let p = Path::new(path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("stat `{path}` failed: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("`{path}` is a directory"));
+    }
+    let orig_size = meta.len();
+    if orig_size == 0 {
+        return Err(format!("image `{path}` is empty"));
+    }
+    if orig_size > MAX_IMAGE_BYTES {
+        return Err(format!("image `{path}` exceeds {MAX_IMAGE_BYTES} bytes"));
+    }
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" {
+        if orig_size > 256 * 1024 {
+            return Err(format!("svg `{path}` too large for inline preview"));
+        }
+        let bytes = std::fs::read(p).map_err(|e| format!("read `{path}` failed: {e}"))?;
+        return Ok(ImageThumbnailMeta {
+            mime: "image/svg+xml".to_owned(),
+            width: 0,
+            height: 0,
+            orig_width: 0,
+            orig_height: 0,
+            orig_size,
+            content_base64: crate::encode_base64_standard(&bytes),
+        });
+    }
+
+    let mut reader = image::ImageReader::open(p)
+        .map_err(|e| format!("open image `{path}` failed: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("detect image format `{path}` failed: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_THUMB_DECODE_ALLOC);
+    reader.limits(limits);
+
+    let img = reader
+        .decode()
+        .map_err(|e| format!("decode image `{path}` failed: {e}"))?;
+    let orig_width = img.width();
+    let orig_height = img.height();
+    let cap = max_edge.clamp(64, 1024);
+    let thumb = if orig_width > cap || orig_height > cap {
+        img.thumbnail(cap, cap)
+    } else {
+        img
+    };
+    let width = thumb.width();
+    let height = thumb.height();
+    let has_alpha = thumb.color().has_alpha();
+    let mut out = Vec::new();
+    let mime = if has_alpha {
+        let mut cursor = std::io::Cursor::new(&mut out);
+        thumb
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| format!("encode png thumbnail `{path}` failed: {e}"))?;
+        "image/png"
+    } else {
+        let rgb = thumb.to_rgb8();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+        enc.encode_image(&rgb)
+            .map_err(|e| format!("encode jpeg thumbnail `{path}` failed: {e}"))?;
+        "image/jpeg"
+    };
+    Ok(ImageThumbnailMeta {
+        mime: mime.to_owned(),
+        width,
+        height,
+        orig_width,
+        orig_height,
+        orig_size,
+        content_base64: crate::encode_base64_standard(&out),
+    })
+}
+
+fn uploads_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(dir).join("neo-yard").join("uploads");
+        }
+        return std::env::temp_dir().join("neo-yard-uploads");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("neo-yard").join("uploads");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("neo-yard")
+                .join("uploads");
+        }
+        std::env::temp_dir().join("neo-yard-uploads")
+    }
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("image.png")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem_and_ext = cleaned.trim_matches('.');
+    let (stem, ext) = match stem_and_ext.rsplit_once('.') {
+        Some((s, e)) => (s, e.to_ascii_lowercase()),
+        None => (stem_and_ext, "png".to_owned()),
+    };
+    let safe_ext = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => ext,
+        _ => "png".to_owned(),
+    };
+    let safe_stem: String = if stem.is_empty() {
+        "image".to_owned()
+    } else {
+        stem.chars().take(48).collect()
+    };
+    format!("{safe_stem}.{safe_ext}")
+}
+
+/// Atomically persist an uploaded binary image into the host's Neo Yard upload cache
+/// directory so remote CLI sessions can read it by path.
+pub fn write_uploaded_file_local(
+    filename: &str,
+    content_base64: &str,
+) -> Result<UploadedFileMeta, String> {
+    let bytes = crate::decode_base64_standard(content_base64)?;
+    if bytes.is_empty() {
+        return Err("uploaded image is empty".to_owned());
+    }
+    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+        return Err(format!("uploaded image exceeds {MAX_UPLOAD_BYTES} bytes"));
+    }
+    let dir = uploads_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("create upload dir `{}` failed: {e}", dir.display()))?;
+    let safe_name = sanitize_upload_filename(filename);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let target = dir.join(format!("yard-{ts_ms}-{pid}-{safe_name}"));
+    let tmp = temp_sibling_path(&target);
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("create temp upload `{}` failed: {e}", tmp.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write temp upload `{}` failed: {e}", tmp.display()))?;
+        f.flush()
+            .map_err(|e| format!("flush temp upload `{}` failed: {e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("commit upload `{}` failed: {e}", target.display())
+    })?;
+    Ok(UploadedFileMeta {
+        path: target.to_string_lossy().into_owned(),
+        size: bytes.len() as u64,
     })
 }
 
@@ -1103,5 +1297,46 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(meta.encoding, "Shift_JIS");
         assert_eq!(meta.content, "こんにちはテスト\n");
+    }
+
+    #[test]
+    fn image_thumbnail_resizes_and_preserves_alpha_and_upload_sanitizes_name() {
+        // 1. Opaque 1200x600 image -> JPEG thumbnail <= 480px wide, 2:1 aspect preserved.
+        let opaque_path = temp_test_file("thumb_opaque").with_extension("png");
+        let opaque = image::RgbImage::from_fn(1200, 600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        opaque.save(&opaque_path).unwrap();
+        let thumb = read_image_thumbnail_local(opaque_path.to_str().unwrap(), 480).unwrap();
+        let _ = std::fs::remove_file(&opaque_path);
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(thumb.orig_width, 1200);
+        assert_eq!(thumb.orig_height, 600);
+        assert_eq!(thumb.width, 480);
+        assert_eq!(thumb.height, 240);
+        assert!(thumb.orig_size > 0);
+        assert!(!thumb.content_base64.is_empty());
+
+        // 2. Transparent RGBA image -> PNG thumbnail preserving alpha.
+        let alpha_path = temp_test_file("thumb_alpha").with_extension("png");
+        let alpha = image::RgbaImage::from_fn(800, 400, |x, _| {
+            image::Rgba([255, 0, 0, if x < 400 { 0 } else { 255 }])
+        });
+        alpha.save(&alpha_path).unwrap();
+        let athumb = read_image_thumbnail_local(alpha_path.to_str().unwrap(), 320).unwrap();
+        let _ = std::fs::remove_file(&alpha_path);
+        assert_eq!(athumb.mime, "image/png");
+        assert_eq!(athumb.width, 320);
+        assert_eq!(athumb.height, 160);
+
+        // 3. Upload sanitizes path traversal & unknown extensions and stores exact bytes.
+        let raw = b"fake-png-bytes";
+        let b64 = crate::encode_base64_standard(raw);
+        let uploaded = write_uploaded_file_local("../../evil/my shot?.exe", &b64).unwrap();
+        let p = Path::new(&uploaded.path);
+        assert!(p.file_name().unwrap().to_string_lossy().ends_with("my_shot_.png"));
+        assert_eq!(std::fs::read(p).unwrap(), raw);
+        assert_eq!(uploaded.size, raw.len() as u64);
+        let _ = std::fs::remove_file(p);
     }
 }

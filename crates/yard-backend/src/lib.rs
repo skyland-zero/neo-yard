@@ -242,6 +242,22 @@ pub trait HostBackend: Send + Sync {
         encoding: Option<&str>,
     ) -> Result<FileContentMeta, String>;
     fn read_file_bytes(&self, path: &str, max_bytes: u64) -> Result<FileBytesMeta, String>;
+    fn read_image_thumbnail(
+        &self,
+        path: &str,
+        max_edge: u32,
+    ) -> Result<yard_core::ImageThumbnailMeta, String> {
+        let _ = (path, max_edge);
+        Err("image thumbnail unsupported by backend".to_owned())
+    }
+    fn write_uploaded_file(
+        &self,
+        filename: &str,
+        content_base64: &str,
+    ) -> Result<yard_core::UploadedFileMeta, String> {
+        let _ = (filename, content_base64);
+        Err("image upload unsupported by backend".to_owned())
+    }
     fn read_file_chunk(&self, path: &str, offset: u64, len: u64) -> Result<FileChunkMeta, String>;
     fn write_file(
         &self,
@@ -335,7 +351,10 @@ impl HostBackend for LocalBackend {
             hostname: std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .ok(),
-            features: vec![],
+            features: vec![
+                yard_core::FEATURE_IMAGE_THUMBNAIL.to_owned(),
+                yard_core::FEATURE_UPLOAD_BYTES.to_owned(),
+            ],
         })
     }
 
@@ -361,6 +380,22 @@ impl HostBackend for LocalBackend {
 
     fn read_file_bytes(&self, path: &str, max_bytes: u64) -> Result<FileBytesMeta, String> {
         files::read_file_bytes_local(path, max_bytes)
+    }
+
+    fn read_image_thumbnail(
+        &self,
+        path: &str,
+        max_edge: u32,
+    ) -> Result<yard_core::ImageThumbnailMeta, String> {
+        files::read_image_thumbnail_local(path, max_edge)
+    }
+
+    fn write_uploaded_file(
+        &self,
+        filename: &str,
+        content_base64: &str,
+    ) -> Result<yard_core::UploadedFileMeta, String> {
+        files::write_uploaded_file_local(filename, content_base64)
     }
 
     fn read_file_chunk(&self, path: &str, offset: u64, len: u64) -> Result<FileChunkMeta, String> {
@@ -838,6 +873,38 @@ impl HostBackend for StdioAgentBackend {
         }
     }
 
+    fn read_image_thumbnail(
+        &self,
+        path: &str,
+        max_edge: u32,
+    ) -> Result<yard_core::ImageThumbnailMeta, String> {
+        match self.call(AgentRequest::ReadImageThumbnail {
+            path: path.to_owned(),
+            max_edge,
+        })? {
+            AgentResponse::ImageThumbnail(thumb) => Ok(thumb),
+            other => Err(format!(
+                "unexpected response to read_image_thumbnail: {other:?}"
+            )),
+        }
+    }
+
+    fn write_uploaded_file(
+        &self,
+        filename: &str,
+        content_base64: &str,
+    ) -> Result<yard_core::UploadedFileMeta, String> {
+        match self.call(AgentRequest::WriteUploadedFile {
+            filename: filename.to_owned(),
+            content_base64: content_base64.to_owned(),
+        })? {
+            AgentResponse::UploadedFile(meta) => Ok(meta),
+            other => Err(format!(
+                "unexpected response to write_uploaded_file: {other:?}"
+            )),
+        }
+    }
+
     fn write_file(
         &self,
         path: &str,
@@ -1051,7 +1118,10 @@ mod tests {
                         os: "linux".into(),
                         arch: "x86_64".into(),
                         hostname: Some("pipe".into()),
-                        features: vec![],
+                        features: vec![
+                yard_core::FEATURE_IMAGE_THUMBNAIL.to_owned(),
+                yard_core::FEATURE_UPLOAD_BYTES.to_owned(),
+            ],
                     })),
                 };
                 let wire = format!("{}\n", serde_json::to_string(&reply).unwrap());
@@ -1096,7 +1166,10 @@ mod tests {
                     os: "linux".into(),
                     arch: "x86_64".into(),
                     hostname: Some("pipe".into()),
-                    features: vec![],
+                    features: vec![
+                yard_core::FEATURE_IMAGE_THUMBNAIL.to_owned(),
+                yard_core::FEATURE_UPLOAD_BYTES.to_owned(),
+            ],
                 })),
             };
             writing_reply(&mut writer, &reply);

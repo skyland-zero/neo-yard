@@ -1,20 +1,25 @@
 //! Chat transcript: iMessage-blue user bubbles, collapsible thinking pills,
 //! tool call cards with diff stats and expandable output, and assistant text.
 
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use nsh_core::{LayoutAnimation, LayoutTransition};
 
+use crate::images::{
+    MAX_IMAGES_PER_ROW, extract_image_paths_from_markdown, extract_image_paths_from_text,
+    extract_image_paths_from_tool, format_image_meta, image_filename, thumbnail_display_size,
+};
 use crate::models::{
     AgentStatus, ChatItem, MobileTab, PanelMode, SessionDisplayMode, ToolStatus, TranscriptStatus,
 };
-use crate::state::AppState;
+use crate::state::{AppState, ImageThumbState, image_cache_key};
 use crate::theme::{
     FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
     spring_for, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::{working_card_glow, working_shimmer_line};
-use crate::ui::{CardRim, PillTone, action_pill, box_shadow, content_card};
+use crate::ui::{CardRim, PillTone, action_pill, box_shadow, content_card, press_fx};
 
 /// Continuous chat indicators only animate while the Chat pane is actually
 /// visible (phone Agent tab or tablet split).
@@ -2184,6 +2189,313 @@ fn should_follow_dock_growth(old_h: f32, new_h: f32, near_end: bool) -> bool {
     near_end && new_h > old_h + 1.0
 }
 
+fn resolve_image_path(cwd: Option<&str>, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_abs_posix = trimmed.starts_with('/');
+    let is_abs_win = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
+    if is_abs_posix || is_abs_win {
+        return trimmed.to_owned();
+    }
+    let Some(base) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_owned();
+    };
+    let use_backslash = base.contains('\\') && !base.contains('/');
+    let sep = if use_backslash { '\\' } else { '/' };
+    let mut base_clean = base.trim_end_matches(['/', '\\']).to_owned();
+    let mut stack: Vec<String> = Vec::new();
+    let prefix = if use_backslash && base_clean.len() >= 2 && base_clean.as_bytes()[1] == b':' {
+        let p = base_clean[..2].to_owned();
+        base_clean = base_clean[2..].trim_start_matches(['/', '\\']).to_owned();
+        p
+    } else if base_clean.starts_with('/') {
+        base_clean = base_clean.trim_start_matches('/').to_owned();
+        "/".to_owned()
+    } else {
+        String::new()
+    };
+    for part in base_clean
+        .split(['/', '\\'])
+        .chain(trimmed.split(['/', '\\']))
+    {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            seg => stack.push(seg.to_owned()),
+        }
+    }
+    if prefix == "/" {
+        format!("/{}", stack.join("/"))
+    } else if !prefix.is_empty() {
+        if stack.is_empty() {
+            format!("{prefix}{sep}")
+        } else {
+            format!("{prefix}{sep}{}", stack.join(&sep.to_string()))
+        }
+    } else {
+        stack.join(&sep.to_string())
+    }
+}
+
+fn push_resolved_unique(out: &mut Vec<String>, cwd: Option<&str>, raw: &str) {
+    if out.len() >= MAX_IMAGES_PER_ROW {
+        return;
+    }
+    let resolved = resolve_image_path(cwd, raw);
+    if !resolved.is_empty() && !out.iter().any(|existing| existing == &resolved) {
+        out.push(resolved);
+    }
+}
+
+fn collect_item_image_paths(item: &ChatItem, cwd: Option<&str>, out: &mut Vec<String>) {
+    if out.len() >= MAX_IMAGES_PER_ROW {
+        return;
+    }
+    match item {
+        ChatItem::User { text, .. } => {
+            for p in extract_image_paths_from_text(text) {
+                push_resolved_unique(out, cwd, &p);
+            }
+        }
+        ChatItem::Assistant { text, .. } => {
+            for p in extract_image_paths_from_markdown(text) {
+                push_resolved_unique(out, cwd, &p);
+            }
+            for p in extract_image_paths_from_text(text) {
+                push_resolved_unique(out, cwd, &p);
+            }
+        }
+        ChatItem::Tool {
+            summary,
+            output,
+            file_id,
+            ..
+        } => {
+            for p in extract_image_paths_from_tool(file_id.as_deref(), summary, output.as_deref()) {
+                push_resolved_unique(out, cwd, &p);
+            }
+        }
+        ChatItem::Thought { .. } | ChatItem::SystemNote { .. } | ChatItem::RawFallback { .. } => {}
+    }
+}
+
+fn extract_image_paths_from_row(row: &ChatRow, cwd: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    match row {
+        ChatRow::Item(item) => collect_item_image_paths(item, cwd, &mut out),
+        ChatRow::MinimalGroup { items, .. } | ChatRow::ToolGroup { items, .. } => {
+            for item in items {
+                collect_item_image_paths(item, cwd, &mut out);
+                if out.len() >= MAX_IMAGES_PER_ROW {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn chat_image_chip(
+    state: &AppState,
+    host_id: String,
+    path: String,
+    icon_name: IconName,
+    subtitle_key: &'static str,
+    is_error: bool,
+) -> AnyElement {
+    let name = image_filename(&path);
+    let st_open = state.clone();
+    let st_box = state.clone();
+    let st_ico = state.clone();
+    let st_name = state.clone();
+    let st_sub = state.clone();
+    let host_tap = host_id;
+    let path_tap = path;
+    press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(11.0))
+            .py(px(8.0))
+            .max_w(px(236.0))
+            .rounded(px(12.0))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .style_with(move |s| {
+                let p = st_box.palette.get();
+                s.bg(p.island).border_color(if is_error {
+                    with_alpha(p.error, 0.35)
+                } else {
+                    p.glass_border
+                })
+            })
+            .on_press(move || st_open.open_image_viewer(&host_tap, &path_tap))
+            .child(icon(icon_name, 16.0, move || {
+                let p = st_ico.palette.get();
+                if is_error { p.error } else { p.primary }
+            }))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        text(name)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .number_of_lines(1)
+                            .text_color(move || st_name.palette.get().foreground),
+                    )
+                    .child({
+                        let st_sub_c = st_sub.clone();
+                        text(move || st_sub.t(subtitle_key))
+                            .text_size(px(10.5))
+                            .number_of_lines(1)
+                            .text_color(move || st_sub_c.palette.get().fg_muted)
+                    }),
+            ),
+        state,
+        0.96,
+        1.0,
+    )
+    .into_element()
+}
+
+fn chat_image_strip(
+    state: &AppState,
+    host_id: String,
+    paths: Vec<String>,
+    align_end: bool,
+) -> AnyElement {
+    // Trigger thumbnail fetches asynchronously outside the render pass so we
+    // never mutate reactive caches synchronously inside `dynamic(...)`.
+    {
+        let st_req = state.clone();
+        let host_req = host_id.clone();
+        let paths_req = paths.clone();
+        spawn(async move {
+            for p in &paths_req {
+                st_req.ensure_image_thumbnail(&host_req, p);
+            }
+        });
+    }
+
+    let mut strip = view()
+        .w(relative(1.0))
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.0))
+        .when(align_end, View::justify_end);
+
+    for path in paths {
+        let st_card = state.clone();
+        let host_card = host_id.clone();
+        let path_card = path.clone();
+        let key = image_cache_key(&host_card, &path_card);
+        strip = strip.child(dynamic(move || {
+            let thumb = st_card
+                .chat_image_thumbs
+                .with(|map| map.get(&key).cloned());
+            match thumb {
+                Some(ImageThumbState::Ready {
+                    uri,
+                    orig_width,
+                    orig_height,
+                    orig_size,
+                    ..
+                }) => {
+                    let (w, h) = thumbnail_display_size(orig_width, orig_height, 220.0, 220.0);
+                    let meta = format_image_meta(orig_width, orig_height, orig_size);
+                    let st_tap = st_card.clone();
+                    let st_bd = st_card.clone();
+                    let host_tap = host_card.clone();
+                    let path_tap = path_card.clone();
+                    let card_label = image_filename(&path_card);
+                    press_fx(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label(card_label)
+                            .relative()
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(14.0))
+                            .border_curve(BorderCurve::Continuous)
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(move || st_bd.palette.get().glass_border)
+                            .on_press(move || st_tap.open_image_viewer(&host_tap, &path_tap))
+                            .child(
+                                image(ImageSrc::from(uri))
+                                    .object_fit(nsh_core::ResizeMode::Cover)
+                                    .w(px(w))
+                                    .h(px(h)),
+                            )
+                            .when(!meta.is_empty(), |v| {
+                                v.child(
+                                    view()
+                                        .absolute()
+                                        .right(px(6.0))
+                                        .bottom(px(6.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgba_u8(12, 16, 22, 0.72))
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            text(meta)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgba_u8(248, 250, 252, 0.94)),
+                                        ),
+                                )
+                            }),
+                        &st_card,
+                        0.96,
+                        1.0,
+                    )
+                    .into_element()
+                }
+                Some(ImageThumbState::Unsupported) => chat_image_chip(
+                    &st_card,
+                    host_card.clone(),
+                    path_card.clone(),
+                    IconName::Image,
+                    "image.tapToView",
+                    false,
+                ),
+                Some(ImageThumbState::Failed(_)) => chat_image_chip(
+                    &st_card,
+                    host_card.clone(),
+                    path_card.clone(),
+                    IconName::Alert,
+                    "image.loadFailed",
+                    true,
+                ),
+                Some(ImageThumbState::Loading) | None => chat_image_chip(
+                    &st_card,
+                    host_card.clone(),
+                    path_card.clone(),
+                    IconName::Image,
+                    "image.loading",
+                    false,
+                ),
+            }
+        }));
+    }
+
+    strip.into_element()
+}
+
 pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
     // One stable, virtualized list for the whole app lifetime. It only reacts
     // to the active session's chat items (not terminal text/status changes),
@@ -2308,7 +2620,24 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
                     }
                     row_new && any_member_new
                 };
-                Some(match row {
+                let (host_id, cwd) = st.agents.with_untracked(|list| {
+                    list.iter()
+                        .find(|a| a.id == agent_id)
+                        .map(|a| {
+                            (
+                                a.machine_id.clone().unwrap_or_default(),
+                                a.project_cwd.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                });
+                let img_paths = if host_id.is_empty() {
+                    Vec::new()
+                } else {
+                    extract_image_paths_from_row(&row, cwd.as_deref())
+                };
+                let align_end = matches!(&row, ChatRow::Item(ChatItem::User { .. }));
+                let block = match row {
                     ChatRow::Item(item) => {
                         chat_block(&st, &item, animate, mode, latest_thought_id.as_deref())
                             .into_element()
@@ -2323,6 +2652,17 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
                             tool_group_card_block(&st, kind, &items, animate).into_element()
                         }
                     }
+                };
+                Some(if img_paths.is_empty() {
+                    block
+                } else {
+                    view()
+                        .w(relative(1.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(block)
+                        .child(chat_image_strip(&st, host_id, img_paths, align_end))
+                        .into_element()
                 })
             })
         },
@@ -3179,5 +3519,43 @@ mod tests {
         assert!(!should_follow_dock_growth(68.0, 68.5, true));
         assert!(!should_follow_dock_growth(108.0, 68.0, true));
         assert!(!should_follow_dock_growth(68.0, 120.0, false));
+    }
+
+    #[test]
+    fn resolves_and_extracts_row_image_paths() {
+        assert_eq!(
+            resolve_image_path(Some("/home/dev/app"), "./out/../shot.png"),
+            "/home/dev/app/shot.png"
+        );
+        assert_eq!(
+            resolve_image_path(Some("D:\\repo\\sub"), "..\\assets\\pic.webp"),
+            "D:\\repo\\assets\\pic.webp"
+        );
+        assert_eq!(
+            resolve_image_path(Some("/home/dev/app"), "/tmp/direct.png"),
+            "/tmp/direct.png"
+        );
+
+        let row = ChatRow::Item(ChatItem::Tool {
+            id: "t1".into(),
+            name: "Read".into(),
+            summary: "Read ./out/card.png".into(),
+            output: None,
+            status: ToolStatus::Done,
+            diff_stats: None,
+            file_id: Some("./out/card.png".into()),
+            diff: None,
+        });
+        assert_eq!(
+            extract_image_paths_from_row(&row, Some("/home/dev/app")),
+            vec!["/home/dev/app/out/card.png".to_owned()]
+        );
+
+        let thought = ChatRow::Item(ChatItem::Thought {
+            id: "th1".into(),
+            text: "Maybe inspect /tmp/noise.png later".into(),
+            duration: "1s".into(),
+        });
+        assert!(extract_image_paths_from_row(&thought, Some("/home/dev/app")).is_empty());
     }
 }

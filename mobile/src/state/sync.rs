@@ -357,6 +357,7 @@ impl AppState {
 
     pub(super) fn note_host_offline(&self, host_id: &str) {
         self.online_since.borrow_mut().remove(host_id);
+        self.host_image_caps.borrow_mut().remove(host_id);
     }
 
     pub(super) fn maybe_reset_reconnect_if_stable(&self, host_id: &str) {

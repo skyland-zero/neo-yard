@@ -7,6 +7,7 @@ pub mod anim;
 pub mod cache;
 pub mod core;
 pub mod i18n;
+pub mod images;
 pub mod models;
 pub mod session_status;
 pub mod settings;
@@ -24,9 +25,9 @@ use crate::state::AppState;
 use crate::theme::{ambient_base, ambient_blobs};
 use crate::ui::{tab_bar, toast};
 use crate::views::{
-    add_host_sheet, agent_panel, commit_sheet, context_sheet, model_switch_sheet,
-    new_session_sheet, regen_key_confirm_dialog, rename_host_sheet, settings_sheet,
-    tab_action_sheet, tablet_layout, update_sheet,
+    add_host_sheet, agent_panel, commit_sheet, context_sheet, image_viewer_sheet,
+    model_switch_sheet, new_session_sheet, regen_key_confirm_dialog, rename_host_sheet,
+    settings_sheet, tab_action_sheet, tablet_layout, update_sheet,
 };
 use crate::views::machines::machine_action_sheet;
 use crate::views::code_diff::code_diff;
@@ -290,6 +291,10 @@ pub fn App() -> impl IntoElement {
                 st.model_switch_open.set(false);
                 return true;
             }
+            if st.image_viewer_open.get_untracked() {
+                st.close_image_viewer();
+                return true;
+            }
             if st.context_sheet_open.get_untracked() {
                 st.context_sheet_open.set(false);
                 return true;
@@ -387,6 +392,7 @@ pub fn App() -> impl IntoElement {
     let st_term_compose = state.clone();
     let st_commit = state.clone();
     let st_regen_confirm = state.clone();
+    let st_image_viewer = state.clone();
     let st_toast = state.clone();
 
     view()
@@ -427,6 +433,7 @@ pub fn App() -> impl IntoElement {
         ))
         .child(commit_sheet(&st_commit, anim))
         .child(regen_key_confirm_dialog(&st_regen_confirm, anim.regen_confirm))
+        .child(image_viewer_sheet(&st_image_viewer, anim.image_viewer))
         .child(toast::toast(&st_toast, anim))
 }
 

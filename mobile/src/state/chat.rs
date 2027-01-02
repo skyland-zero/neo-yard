@@ -798,11 +798,109 @@ impl AppState {
 
     /// Immediate send (idle turn start, or "引导" steer while working).
     pub fn send_message_to(&self, target: AgentSession, text: &str, clear_draft: bool) {
+        let pending = if clear_draft {
+            self.pending_chat_images.get_untracked()
+        } else {
+            Vec::new()
+        };
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && pending.is_empty() {
             return;
         }
         if !self.session_is_writable(&target) {
+            return;
+        }
+        if self.uploading_chat_images.get_untracked() {
+            return;
+        }
+        if !pending.is_empty() {
+            let Some((host_id, address)) = live_target(&target) else {
+                self.show_toast("当前会话未连接到远端主机");
+                return;
+            };
+            let Some(core) = core_io::core() else {
+                self.show_toast("核心不可用，无法上传图片");
+                return;
+            };
+            let cached_caps = self.host_image_caps.borrow().get(&host_id).copied();
+            let draft_text = trimmed.to_owned();
+            let target_id = target.id.clone();
+            let upload_items: Vec<(String, String)> = pending
+                .iter()
+                .map(|img| (img.filename.clone(), img.content_base64.clone()))
+                .collect();
+            self.uploading_chat_images.set(true);
+            self.show_toast(self.t_untracked("image.uploading"));
+            let host_up = host_id.clone();
+            let host_epoch = self.host_epoch(&host_id);
+            let st_clear = self.clone();
+            let _ = address;
+            self.run_background_guarded(
+                move || -> Result<(Option<(bool, bool)>, Result<Vec<String>, String>), String> {
+                    let caps = match cached_caps {
+                        Some(c) => c,
+                        None => core.image_capabilities(Some(&host_up))?,
+                    };
+                    if !caps.1 {
+                        return Ok((Some(caps), Err("__UNSUPPORTED_UPLOAD__".to_owned())));
+                    }
+                    let mut paths = Vec::with_capacity(upload_items.len());
+                    for (name, b64) in upload_items {
+                        match core.write_uploaded_file(Some(&host_up), &name, &b64) {
+                            Ok(meta) => paths.push(meta.path),
+                            Err(err) => return Ok((Some(caps), Err(err))),
+                        }
+                    }
+                    Ok((Some(caps), Ok(paths)))
+                },
+                move |st| {
+                    st.uploading_chat_images.set(false);
+                },
+                move |st, res| {
+                    st.uploading_chat_images.set(false);
+                    if !st.epoch_is_current(&host_id, host_epoch) {
+                        return;
+                    }
+                    let (caps, upload_res) = match res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            st.show_toast(st.tf_untracked("image.uploadFailed", &[("err", &err)]));
+                            return;
+                        }
+                    };
+                    if let Some(c) = caps {
+                        st.host_image_caps.borrow_mut().insert(host_id.clone(), c);
+                    }
+                    match upload_res {
+                        Ok(remote_paths) => {
+                            let composed = crate::images::append_uploaded_images_to_prompt(
+                                &draft_text,
+                                &remote_paths,
+                            );
+                            st_clear.clear_pending_chat_images();
+                            if let Some(fresh) = st
+                                .agents
+                                .get_untracked()
+                                .into_iter()
+                                .find(|a| a.id == target_id)
+                            {
+                                st.send_message_to(fresh, &composed, clear_draft);
+                            } else {
+                                st.show_toast(st.tf_untracked(
+                                    "image.uploadFailed",
+                                    &[("err", "session closed")],
+                                ));
+                            }
+                        }
+                        Err(err) if err == "__UNSUPPORTED_UPLOAD__" => {
+                            st.show_toast(st.t_untracked("image.uploadUnsupported"));
+                        }
+                        Err(err) => {
+                            st.show_toast(st.tf_untracked("image.uploadFailed", &[("err", &err)]));
+                        }
+                    }
+                },
+            );
             return;
         }
         let n = self.next_seq();
@@ -928,7 +1026,8 @@ impl AppState {
     /// `alternate` is the long-press action (the opposite of the setting).
     pub fn submit_composer(&self, text: &str, alternate: bool) {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let has_images = !self.pending_chat_images.with_untracked(Vec::is_empty);
+        if trimmed.is_empty() && !has_images {
             return;
         }
         let Some(target) = self.active_agent.get_untracked() else {
@@ -942,7 +1041,7 @@ impl AppState {
             let machine = crate::session_status::machine_for_agent(&machines, &target);
             crate::session_status::resolve(&target, machine)
         };
-        if display == SessionDisplayState::Working {
+        if display == SessionDisplayState::Working && !has_images {
             let mode = self.compose_send_mode.get_untracked();
             let action = if alternate { mode.alternate() } else { mode };
             match action {

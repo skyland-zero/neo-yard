@@ -225,7 +225,10 @@ pub fn compose_bar(state: &AppState) -> View {
                 let working = session_status::active_session_display(&st_send_press)
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
                 let draft = st_send_press.active_compose_draft_now();
-                if working && draft.trim().is_empty() {
+                let has_images = !st_send_press
+                    .pending_chat_images
+                    .with_untracked(Vec::is_empty);
+                if working && draft.trim().is_empty() && !has_images {
                     st_send_press.stop_active_agent();
                     return;
                 }
@@ -235,9 +238,12 @@ pub fn compose_bar(state: &AppState) -> View {
                 let working = session_status::active_session_display(&st_send_long)
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
                 let draft = st_send_long.active_compose_draft_now();
-                if working && draft.trim().is_empty() {
+                let has_images = !st_send_long
+                    .pending_chat_images
+                    .with_untracked(Vec::is_empty);
+                if working && draft.trim().is_empty() && !has_images {
                     st_send_long.stop_active_agent();
-                } else if !draft.trim().is_empty() {
+                } else if !draft.trim().is_empty() || has_images {
                     st_send_long.submit_composer(&draft, true);
                 }
             })
@@ -248,9 +254,11 @@ pub fn compose_bar(state: &AppState) -> View {
                     .as_ref()
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
                 let blocked = display.as_ref().is_some_and(|d| d.blocks_compose());
-                let empty = st_send_style.active_compose_draft().trim().is_empty();
+                let uploading = st_send_style.uploading_chat_images.get();
+                let has_images = !st_send_style.pending_chat_images.with(Vec::is_empty);
+                let empty = st_send_style.active_compose_draft().trim().is_empty() && !has_images;
                 let stop_mode = working && empty;
-                let can_send = !empty && !blocked;
+                let can_send = !empty && !blocked && !uploading;
                 let bg = if stop_mode {
                     p.foreground
                 } else if can_send {
@@ -275,7 +283,8 @@ pub fn compose_bar(state: &AppState) -> View {
             .child(dynamic(move || {
                 let working = session_status::active_session_display(&st_send_icon)
                     .is_some_and(|d| matches!(d, SessionDisplayState::Working));
-                let empty = st_send_icon.active_compose_draft().trim().is_empty();
+                let has_images = !st_send_icon.pending_chat_images.with(Vec::is_empty);
+                let empty = st_send_icon.active_compose_draft().trim().is_empty() && !has_images;
                 if working && empty {
                     icon(IconName::Stop, 14.0, move || {
                         st_send_icon_stop.palette.get().ground
@@ -397,12 +406,119 @@ pub fn compose_bar(state: &AppState) -> View {
         },
     );
 
+    let st_pick = state.clone();
+    let st_pick_lbl = state.clone();
+    let st_pick_ico = state.clone();
+    let pick_btn = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .label(move || st_pick_lbl.t("image.pick"))
+            .w(px(30.0))
+            .h(px(34.0))
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .on_press(move || st_pick.pick_chat_images())
+            .child(icon(IconName::Image, 16.0, move || {
+                st_pick_ico.palette.get().fg_muted
+            })),
+        state,
+        0.90,
+        1.0,
+    );
+
+    let st_paste = state.clone();
+    let st_paste_lbl = state.clone();
+    let st_paste_ico = state.clone();
+    let paste_btn = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .label(move || st_paste_lbl.t("image.paste"))
+            .w(px(28.0))
+            .h(px(34.0))
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .on_press(move || st_paste.paste_chat_image())
+            .child(icon(IconName::Clipboard, 15.0, move || {
+                st_paste_ico.palette.get().fg_muted
+            })),
+        state,
+        0.90,
+        1.0,
+    );
+
+    let st_pending = state.clone();
+    let pending_images_row = dynamic(move || {
+        let items = st_pending.pending_chat_images.get();
+        if items.is_empty() {
+            return view().into_element();
+        }
+        let mut strip = view()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .pt(px(6.0))
+            .pr(px(6.0))
+            .pb(px(8.0));
+        for img in items {
+            let st_rm = st_pending.clone();
+            let st_rm_lbl = st_pending.clone();
+            let st_border = st_pending.clone();
+            let id_rm = img.id.clone();
+            strip = strip.child(
+                view()
+                    .relative()
+                    .w(px(56.0))
+                    .h(px(56.0))
+                    .flex_shrink_0()
+                    .child(
+                        image(nsh_core::element::ImageSrc::from(img.preview_uri))
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .rounded(px(10.0))
+                            .border_curve(BorderCurve::Continuous)
+                            .object_fit(nsh_core::ResizeMode::Cover)
+                            .border_1()
+                            .border_color(move || st_border.palette.get().glass_border),
+                    )
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label(move || st_rm_lbl.t("image.removePending"))
+                            .absolute()
+                            .top(px(-5.0))
+                            .right(px(-5.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgba_u8(15, 23, 42, 0.86))
+                            .border_1()
+                            .border_color(rgba_u8(255, 255, 255, 0.25))
+                            .on_press(move || st_rm.remove_pending_chat_image(&id_rm))
+                            .child(icon(IconName::Close, 10.0, || rgba_u8(255, 255, 255, 1.0))),
+                    ),
+            );
+        }
+        scroll()
+            .horizontal()
+            .scrollbar(false)
+            .keyboard_taps(KeyboardTaps::Handled)
+            .child(strip)
+            .into_element()
+    });
+
     let st_typing = state.clone();
     let opts = GlassOpts::new(radius::COMPOSE)
         .strong()
         .interactive()
         .tint_with(move || GlassTint::Composer {
-            typing: !st_typing.active_compose_draft().trim().is_empty(),
+            typing: !st_typing.active_compose_draft().trim().is_empty()
+                || !st_typing.pending_chat_images.with(Vec::is_empty),
         })
         .frosted(move || {
             // Keep the native Liquid Glass material mounted while the software
@@ -421,11 +537,21 @@ pub fn compose_bar(state: &AppState) -> View {
             .flex_col()
             .child(suggestion_row)
             .child(queue_row)
+            .child(pending_images_row)
             .child(
                 view()
                     .flex_row()
                     .items_end()
-                    .gap(px(10.0))
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .flex_shrink_0()
+                            .child(pick_btn)
+                            .child(paste_btn),
+                    )
                     // Multiline inputs top-align their text, so center the input box
                     // itself in a 36px single-line row; the send button stays bottom
                     // aligned once the draft grows.

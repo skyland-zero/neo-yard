@@ -30,6 +30,7 @@ mod chat;
 mod diff;
 mod helpers;
 mod i18n;
+mod images;
 mod machines;
 mod sessions;
 mod settings;
@@ -47,6 +48,9 @@ pub use helpers::{
     BracketedPasteTracker, apply_ssh_target_input, apply_terminal_latches,
     format_create_session_error, hc_key_name, live_target, parse_tofu_mismatch, short_pubkey,
     target_has_explicit_port,
+};
+pub use images::{
+    ImageFullState, ImageThumbState, ImageViewerTarget, PendingChatImage, image_cache_key,
 };
 use helpers::{
     advance_terminal_line_draft,
@@ -235,6 +239,18 @@ pub struct AppState {
     pub chat_can_jump_bottom: Signal<bool>,
     /// New messages/appends received while `chat_follow_mode` is `false`.
     pub chat_unread_count: Signal<u32>,
+    /// LRU-cached image thumbnails keyed by `host_id\x1fpath`.
+    pub chat_image_thumbs: Signal<HashMap<String, ImageThumbState>>,
+    /// LRU-cached full-resolution images keyed by `host_id\x1fpath`.
+    pub chat_image_fulls: Signal<HashMap<String, ImageFullState>>,
+    pub image_thumb_order: Rc<RefCell<std::collections::VecDeque<String>>>,
+    pub image_full_order: Rc<RefCell<std::collections::VecDeque<String>>>,
+    /// Per-host `(supports_image_thumbnail, supports_upload_bytes)` cache.
+    pub host_image_caps: Rc<RefCell<HashMap<String, (bool, bool)>>>,
+    pub image_viewer_open: Signal<bool>,
+    pub image_viewer_target: Signal<Option<ImageViewerTarget>>,
+    pub pending_chat_images: Signal<Vec<PendingChatImage>>,
+    pub uploading_chat_images: Signal<bool>,
     /// Whether the New Session sheet is showing its remote directory picker.
     pub new_session_dir_picker_open: Signal<bool>,
     pub detected_agents_by_host:
@@ -686,6 +702,15 @@ impl AppState {
             chat_follow_mode: signal(true),
             chat_can_jump_bottom: signal(false),
             chat_unread_count: signal(0),
+            chat_image_thumbs: signal(HashMap::new()),
+            chat_image_fulls: signal(HashMap::new()),
+            image_thumb_order: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            image_full_order: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            host_image_caps: Rc::new(RefCell::new(HashMap::new())),
+            image_viewer_open: signal(false),
+            image_viewer_target: signal(None),
+            pending_chat_images: signal(Vec::new()),
+            uploading_chat_images: signal(false),
             new_session_dir_picker_open: signal(false),
             detected_agents_by_host: signal(HashMap::new()),
             agents_probing_host: signal(None),

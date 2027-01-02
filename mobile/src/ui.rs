@@ -1359,6 +1359,7 @@ pub fn overlay_open(state: &AppState) -> bool {
         || state.settings_open.get()
         || state.update_sheet_open.get()
         || state.machine_action_open.get()
+        || state.image_viewer_open.get()
         || state.regen_key_confirm_open.get()
         || state.model_switch_open.get()
         || state.context_sheet_open.get()

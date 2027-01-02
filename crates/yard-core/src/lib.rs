@@ -13,6 +13,10 @@ pub const AGENT_PROTOCOL_VERSION: u32 = 6;
 
 /// `PingInfo::features` capability: `yard-agent --watch` streams transcript deltas.
 pub const FEATURE_TRANSCRIPT_WATCH: &str = "transcript_watch";
+/// `PingInfo::features` capability: `read_image_thumbnail` returns resized previews.
+pub const FEATURE_IMAGE_THUMBNAIL: &str = "image_thumbnail";
+/// `PingInfo::features` capability: `write_uploaded_file` stores uploaded binary images.
+pub const FEATURE_UPLOAD_BYTES: &str = "upload_bytes";
 
 /// Canonical identifier for a host machine (`"local"`, `"vps"`, `"wsl:ubuntu"`, ...).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -145,6 +149,27 @@ pub struct FileBytesMeta {
     pub content_base64: String,
     pub size: u64,
     pub truncated: bool,
+}
+
+/// Resized thumbnail preview returned by `read_image_thumbnail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageThumbnailMeta {
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub orig_size: u64,
+    pub content_base64: String,
+}
+
+/// Result returned by `write_uploaded_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedFileMeta {
+    pub path: String,
+    pub size: u64,
 }
 
 /// Paginated raw file chunk for Hex viewer and large-file browsing (`read_file_chunk`).
@@ -454,6 +479,14 @@ pub enum AgentRequest {
         path: String,
         max_bytes: u64,
     },
+    ReadImageThumbnail {
+        path: String,
+        max_edge: u32,
+    },
+    WriteUploadedFile {
+        filename: String,
+        content_base64: String,
+    },
     ReadFileChunk {
         path: String,
         offset: u64,
@@ -550,6 +583,8 @@ pub enum AgentResponse {
     Drives { drives: Vec<DriveEntry> },
     FileMeta(FileContentMeta),
     FileBytes(FileBytesMeta),
+    ImageThumbnail(ImageThumbnailMeta),
+    UploadedFile(UploadedFileMeta),
     FileChunk(FileChunkMeta),
     FileSaved(SaveFileResult),
     SearchResults(SearchResponse),

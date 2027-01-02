@@ -68,6 +68,7 @@ pub struct Anim {
     pub term_compose: AnimatedValue,
     pub commit_sheet: AnimatedValue,
     pub regen_confirm: AnimatedValue,
+    pub image_viewer: AnimatedValue,
     pub toast: AnimatedValue,
 
     pub tabbar_pill_x: AnimatedValue,
@@ -364,6 +365,7 @@ pub fn install(state: &AppState) -> Anim {
         term_compose: animated_value(0.0),
         commit_sheet: animated_value(0.0),
         regen_confirm: animated_value(0.0),
+        image_viewer: animated_value(0.0),
         toast: animated_value(0.0),
         tabbar_pill_x: animated_value(0.0),
         tabbar_track_w,
@@ -605,6 +607,7 @@ pub fn install(state: &AppState) -> Anim {
     bind_open(state, state.settings_open, anim.settings_sheet);
     bind_open(state, state.update_sheet_open, anim.update_sheet);
     bind_open(state, state.machine_action_open, anim.machine_action_sheet);
+    bind_open(state, state.image_viewer_open, anim.image_viewer);
     bind_open(state, state.model_switch_open, anim.model_sheet);
     bind_open(state, state.context_sheet_open, anim.context_sheet);
     bind_open(state, state.terminal_compose_open, anim.term_compose);

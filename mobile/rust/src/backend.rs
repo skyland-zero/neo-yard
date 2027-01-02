@@ -6,8 +6,8 @@ use std::sync::Arc;
 use yard_backend::{HostBackend, StdioAgentBackend};
 use yard_core::{
     DirEntry, DriveEntry, FileBytesMeta, FileChunkMeta, FileContentMeta, GitBinaryDiff, GitFileDiff,
-    GitStatusInfo, HostId, PingInfo, SaveFileResult, SearchResponse, TranscriptCandidate,
-    TranscriptCursor, TranscriptTailResult,
+    GitStatusInfo, HostId, ImageThumbnailMeta, PingInfo, SaveFileResult, SearchResponse,
+    TranscriptCandidate, TranscriptCursor, TranscriptTailResult, UploadedFileMeta,
 };
 
 /// Mobile-facing wrapper around a `yard-agent` stdio backend.
@@ -163,6 +163,22 @@ impl MobileAgentBackend {
         self.backend.read_file_bytes(path, max_bytes)
     }
 
+    pub fn read_image_thumbnail(
+        &self,
+        path: &str,
+        max_edge: u32,
+    ) -> Result<ImageThumbnailMeta, String> {
+        self.backend.read_image_thumbnail(path, max_edge)
+    }
+
+    pub fn write_uploaded_file(
+        &self,
+        filename: &str,
+        content_base64: &str,
+    ) -> Result<UploadedFileMeta, String> {
+        self.backend.write_uploaded_file(filename, content_base64)
+    }
+
     pub fn read_file_chunk(
         &self,
         path: &str,
@@ -302,6 +318,22 @@ impl HostBackend for MobileAgentBackend {
 
     fn read_file_bytes(&self, path: &str, max_bytes: u64) -> Result<FileBytesMeta, String> {
         self.backend.read_file_bytes(path, max_bytes)
+    }
+
+    fn read_image_thumbnail(
+        &self,
+        path: &str,
+        max_edge: u32,
+    ) -> Result<ImageThumbnailMeta, String> {
+        self.backend.read_image_thumbnail(path, max_edge)
+    }
+
+    fn write_uploaded_file(
+        &self,
+        filename: &str,
+        content_base64: &str,
+    ) -> Result<UploadedFileMeta, String> {
+        self.backend.write_uploaded_file(filename, content_base64)
     }
 
     fn read_file_chunk(
