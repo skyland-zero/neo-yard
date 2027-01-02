@@ -2109,7 +2109,6 @@ pub fn chat_view(state: &AppState) -> AnyElement {
 
     let st_list = state.clone();
     let st_gap = state.clone();
-    let st_dock_pb = state.clone();
     let list_ref = element_ref();
     let rows = nsh_core::element::list(
         move || chat_rows.with(|(_, _, _, _, rows)| rows.len()),
@@ -2172,9 +2171,12 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     })
     .estimated_item_size(px(96.0))
     .initial_scroll_at_end()
-    // Follow content growth immediately (no animated catch-up, which made
-    // streaming output visibly slide back to earlier rows) and keep rows
-    // scrolling underneath the floating top bar and quick tab strip.
+    // Follow content growth and viewport shrink immediately (no animated
+    // catch-up, which made streaming output visibly slide back to earlier
+    // rows). The dock sits below the list in normal flex flow, so status
+    // capsules, approval bars and the keyboard shrink this list's viewport and
+    // `follow_end` keeps the newest row above the dock. Rows still scroll
+    // underneath the floating top bar and quick tab strip.
     .follow_end(px(96.0))
     .scrollbar(false)
     .flex_1()
@@ -2186,13 +2188,9 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         left: px(0.0),
     })
     .content_padding_top(px(0.0))
-    .content_padding_bottom(move || {
-        // Reserve room for the floating dock (`bottom_dock`'s `pb(10.0)` +
-        // `chat_dock` including status pill + breathing room) plus the
-        // debounced keyboard lift so IME animations never relayout the list.
-        px((st_dock_pb.agent_dock_h.get() + st_dock_pb.settled_keyboard_lift.get() + 34.0)
-            .max(116.0))
-    })
+    // The dock is a sibling below the list now; only a small breathing gap is
+    // needed between the last row and the dock's own top edge.
+    .content_padding_bottom(px(12.0))
     .content_padding_x(px(0.0))
     .row_gap(move || {
         let st = st_gap.clone();
@@ -2206,15 +2204,11 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     .element_ref(&list_ref);
 
     // Jump to the newest message when switching sessions or when the active
-    // session's transcript first loads. Also keep following the bottom briefly
-    // after entering so an asynchronously mounted status pill (`Working` /
-    // `WaitingTranscript`) that grows `agent_dock_h` never covers the last
-    // message.
-    let settle_until = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+    // session's transcript first loads. The second pass catches rows whose
+    // measured height lands after the first layout commit.
     {
         let last_scroll = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
         let scroll_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
-        let settle_ref = settle_until.clone();
         effect(move || {
             let (id, len) = chat_rows.with(|(id, _, _, _, rows)| (id.clone(), rows.len()));
             let mut last = last_scroll.borrow_mut();
@@ -2223,9 +2217,6 @@ pub fn chat_view(state: &AppState) -> AnyElement {
             *last = (id.clone(), len);
             drop(last);
             if switched || populated {
-                settle_ref.set(Some(
-                    std::time::Instant::now() + std::time::Duration::from_millis(800),
-                ));
                 list_ref.scroll_to_end(false);
                 if len > 0 {
                     let g = scroll_seq.get().wrapping_add(1);
@@ -2242,48 +2233,16 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         });
     }
 
-    // Re-settle to the bottom when `agent_dock_h` grows right after entering a
-    // session (e.g. a Working status capsule mounting) or when the software
-    // keyboard finishes opening.
-    {
-        let st_dock = state.clone();
-        let prev_dock = std::rc::Rc::new(std::cell::Cell::new(
-            st_dock.agent_dock_h.get_untracked(),
-        ));
-        let prev_kb = std::rc::Rc::new(std::cell::Cell::new(
-            st_dock.settled_keyboard_lift.get_untracked(),
-        ));
-        let settle_ref = settle_until.clone();
-        effect(move || {
-            let dock_h = st_dock.agent_dock_h.get();
-            let kb = st_dock.settled_keyboard_lift.get();
-            let old_dock = prev_dock.replace(dock_h);
-            let old_kb = prev_kb.replace(kb);
-            let visible = st_dock.panel_mode.get_untracked() == PanelMode::Chat
-                && (st_dock.active_tab.get_untracked() == MobileTab::Agent
-                    || window().width.0 >= 700.0);
-            if !visible {
-                return;
-            }
-            let kb_opened = kb > old_kb + 1.0;
-            let dock_grew_on_enter = dock_h > old_dock + 1.0
-                && settle_ref
-                    .get()
-                    .is_some_and(|until| std::time::Instant::now() <= until);
-            if kb_opened || dock_grew_on_enter {
-                list_ref.scroll_to_end(false);
-            }
-        });
-    }
-
     // Explicitly jump past the newly inserted message whenever the user sends
-    // one (even if previously scrolled up). The updated dock height is
-    // followed by `follow_end` once the list rests at its end.
+    // one (even if previously scrolled up). The follow-up pass runs after the
+    // optimistic row, status capsule and keyboard layout have settled; it is
+    // cancelled by a newer send so only the newest message wins.
     {
         let st_send = state.clone();
         let last_seq = std::rc::Rc::new(std::cell::Cell::new(
             st_send.chat_scroll_to_end_seq.get_untracked(),
         ));
+        let follow_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
         effect(move || {
             let seq = st_send.chat_scroll_to_end_seq.get();
             if seq == last_seq.get() {
@@ -2297,6 +2256,15 @@ pub fn chat_view(state: &AppState) -> AnyElement {
                 return;
             }
             list_ref.scroll_to_end(false);
+            let g = follow_seq.get().wrapping_add(1);
+            follow_seq.set(g);
+            let seq_ref = follow_seq.clone();
+            spawn(async move {
+                timer(std::time::Duration::from_millis(80)).await;
+                if seq_ref.get() == g {
+                    list_ref.scroll_to_end(false);
+                }
+            });
         });
     }
 
@@ -2384,19 +2352,13 @@ pub fn chat_view(state: &AppState) -> AnyElement {
 
     let st_empty_ui = state.clone();
     let st_empty_pe = state.clone();
-    let st_empty_pb = state.clone();
     let empty_overlay = view()
         .absolute()
         .inset_0()
         .items_center()
         .justify_center()
         .pt(px(86.0))
-        .pb(move || {
-            px((st_empty_pb.agent_dock_h.get()
-                + st_empty_pb.settled_keyboard_lift.get()
-                + 34.0)
-                .max(116.0))
-        })
+        .pb(px(12.0))
         .pointer_events(move || {
             if empty_state.get().is_some()
                 && st_empty_pe.panel_mode.get() == PanelMode::Chat

@@ -208,9 +208,8 @@ pub struct AppState {
     pub new_session_host_id: Signal<String>,
     pub new_session_cwd: Signal<String>,
     pub new_session_project: Signal<Option<yard_core::tab_sync::TabProjectMeta>>,
-    pub agent_dock_h: Signal<f32>,
-    /// Debounced keyboard lift height used by heavy layout consumers (chat list
-    /// bottom padding and terminal PTY resize) so IME animations stay 120fps.
+    /// Debounced keyboard lift height used by terminal PTY resize and the
+    /// terminal compose sheet so IME animation frames never churn resize RPCs.
     pub settled_keyboard_lift: Signal<f32>,
     /// Incremented whenever the active chat view should scroll to the newest message (e.g. on send).
     pub chat_scroll_to_end_seq: Signal<u64>,
@@ -1894,7 +1893,6 @@ impl AppState {
             new_session_host_id: signal(String::new()),
             new_session_cwd: signal(String::new()),
             new_session_project: signal(None),
-            agent_dock_h: signal(88.0),
             settled_keyboard_lift: signal(0.0),
             chat_scroll_to_end_seq: signal(0),
             new_session_dir_picker_open: signal(false),

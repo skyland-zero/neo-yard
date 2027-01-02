@@ -34,7 +34,8 @@ pub struct Anim {
     pub agent_s: AnimatedValue,
     pub agent_o: AnimatedValue,
     pub agent_visible: AnimatedValue,
-    /// Native UI-thread vertical offset (`-keyboard_lift`) for `bottom_dock`.
+    /// Native UI-thread vertical offset (`-keyboard_lift`) for the Terminal
+    /// KeyStrip dock.
     pub keyboard_y: AnimatedValue,
 
     /// 0 = chat, 1 = terminal.
@@ -479,11 +480,12 @@ pub fn install(state: &AppState) -> Anim {
         });
     }
 
-    // Native UI-thread keyboard avoidance for `bottom_dock`: when the platform
-    // delivers a target height with `keyboard_duration() > 0`, animate smoothly
-    // on the UI thread; when Android `WindowInsetsAnimation` streams per-frame
-    // heights (`duration == 0`), track each frame via GPU transform with zero
-    // Taffy layout passes.
+    // Native UI-thread keyboard avoidance for the Terminal KeyStrip dock: when
+    // the platform delivers a target height with `keyboard_duration() > 0`,
+    // animate smoothly on the UI thread; when Android `WindowInsetsAnimation`
+    // streams per-frame heights (`duration == 0`), track each frame via GPU
+    // transform with zero Taffy layout passes. The Chat transcript/dock use
+    // the live keyboard lift in flex layout instead.
     {
         let st = state.clone();
         effect(move || {
