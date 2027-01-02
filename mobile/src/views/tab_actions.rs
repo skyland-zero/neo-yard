@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, HOVER_MS, radius, scaled_ms, with_alpha};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::{CardRim, PillTone, action_pill, bottom_sheet_sized, content_card, press_fx};
+use crate::ui::{CardRim, PillTone, action_pill, bottom_sheet_sized_dyn, content_card, press_fx};
 
 pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let kill_armed = signal(false);
@@ -61,7 +61,10 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
         .child(
             input()
                 .value(move || st_input.tab_action_title.get())
-                .placeholder("输入 Tab 名称，留空恢复自动标题")
+                .placeholder({
+                    let st = st_input.clone();
+                    move || st.t("tabActions.placeholder")
+                })
                 .placeholder_color(move || st_input.palette.get().fg_dim)
                 .caret_color(move || st_input.palette.get().primary)
                 .selection_color(move || st_input.palette.get().primary)
@@ -103,7 +106,7 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
         .gap(px(8.0))
         .child(action_pill(
             state,
-            "恢复自动",
+            state.t_untracked("tabActions.resetAuto"),
             PillTone::Neutral,
             true,
             false,
@@ -111,7 +114,7 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
         ))
         .child(action_pill(
             state,
-            "保存名称",
+            state.t_untracked("tabActions.saveName"),
             PillTone::Primary,
             true,
             true,
@@ -290,7 +293,7 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 .justify_end()
                 .child(action_pill(
                     state,
-                    "取消",
+                    state.t_untracked("common.cancel"),
                     PillTone::Neutral,
                     true,
                     false,
@@ -298,11 +301,12 @@ pub fn tab_action_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 )),
         );
 
-    bottom_sheet_sized(
+    let st_sheet_title = state.clone();
+    bottom_sheet_sized_dyn(
         state,
         state.tab_action_open,
         progress,
-        "Tab 操作",
+        move || st_sheet_title.t("tabActions.title"),
         0.58,
         content,
     )

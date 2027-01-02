@@ -22,7 +22,7 @@ use crate::models::{
 use crate::state::{AppState, live_target};
 use crate::theme::{FONT_MONO, motion_enabled, radius, with_alpha};
 use crate::ui::compose::slash_suggestion_bar;
-use crate::ui::{PillTone, action_pill, bottom_sheet_sized};
+use crate::ui::{PillTone, action_pill};
 
 /// Wraps NSH's VT emulator so query replies (DA/DSR/color queries) are sent
 /// as automatic input directly instead of surfacing through `TerminalEvent::Data`
@@ -481,25 +481,25 @@ pub fn terminal_view(state: &AppState, embedded: bool, dock_h: Signal<f32>) -> V
             TerminalStatus::Attached | TerminalStatus::Reconnecting => None,
             TerminalStatus::Idle | TerminalStatus::Connecting => Some(status_overlay(
                 &st_overlay,
-                "正在连接终端…",
+                st_overlay.t("terminal.connecting"),
                 None,
                 false,
             )),
             TerminalStatus::Ended(reason) => Some(status_overlay(
                 &st_overlay,
-                "终端进程已结束",
+                st_overlay.t("terminal.lost"),
                 (!reason.is_empty() && reason != "ended").then_some(reason),
                 false,
             )),
             TerminalStatus::Lost => Some(status_overlay(
                 &st_overlay,
-                "终端连接已断开",
-                Some("点击重新连接会从当前页面重连主机并恢复终端。".to_owned()),
+                st_overlay.t("terminal.lost"),
+                None,
                 true,
             )),
             TerminalStatus::Error(err) => Some(status_overlay(
                 &st_overlay,
-                "无法打开终端",
+                st_overlay.t("terminal.lost"),
                 Some(err),
                 true,
             )),
@@ -571,7 +571,10 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
         .multiline(true)
         .element_ref(&input_ref)
         .value(move || st_input_value.active_terminal_compose_draft())
-        .placeholder("输入要发送到当前终端的内容…")
+        .placeholder({
+            let st = st_ph.clone();
+            move || st.t("terminal.placeholder")
+        })
         .placeholder_color(move || st_ph.palette.get().fg_dim)
         .caret_color(move || st_caret.palette.get().primary)
         .selection_color(move || st_caret.palette.get().primary)
@@ -614,13 +617,14 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
         .line_height(px(16.0))
         .text_color(move || st_hint.palette.get().fg_muted);
 
+    let st_sheet_title = state.clone();
     let actions = view()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .child(view().flex_1().child(action_pill(
             state,
-            "取消",
+            state.t_untracked("common.cancel"),
             PillTone::Neutral,
             false,
             false,
@@ -628,7 +632,7 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
         )))
         .child(view().flex_1().child(action_pill(
             state,
-            "发送到终端",
+            state.t_untracked("terminal.send"),
             PillTone::Primary,
             false,
             true,
@@ -638,11 +642,11 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
             },
         )));
 
-    bottom_sheet_sized(
+    crate::ui::bottom_sheet_sized_dyn(
         state,
         state.terminal_compose_open,
         progress,
-        "输入到终端",
+        move || st_sheet_title.t("terminal.composeTitle"),
         0.52,
         view()
             .gap(px(12.0))

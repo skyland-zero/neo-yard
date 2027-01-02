@@ -2430,28 +2430,28 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
             TranscriptStatus::Unavailable(_) | TranscriptStatus::ReadFailed(_)
         ) {
             return Some((
-                "暂时无法读取对话日志",
-                "可切到终端查看实时输出，稍后会自动重试。",
+                st_empty.t("chat.readErrorTitle"),
+                st_empty.t("chat.readErrorSub"),
                 true,
             ));
         }
         if matches!(status, AgentStatus::Working | AgentStatus::Blocked) {
             return Some((
-                "正在等待对话日志…",
-                "Agent 正在处理，日志生成后会自动显示在这里。",
+                st_empty.t("chat.waitingTitle"),
+                st_empty.t("chat.waitingSub"),
                 true,
             ));
         }
         if !is_live {
             return Some((
-                "暂无对话记录",
-                "这个缓存会话没有可显示的对话内容。",
+                st_empty.t("chat.emptyCacheTitle"),
+                st_empty.t("chat.emptyCacheSub"),
                 false,
             ));
         }
         Some((
-            "还没有对话记录",
-            "在下方发送消息，或切到终端继续操作，对话会自动同步到这里。",
+            st_empty.t("chat.emptyLiveTitle"),
+            st_empty.t("chat.emptyLiveSub"),
             true,
         ))
     });
@@ -2538,7 +2538,7 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
                 let st_btn = st_empty_ui.clone();
                 card = card.child(action_pill(
                     &st_card,
-                    "切到终端",
+                    st_empty_ui.t("agent.switchTerminal"),
                     PillTone::Primary,
                     true,
                     false,
@@ -2548,6 +2548,83 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
             Some(content_card(&st_empty_ui, CardRim::Default, card).max_w(px(300.0)))
         }));
 
+    // Subtle grounded context hint when a live session only has 1-2 short
+    // messages (e.g. a lone `/rews` command), avoiding a bare black void.
+    let st_few_ui = state.clone();
+    let st_few_pe = state.clone();
+    let st_few_pb = state.clone();
+    let few_items_hint = dynamic(move || {
+        let count = chat_rows.with(|(agent_id, _, _, _, rows)| {
+            if agent_id.is_empty() { 0 } else { rows.len() }
+        });
+        if count == 0 || count > 2 {
+            return None;
+        }
+        let active = st_few_ui.active_agent.get()?;
+        if active.status == AgentStatus::Working {
+            return None;
+        }
+        let heading = active
+            .project_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(str::to_owned)
+            .or_else(|| active.display_project_name().filter(|s| !s.trim().is_empty() && s.trim() != "."));
+        let st_t = st_few_ui.clone();
+        let st_d = st_few_ui.clone();
+        let st_btn = st_few_ui.clone();
+        let _ = &st_few_pe;
+        let extra = if !tablet && keyboard_height().0 <= safe_area().bottom.0 + 0.5 {
+            safe_area().bottom.0
+        } else {
+            0.0
+        };
+        let pb = chat_empty_bottom_padding(st_few_pb.agent_dock_h.get(), extra);
+        let mut inner = view().p(px(14.0)).gap(px(6.0)).items_center();
+        if let Some(h) = heading {
+            inner = inner.child(
+                text(h)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.0))
+                    .number_of_lines(1)
+                    .text_color(move || st_t.palette.get().fg_secondary),
+            );
+        }
+        Some(
+            view()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(pb))
+                .items_center()
+                .px(px(24.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .child(
+                    content_card(
+                        &st_few_ui,
+                        CardRim::Default,
+                        inner
+                            .child(
+                                text(st_few_ui.t("chat.fewItemsHint"))
+                                    .text_size(px(12.0))
+                                    .text_center()
+                                    .text_color(move || st_d.palette.get().fg_muted),
+                            )
+                            .child(action_pill(
+                                &st_few_ui,
+                                st_few_ui.t("agent.switchTerminal"),
+                                PillTone::Neutral,
+                                true,
+                                false,
+                                move || st_btn.set_panel_mode(PanelMode::Terminal),
+                            )),
+                    )
+                    .max_w(px(300.0)),
+                ),
+        )
+    });
+
     view()
         .relative()
         .flex_1()
@@ -2556,6 +2633,7 @@ pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
         .px(px(12.0))
         .child(rows)
         .child(empty_overlay)
+        .child(few_items_hint)
         .into_element()
 }
 

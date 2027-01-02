@@ -11,9 +11,9 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::{GlassOpts, glass_surface, overlay_open, press_fx};
 
 const ITEMS: [(MainTab, IconName, &str); 3] = [
-    (MainTab::Inbox, IconName::Inbox, "收件箱"),
-    (MainTab::Code, IconName::Code, "代码"),
-    (MainTab::Machines, IconName::Server, "主机"),
+    (MainTab::Inbox, IconName::Inbox, "tab.inbox"),
+    (MainTab::Code, IconName::Code, "tab.code"),
+    (MainTab::Machines, IconName::Server, "tab.machines"),
 ];
 
 fn is_tab_selected(state: &AppState, main: MainTab) -> bool {
@@ -62,16 +62,18 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
         });
 
     let mut item_views: Vec<View> = Vec::with_capacity(ITEMS.len());
-    for (main, icon_name, label) in ITEMS {
+    for (main, icon_name, label_key) in ITEMS {
         let st_press = state.clone();
         let st_text = state.clone();
         let st_label = state.clone();
+        let st_label_t = state.clone();
+        let st_a11y = state.clone();
         let st_badge = state.clone();
         let st_badge_paint = state.clone();
 
         let item = view()
             .role(AccessibilityRole::Button)
-            .label(label)
+            .label(move || st_a11y.t(label_key))
             .flex_1()
             .items_center()
             .justify_center()
@@ -113,7 +115,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
                     )),
             )
             .child(
-                text(label)
+                text(move || st_label_t.t(label_key))
                     .font_weight(FontWeight::MEDIUM)
                     .mt(px(2.0))
                     .text_size(px(10.5))

@@ -190,7 +190,10 @@ pub fn compose_bar(state: &AppState) -> View {
         .multiline(true)
         .element_ref(&input_ref)
         .value(move || st_input_value.active_compose_draft())
-        .placeholder("输入指令或回复 Agent…")
+        .placeholder({
+            let st = st_placeholder.clone();
+            move || st.t("compose.placeholder")
+        })
         .placeholder_color(move || st_placeholder.palette.get().fg_dim)
         .caret_color(move || st_caret.palette.get().primary)
         .selection_color(move || st_caret.palette.get().primary)
@@ -208,10 +211,11 @@ pub fn compose_bar(state: &AppState) -> View {
         .bg(transparent_black())
         .p(px(0.0));
 
+    let st_send_lbl = state.clone();
     let send = press_fx(
         view()
             .role(AccessibilityRole::Button)
-            .label("发送 / 停止")
+            .label(move || st_send_lbl.t("compose.send"))
             .items_center()
             .justify_center()
             .w(px(36.0))
@@ -518,7 +522,7 @@ pub fn approval_bar(state: &AppState, prompt: &str) -> View {
                     .child(
                         view().flex_1().child(action_pill(
                             state,
-                            "切到终端",
+                            state.t_untracked("agent.switchTerminal"),
                             PillTone::Neutral,
                             true,
                             false,

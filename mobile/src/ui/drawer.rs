@@ -270,15 +270,25 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
             view()
                 .gap(px(2.0))
                 .child(
-                    text("会话切换")
+                    text({
+                        let st = st_title.clone();
+                        move || st.t("drawer.title")
+                    })
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(19.0))
                         .text_color(move || st_title.palette.get().foreground),
                 )
                 .child(
-                    text(move || {
-                        let c = st_stats.counts.get();
-                        format!("{} 个会话 · {} 台主机在线", c.all, c.online_machines)
+                    text({
+                        let st = st_sub.clone();
+                        move || {
+                            let c = st_stats.counts.get();
+                            format!(
+                                "{} · {}",
+                                c.all,
+                                st.tf("inbox.hostsOnline", &[("n", &c.online_machines.to_string())])
+                            )
+                        }
                     })
                     .text_size(px(11.5))
                     .text_color(move || st_sub.palette.get().fg_muted),
@@ -291,7 +301,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 .gap(px(6.0))
                 .child(drawer_circle_button(
                     state,
-                    "设置",
+                    state.t_untracked("drawer.settings"),
                     IconName::Settings,
                     15.0,
                     move || {
@@ -301,7 +311,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 ))
                 .child(drawer_circle_button(
                     state,
-                    "关闭抽屉",
+                    state.t_untracked("common.close"),
                     IconName::Close,
                     15.0,
                     move || st_close.drawer_open.set(false),
@@ -376,18 +386,20 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
 
     // Filter pills (matches Inbox order and labels).
     let filters: [(InboxFilter, &str); 4] = [
-        (InboxFilter::All, "全部"),
-        (InboxFilter::Blocked, "待处理"),
-        (InboxFilter::Working, "工作中"),
-        (InboxFilter::Done, "已处理"),
+        (InboxFilter::All, "inbox.filterAll"),
+        (InboxFilter::Blocked, "inbox.filterBlocked"),
+        (InboxFilter::Working, "inbox.filterWorking"),
+        (InboxFilter::Done, "inbox.filterDone"),
     ];
     let mut filter_views: Vec<View> = Vec::with_capacity(4);
-    for (fid, flabel) in filters {
+    for (fid, fkey) in filters {
         let st_style = state.clone();
         let st_text = state.clone();
+        let st_lbl = state.clone();
+        let st_a11y = state.clone();
         let pill = view()
             .role(AccessibilityRole::Button)
-            .label(flabel)
+            .label(move || st_a11y.t(fkey))
             .px(px(10.0))
             .items_center()
             .justify_center()
@@ -418,7 +430,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 s.bg(bg).border_color(border)
             })
             .child(
-                text(flabel)
+                text(move || st_lbl.t(fkey))
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(11.5))
                     .text_color(move || {
@@ -576,7 +588,10 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                         .py(px(24.0))
                         .items_center()
                         .child(
-                            text("暂无活跃会话")
+                            text({
+                                let st = st_empty.clone();
+                                move || st.t("drawer.empty")
+                            })
                                 .text_size(px(12.5))
                                 .text_color(move || st_empty.palette.get().fg_muted),
                         );
@@ -588,17 +603,19 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
     // Footer navigation
     let mut nav_views: Vec<View> = Vec::with_capacity(3);
     let navs = [
-        (MainTab::Inbox, "收件箱"),
-        (MainTab::Code, "代码"),
-        (MainTab::Machines, "主机"),
+        (MainTab::Inbox, "tab.inbox"),
+        (MainTab::Code, "tab.code"),
+        (MainTab::Machines, "tab.machines"),
     ];
-    for (main, label) in navs {
+    for (main, label_key) in navs {
         let st_style = state.clone();
         let st_text = state.clone();
+        let st_lbl = state.clone();
+        let st_a11y = state.clone();
         let st_press = state.clone();
         let btn = view()
             .role(AccessibilityRole::Button)
-            .label(label)
+            .label(move || st_a11y.t(label_key))
             .flex_1()
             .items_center()
             .justify_center()
@@ -619,7 +636,7 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 s.bg(bg).border_color(p.glass_border)
             })
             .child(
-                text(label)
+                text(move || st_lbl.t(label_key))
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(12.0))
                     .text_color(move || st_text.palette.get().fg_secondary),
@@ -671,7 +688,10 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                     st_cta_style.palette.get().primary_fg
                 }))
                 .child(
-                    text("新建会话")
+                    text({
+                        let st = st_cta_text.clone();
+                        move || st.t("drawer.newSession")
+                    })
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.0))
                         .text_color(move || st_cta_text.palette.get().primary_fg),
@@ -683,7 +703,10 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         .child(press_fx(
             view()
                 .role(AccessibilityRole::Button)
-                .label("添加 SSH 主机")
+                .label({
+                    let st = st_host_btn.clone();
+                    move || st.t("machines.addHost")
+                })
                 .px(px(12.0))
                 .items_center()
                 .justify_center()
@@ -709,7 +732,10 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                     st_host_btn.palette.get().fg_secondary
                 }))
                 .child(
-                    text("主机")
+                    text({
+                        let st = st_host_txt.clone();
+                        move || st.t("tab.machines")
+                    })
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.0))
                         .text_color(move || st_host_txt.palette.get().fg_secondary),

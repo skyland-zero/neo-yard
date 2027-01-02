@@ -61,6 +61,8 @@ pub struct Anim {
     pub tab_action_sheet: AnimatedValue,
     pub new_session_sheet: AnimatedValue,
     pub settings_sheet: AnimatedValue,
+    pub update_sheet: AnimatedValue,
+    pub machine_action_sheet: AnimatedValue,
     pub model_sheet: AnimatedValue,
     pub context_sheet: AnimatedValue,
     pub term_compose: AnimatedValue,
@@ -355,6 +357,8 @@ pub fn install(state: &AppState) -> Anim {
         tab_action_sheet: animated_value(0.0),
         new_session_sheet: animated_value(0.0),
         settings_sheet: animated_value(0.0),
+        update_sheet: animated_value(0.0),
+        machine_action_sheet: animated_value(0.0),
         model_sheet: animated_value(0.0),
         context_sheet: animated_value(0.0),
         term_compose: animated_value(0.0),
@@ -599,6 +603,8 @@ pub fn install(state: &AppState) -> Anim {
     bind_open(state, state.tab_action_open, anim.tab_action_sheet);
     bind_open(state, state.new_session_open, anim.new_session_sheet);
     bind_open(state, state.settings_open, anim.settings_sheet);
+    bind_open(state, state.update_sheet_open, anim.update_sheet);
+    bind_open(state, state.machine_action_open, anim.machine_action_sheet);
     bind_open(state, state.model_switch_open, anim.model_sheet);
     bind_open(state, state.context_sheet_open, anim.context_sheet);
     bind_open(state, state.terminal_compose_open, anim.term_compose);

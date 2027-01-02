@@ -10,7 +10,7 @@ use crate::theme::{
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    CardRim, PillTone, action_pill, bottom_sheet_sized, box_shadow, collapsible_section,
+    CardRim, PillTone, action_pill, box_shadow, collapsible_section,
     content_card, press_fx,
 };
 
@@ -362,10 +362,12 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
     // --- Primary CTA ---
     let st_cta_style = state.clone();
     let submit_cta = submit_host.clone();
+    let st_cta_lbl = state.clone();
+    let st_sheet_title = state.clone();
     let cta = press_fx(
         view()
             .role(AccessibilityRole::Button)
-            .label("连接并验证主机")
+            .label(move || st_cta_lbl.t("addHost.submit"))
             .on_press(move || submit_cta())
             .mt(px(4.0))
             .h(px(46.0))
@@ -388,7 +390,10 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 out
             })
             .child(
-                text("连接并验证主机")
+                text({
+                    let st = st_cta_style.clone();
+                    move || st.t("addHost.submit")
+                })
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.0))
                     .text_color(move || st_cta_style.palette.get().primary_fg),
@@ -415,11 +420,11 @@ pub fn add_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
             ),
         );
 
-    bottom_sheet_sized(
+    crate::ui::bottom_sheet_sized_dyn(
         state,
         state.add_host_open,
         progress,
-        "添加 SSH 主机",
+        move || st_sheet_title.t("addHost.title"),
         0.78,
         content,
     )

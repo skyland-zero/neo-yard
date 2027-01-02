@@ -3,15 +3,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nsh_core::platform::{HttpCache, HttpRequest, Lifecycle, NetworkKind};
+use nsh_core::platform::{Lifecycle, NetworkKind};
 use nsh_core::{LayoutAnimation, LayoutTransition};
 use nsh_core::prelude::*;
 use yard_core::{
@@ -27,8 +25,6 @@ use crate::cache;
 use crate::core as core_io;
 use crate::models::*;
 use crate::theme::{Palette, get_palette, motion_enabled, spring_for};
-
-const MIRROR_CHANNEL_MANIFEST_URL: &str = "https://dl.skyland.bond/latest.json";
 /// A host must stay online this long before a reconnect backoff counter resets.
 const STABLE_ONLINE_WINDOW: Duration = Duration::from_secs(5);
 /// Soft channel/stream retries keep escalating their delay only up to this
@@ -69,25 +65,6 @@ fn default_host_name(host: &str) -> String {
     } else {
         host.split('.').next().unwrap_or(host).trim().to_owned()
     }
-}
-
-/// Fast probe (4 s cap) against the Cloudflare Worker mirror so Android uses the
-/// `mirror` channel when healthy and falls back cleanly to GitHub Releases if the
-/// domain expires, times out, or has not published `latest-mirror.json` yet.
-async fn mirror_channel_ready() -> bool {
-    let req = HttpRequest::new("HEAD", MIRROR_CHANNEL_MANIFEST_URL).cache(HttpCache::NoStore);
-    let mut probe = pin!(nsh_core::element::fetch(req));
-    let mut timeout = pin!(timer(Duration::from_secs(4)));
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(res) = probe.as_mut().poll(cx) {
-            return Poll::Ready(res.is_ok_and(|r| r.ok()));
-        }
-        if timeout.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(false);
-        }
-        Poll::Pending
-    })
-    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,6 +145,7 @@ pub struct AppState {
     pub theme_pref: Signal<ThemePref>,
     pub interface_style: Signal<InterfaceStyle>,
     pub bg_style: Signal<BgStyle>,
+    pub locale_pref: Signal<LocalePref>,
     pub glass_blur_px: Signal<f32>,
     pub glass_opacity: Signal<f32>,
     pub motion_mode: Signal<MotionMode>,
@@ -235,7 +213,15 @@ pub struct AppState {
     pub model_catalogs: Rc<RefCell<HashMap<String, Vec<AgentModelOption>>>>,
     /// Last automatic model-catalog probe per host+model (throttle).
     pub model_window_attempts: Rc<RefCell<HashMap<String, Instant>>>,
-    pub update_checking: Signal<bool>,
+    pub update_state: Signal<UpdateState>,
+    pub update_sheet_open: Signal<bool>,
+    pub machine_action_open: Signal<bool>,
+    pub machine_action_id: Signal<String>,
+    pub update_pending: Rc<RefCell<Option<crate::updater::PendingUpdate>>>,
+    pub update_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    pub update_download_gen: Rc<Cell<u64>>,
+    pub skipped_update_version: Signal<Option<String>>,
+    pub last_update_check_ts: Signal<Option<i64>>,
     pub commit_open: Signal<bool>,
     pub drawer_open: Signal<bool>,
     pub detail_drawer_open: Signal<bool>,
@@ -1719,6 +1705,9 @@ impl AppState {
             .map(crate::settings::load)
             .unwrap_or_default();
         let theme_pref = signal(persisted.theme_pref);
+        let locale_pref_init = persisted.locale_pref;
+        let skipped_update_init = persisted.skipped_update_version;
+        let last_update_check_init = persisted.last_update_check_ts;
         let motion_mode_init = persisted.motion_mode;
         let agent_anim_init = persisted.agent_anim;
         let compose_send_mode_init = persisted.compose_send_mode;
@@ -1911,7 +1900,16 @@ impl AppState {
             model_list: signal(ModelListState::default()),
             model_catalogs: Rc::new(RefCell::new(HashMap::new())),
             model_window_attempts: Rc::new(RefCell::new(HashMap::new())),
-            update_checking: signal(false),
+            update_state: signal(UpdateState::Idle),
+            update_sheet_open: signal(false),
+            machine_action_open: signal(false),
+            machine_action_id: signal(String::new()),
+            update_pending: Rc::new(RefCell::new(None)),
+            update_cancel: Rc::new(RefCell::new(None)),
+            update_download_gen: Rc::new(Cell::new(0)),
+            skipped_update_version: signal(skipped_update_init),
+            last_update_check_ts: signal(last_update_check_init),
+            locale_pref: signal(locale_pref_init),
             commit_open: signal(false),
             drawer_open: signal(false),
             detail_drawer_open: signal(false),
@@ -4301,6 +4299,7 @@ impl AppState {
         };
         let settings = crate::settings::MobileSettings {
             theme_pref: self.theme_pref.get_untracked(),
+            locale_pref: self.locale_pref.get_untracked(),
             interface_style: self.interface_style.get_untracked(),
             bg_style: self.bg_style.get_untracked(),
             glass_blur_px: self.glass_blur_px.get_untracked(),
@@ -4311,6 +4310,8 @@ impl AppState {
             session_display_mode: self.session_display_mode.get_untracked(),
             render_markdown: self.render_markdown.get_untracked(),
             claude_hooks_enabled: self.claude_hooks_enabled.get_untracked(),
+            skipped_update_version: self.skipped_update_version.get_untracked(),
+            last_update_check_ts: self.last_update_check_ts.get_untracked(),
         };
         if self.runtime_available {
             self.spawn_app(async move {
@@ -7116,49 +7117,525 @@ impl AppState {
         self.show_toast(format!("已移除主机 {name}"));
     }
 
-    pub fn check_for_update(&self) {
-        if self.update_checking.get_untracked() {
-            return;
-        }
-        self.update_checking.set(true);
-        let st = self.clone();
-        self.spawn_app(async move {
-            let options = if mirror_channel_ready().await {
-                nsh_core::runtime::UpdatePromptOptions::default().channel("mirror")
-            } else {
-                nsh_core::runtime::UpdatePromptOptions::default()
-            };
-            nsh_core::runtime::prompt_for_update(options).await;
-            st.update_checking.set(false);
-        });
+    pub fn locale(&self) -> crate::i18n::Locale {
+        let pref = self.locale_pref.get();
+        let sys_tag = if self.runtime_available {
+            nsh_core::element::locale_settings()
+                .languages
+                .first()
+                .as_str()
+                .to_owned()
+        } else {
+            String::new()
+        };
+        crate::i18n::resolve_locale(pref, &sys_tag)
     }
 
-    pub fn update_machine_hc(&self, id: &str) {
-        let id = id.to_owned();
-        self.machines.update(|list| {
-            for m in list.iter_mut() {
-                if m.id == id {
-                    m.hc_updating = true;
+    pub fn locale_untracked(&self) -> crate::i18n::Locale {
+        let pref = self.locale_pref.get_untracked();
+        let sys_tag = if self.runtime_available {
+            nsh_core::element::locale_settings()
+                .languages
+                .first()
+                .as_str()
+                .to_owned()
+        } else {
+            String::new()
+        };
+        crate::i18n::resolve_locale(pref, &sys_tag)
+    }
+
+    pub fn t(&self, key: &'static str) -> &'static str {
+        crate::i18n::tr(self.locale(), key)
+    }
+
+    pub fn t_untracked(&self, key: &'static str) -> &'static str {
+        crate::i18n::tr(self.locale_untracked(), key)
+    }
+
+    pub fn tf(&self, key: &'static str, args: &[(&str, &str)]) -> String {
+        crate::i18n::tr_fmt(self.locale(), key, args)
+    }
+
+    pub fn tf_untracked(&self, key: &'static str, args: &[(&str, &str)]) -> String {
+        crate::i18n::tr_fmt(self.locale_untracked(), key, args)
+    }
+
+    pub fn set_locale_pref(&self, pref: LocalePref) {
+        if self.locale_pref.get_untracked() == pref {
+            return;
+        }
+        self.locale_pref.set(pref);
+        self.save_settings();
+        self.show_toast(self.t_untracked("msg.languageChanged"));
+    }
+
+    pub fn check_for_update(&self, quiet: bool) {
+        let cur = self.update_state.get_untracked();
+        if cur.is_busy() {
+            if !quiet {
+                self.update_sheet_open.set(true);
+            }
+            return;
+        }
+        if !self.network_online.get() && self.runtime_available {
+            if !quiet {
+                self.show_toast(self.t_untracked("update.offlineToast"));
+            }
+            return;
+        }
+        if !quiet {
+            self.update_sheet_open.set(true);
+        }
+        let fallback_flag = Arc::new(AtomicBool::new(false));
+        let fallback_watch = fallback_flag.clone();
+        self.update_state.set(UpdateState::Checking {
+            used_fallback: false,
+        });
+        let locale_tag = self.locale_untracked().bcp47().to_owned();
+        let st_poll = self.clone();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_watch = done_flag.clone();
+        self.spawn_app(async move {
+            while !done_watch.load(Ordering::Acquire) {
+                timer(Duration::from_millis(180)).await;
+                if fallback_watch.load(Ordering::Acquire)
+                    && matches!(
+                        st_poll.update_state.get_untracked(),
+                        UpdateState::Checking {
+                            used_fallback: false
+                        }
+                    )
+                {
+                    st_poll.update_state.set(UpdateState::Checking {
+                        used_fallback: true,
+                    });
                 }
             }
         });
-        if !self.runtime_available {
-            return;
-        }
         let st = self.clone();
         self.spawn_app(async move {
-            timer(Duration::from_millis(850)).await;
-            st.machines.update(|list| {
-                for m in list.iter_mut() {
-                    if m.id == id {
-                        m.hc_updating = false;
-                        m.hc_version = "0.1.23".into();
-                        m.hc_outdated = false;
+            let res = blocking(move || {
+                crate::updater::check_for_update(&locale_tag, &fallback_flag)
+            })
+            .await;
+            done_flag.store(true, Ordering::Release);
+            let now_ts = chrono::Utc::now().timestamp();
+            match res {
+                Ok(Ok(crate::updater::CheckOutcome::Unavailable)) => {
+                    st.update_state.set(UpdateState::Unavailable);
+                    if !quiet {
+                        st.show_toast(st.t_untracked("update.unavailable"));
                     }
                 }
-            });
-            st.show_toast("远程 hc 已更新至 v0.1.23（会话保持运行）");
+                Ok(Ok(crate::updater::CheckOutcome::UpToDate { channel })) => {
+                    st.last_update_check_ts.set(Some(now_ts));
+                    st.save_settings();
+                    st.update_pending.borrow_mut().take();
+                    st.update_state.set(UpdateState::UpToDate { channel });
+                    if !quiet {
+                        let ver = crate::updater::display_version();
+                        st.show_toast(st.tf_untracked("update.upToDateToast", &[("ver", ver)]));
+                    }
+                }
+                Ok(Ok(crate::updater::CheckOutcome::Available(pending))) => {
+                    st.last_update_check_ts.set(Some(now_ts));
+                    st.save_settings();
+                    let version = pending.version.clone();
+                    let notes = pending.notes.clone();
+                    let size = pending.size;
+                    let channel = pending.channel;
+                    let can_install = pending.can_install;
+                    let download_url = pending.url.clone();
+                    *st.update_pending.borrow_mut() = Some(pending);
+                    st.update_state.set(UpdateState::Available {
+                        version: version.clone(),
+                        notes,
+                        size,
+                        channel,
+                        can_install,
+                        download_url,
+                    });
+                    if quiet {
+                        let skipped = st.skipped_update_version.get_untracked();
+                        if skipped.as_deref() != Some(version.as_str()) {
+                            st.show_toast(
+                                st.tf_untracked("update.availableToast", &[("ver", &version)]),
+                            );
+                        }
+                    } else {
+                        st.update_sheet_open.set(true);
+                    }
+                }
+                Ok(Err(err)) => {
+                    let msg = crate::updater::localize_error(st.locale_untracked(), &err.raw);
+                    st.update_state.set(UpdateState::Failed {
+                        stage: err.stage,
+                        message: msg,
+                        retryable: err.retryable,
+                        download_url: None,
+                    });
+                }
+                Err(err) => {
+                    let msg =
+                        crate::updater::localize_error(st.locale_untracked(), &err.to_string());
+                    st.update_state.set(UpdateState::Failed {
+                        stage: UpdateFailureStage::Check,
+                        message: msg,
+                        retryable: true,
+                        download_url: None,
+                    });
+                }
+            }
         });
+    }
+
+    pub fn open_update_sheet_or_check(&self) {
+        match self.update_state.get_untracked() {
+            UpdateState::Idle => self.check_for_update(false),
+            _ => self.update_sheet_open.set(true),
+        }
+    }
+
+    pub fn start_update_download(&self) {
+        let Some(pending) = self.update_pending.borrow().clone() else {
+            self.check_for_update(false);
+            return;
+        };
+        if self.update_state.get_untracked().is_busy() {
+            self.update_sheet_open.set(true);
+            return;
+        }
+        if !self.network_online.get() && self.runtime_available {
+            self.show_toast(self.t_untracked("update.offlineToast"));
+            return;
+        }
+        let dl_gen = self.update_download_gen.get().wrapping_add(1);
+        self.update_download_gen.set(dl_gen);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.update_cancel.borrow_mut() = Some(cancel.clone());
+        let progress = Arc::new(crate::updater::DownloadProgress::with_cancel(
+            cancel,
+            pending.size,
+        ));
+        let version = pending.version.clone();
+        let notes = pending.notes.clone();
+        let channel = pending.channel;
+        let fallback_url = pending.url.clone();
+        let total_hint = pending.size.unwrap_or(0);
+        let locale_tag = self.locale_untracked().bcp47().to_owned();
+
+        self.update_state.set(UpdateState::Downloading {
+            version: version.clone(),
+            received: 0,
+            total: total_hint,
+            speed_bps: 0,
+            channel,
+            resuming: false,
+            fallback_to_github: false,
+        });
+
+        let st_tick = self.clone();
+        let prog_tick = progress.clone();
+        let ver_tick = version.clone();
+        self.spawn_app(async move {
+            let mut last_bytes = 0u64;
+            let mut last_at = Instant::now();
+            let mut smooth_bps = 0f64;
+            while !prog_tick.done.load(Ordering::Acquire) {
+                timer(Duration::from_millis(120)).await;
+                if st_tick.update_download_gen.get() != dl_gen {
+                    break;
+                }
+                if prog_tick.done.load(Ordering::Acquire) {
+                    break;
+                }
+                if prog_tick.verifying.load(Ordering::Acquire) {
+                    st_tick.update_state.set(UpdateState::Verifying {
+                        version: ver_tick.clone(),
+                    });
+                    continue;
+                }
+                let received = prog_tick.received.load(Ordering::Relaxed);
+                let total = prog_tick.total.load(Ordering::Relaxed);
+                let now = Instant::now();
+                let dt = now.duration_since(last_at).as_secs_f64();
+                if dt >= 0.25 {
+                    let delta = received.saturating_sub(last_bytes);
+                    let inst = (delta as f64) / dt;
+                    smooth_bps = if smooth_bps <= 0.0 {
+                        inst
+                    } else {
+                        smooth_bps * 0.65 + inst * 0.35
+                    };
+                    last_bytes = received;
+                    last_at = now;
+                }
+                st_tick.update_state.set(UpdateState::Downloading {
+                    version: ver_tick.clone(),
+                    received,
+                    total,
+                    speed_bps: smooth_bps.round() as u64,
+                    channel,
+                    resuming: prog_tick.resuming.load(Ordering::Acquire),
+                    fallback_to_github: prog_tick.fallback_to_github.load(Ordering::Acquire),
+                });
+            }
+        });
+
+        let st = self.clone();
+        let prog_work = progress.clone();
+        self.spawn_app(async move {
+            let pending_work = pending.clone();
+            let res = blocking(move || {
+                crate::updater::download_and_stage(&pending_work, &locale_tag, &prog_work)
+            })
+            .await;
+            progress.done.store(true, Ordering::Release);
+            if st.update_download_gen.get() != dl_gen {
+                return;
+            }
+            *st.update_cancel.borrow_mut() = None;
+            match res {
+                Ok(Ok(None)) => {
+                    st.update_state.set(UpdateState::Available {
+                        version: pending.version,
+                        notes: pending.notes,
+                        size: pending.size,
+                        channel: pending.channel,
+                        can_install: pending.can_install,
+                        download_url: pending.url,
+                    });
+                }
+                Ok(Ok(Some(staged_path))) => {
+                    let staged_str = staged_path.to_string_lossy().into_owned();
+                    let size = pending.size;
+                    let used_channel = if progress.fallback_to_github.load(Ordering::Acquire) {
+                        UpdateChannel::GitHub
+                    } else {
+                        channel
+                    };
+                    st.update_state.set(UpdateState::ReadyToInstall {
+                        version: version.clone(),
+                        staged_path: staged_str,
+                        size,
+                        channel: used_channel,
+                        notes,
+                    });
+                    if st.update_sheet_open.get_untracked() {
+                        st.install_staged_update();
+                    } else {
+                        st.show_toast(st.tf_untracked("update.readyToast", &[("ver", &version)]));
+                    }
+                }
+                Ok(Err(err)) => {
+                    let msg = crate::updater::localize_error(st.locale_untracked(), &err.raw);
+                    st.update_state.set(UpdateState::Failed {
+                        stage: err.stage,
+                        message: msg,
+                        retryable: err.retryable,
+                        download_url: Some(fallback_url),
+                    });
+                }
+                Err(err) => {
+                    let msg =
+                        crate::updater::localize_error(st.locale_untracked(), &err.to_string());
+                    st.update_state.set(UpdateState::Failed {
+                        stage: UpdateFailureStage::Download,
+                        message: msg,
+                        retryable: true,
+                        download_url: Some(fallback_url),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn cancel_update_download(&self) {
+        if let Some(flag) = self.update_cancel.borrow_mut().take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.update_download_gen
+            .set(self.update_download_gen.get().wrapping_add(1));
+        if let Some(pending) = self.update_pending.borrow().clone() {
+            self.update_state.set(UpdateState::Available {
+                version: pending.version,
+                notes: pending.notes,
+                size: pending.size,
+                channel: pending.channel,
+                can_install: pending.can_install,
+                download_url: pending.url,
+            });
+            self.show_toast(self.t_untracked("update.downloadCancelledToast"));
+        } else {
+            self.update_state.set(UpdateState::Idle);
+        }
+    }
+
+    pub fn install_staged_update(&self) {
+        let (version, staged_path, size, channel, notes) = match self.update_state.get_untracked() {
+            UpdateState::ReadyToInstall {
+                version,
+                staged_path,
+                size,
+                channel,
+                notes,
+            }
+            | UpdateState::PermissionRequired {
+                version,
+                staged_path,
+                size,
+                channel,
+                notes,
+            }
+            | UpdateState::InstallerLaunched {
+                version,
+                staged_path,
+                size,
+                channel,
+                notes,
+            } => (version, staged_path, size, channel, notes),
+            _ => return,
+        };
+        self.update_state.set(UpdateState::Installing {
+            version: version.clone(),
+        });
+        let st = self.clone();
+        let fallback_url = self
+            .update_pending
+            .borrow()
+            .as_ref()
+            .map(|p| p.url.clone());
+        self.spawn_app(async move {
+            let path = PathBuf::from(&staged_path);
+            let res = blocking(move || crate::updater::launch_installer(&path)).await;
+            match res {
+                Ok(Ok(crate::updater::InstallOutcome::Launched)) => {
+                    st.update_state.set(UpdateState::InstallerLaunched {
+                        version,
+                        staged_path,
+                        size,
+                        channel,
+                        notes,
+                    });
+                }
+                Ok(Ok(crate::updater::InstallOutcome::PermissionRequired)) => {
+                    st.update_state.set(UpdateState::PermissionRequired {
+                        version,
+                        staged_path,
+                        size,
+                        channel,
+                        notes,
+                    });
+                }
+                Ok(Err(err)) => {
+                    let msg = crate::updater::localize_error(st.locale_untracked(), &err.raw);
+                    st.update_state.set(UpdateState::Failed {
+                        stage: err.stage,
+                        message: msg,
+                        retryable: err.retryable,
+                        download_url: fallback_url,
+                    });
+                }
+                Err(err) => {
+                    let msg =
+                        crate::updater::localize_error(st.locale_untracked(), &err.to_string());
+                    st.update_state.set(UpdateState::Failed {
+                        stage: UpdateFailureStage::Install,
+                        message: msg,
+                        retryable: true,
+                        download_url: fallback_url,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn open_install_permission_settings(&self) {
+        if let Err(err) = crate::updater::open_install_permission_settings() {
+            let msg = crate::updater::localize_error(self.locale_untracked(), &err);
+            self.show_toast(msg);
+        }
+    }
+
+    pub fn recheck_install_permission_and_install(&self) {
+        if crate::updater::can_request_package_installs() {
+            self.install_staged_update();
+        } else {
+            self.show_toast(self.t_untracked("update.permissionStillDenied"));
+        }
+    }
+
+    pub fn skip_current_update(&self) {
+        let ver = match self.update_state.get_untracked() {
+            UpdateState::Available { version, .. } => Some(version),
+            _ => self
+                .update_pending
+                .borrow()
+                .as_ref()
+                .map(|p| p.version.clone()),
+        };
+        if let Some(version) = ver {
+            self.skipped_update_version.set(Some(version.clone()));
+            self.save_settings();
+            self.update_sheet_open.set(false);
+            self.show_toast(self.tf_untracked("update.skippedToast", &[("ver", &version)]));
+        } else {
+            self.update_sheet_open.set(false);
+        }
+    }
+
+    pub fn clear_skipped_update(&self) {
+        if self.skipped_update_version.get_untracked().is_none() {
+            return;
+        }
+        self.skipped_update_version.set(None);
+        self.save_settings();
+        self.show_toast(self.t_untracked("update.clearedSkippedToast"));
+    }
+
+    pub fn open_machine_actions(&self, id: &str) {
+        self.machine_action_id.set(id.to_owned());
+        self.machine_action_open.set(true);
+    }
+
+    pub fn remind_update_later(&self) {
+        self.update_sheet_open.set(false);
+    }
+
+    pub fn retry_update_stage(&self, stage: UpdateFailureStage) {
+        match stage {
+            UpdateFailureStage::Check => self.check_for_update(false),
+            UpdateFailureStage::Download | UpdateFailureStage::Verify => {
+                if self.update_pending.borrow().is_some() {
+                    self.start_update_download();
+                } else {
+                    self.check_for_update(false);
+                }
+            }
+            UpdateFailureStage::Install => {
+                if self.update_pending.borrow().is_some() {
+                    self.start_update_download();
+                } else {
+                    self.check_for_update(false);
+                }
+            }
+        }
+    }
+
+    pub fn open_update_url(&self, url: &str) {
+        let url = url.to_owned();
+        if self.runtime_available {
+            self.spawn_app(async move {
+                let _ = open_url(url).await;
+            });
+        }
+    }
+
+    pub fn update_machine_hc(&self, _id: &str) {
+        // Remote `hc machine update` is not yet wired in `yard-mobile-core`;
+        // refuse honestly instead of simulating a fake version upgrade.
+        self.show_toast(self.t_untracked("machines.hcUpdateUnsupported"));
     }
 
     /// Real background SSH connect -> probe -> `terminal.list` sync flow.
@@ -7594,6 +8071,15 @@ impl AppState {
         }
         // Resuming from background while in Terminal mode should reattach.
         if foreground {
+            // Returning from Android "Install unknown apps" settings: if the
+            // user granted permission, launch the already-staged APK right away.
+            if matches!(
+                self.update_state.get_untracked(),
+                UpdateState::PermissionRequired { .. }
+            ) && crate::updater::can_request_package_installs()
+            {
+                self.install_staged_update();
+            }
             if self.panel_mode.get_untracked() == PanelMode::Terminal && !route_pending {
                 self.reset_terminal_failure();
                 self.request_terminal_sync();
@@ -8198,6 +8684,14 @@ impl AppState {
             st.auto_connect_saved_hosts();
             st.start_event_poll();
             st.start_live_session_sync();
+            // Quiet background update check so Settings shows a subtle badge
+            // when a new release is out (skipped versions and errors stay silent).
+            if cfg!(target_os = "android") {
+                timer(Duration::from_secs(4)).await;
+                if st.app_lifecycle.get() == Lifecycle::Active {
+                    st.check_for_update(true);
+                }
+            }
         });
     }
 

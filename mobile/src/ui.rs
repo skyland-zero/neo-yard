@@ -800,6 +800,21 @@ fn pill_tone_colors(p: &Palette, tone: PillTone, active: bool) -> (Hsla, Hsla, H
     }
 }
 
+pub fn section_header(state: &AppState, label_key: &'static str) -> View {
+    let st = state.clone();
+    let st_t = state.clone();
+    view()
+        .px(px(4.0))
+        .pt(px(2.0))
+        .child(
+            text(move || st_t.t(label_key))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(11.5))
+                .letter_spacing(px(0.3))
+                .text_color(move || st.palette.get().fg_muted),
+        )
+}
+
 /// A bottom sheet with a fading scrim and a spring-sliding glass panel.
 /// `progress` is animated by the caller's effect (0 closed … 1 open).
 pub fn bottom_sheet(
@@ -812,6 +827,17 @@ pub fn bottom_sheet(
     bottom_sheet_sized(state, open, progress, title, 0.78, content)
 }
 
+/// Bottom sheet with a reactive title closure (supports live locale switching).
+pub fn bottom_sheet_dyn(
+    state: &AppState,
+    open: Signal<bool>,
+    progress: AnimatedValue,
+    title: impl Fn() -> &'static str + 'static,
+    content: impl IntoElement,
+) -> View {
+    bottom_sheet_sized_dyn(state, open, progress, title, 0.78, content)
+}
+
 /// Bottom sheet with an explicit viewport-height fraction so nested scroll
 /// containers never collapse to zero height on Android flexbox.
 pub fn bottom_sheet_sized(
@@ -819,6 +845,18 @@ pub fn bottom_sheet_sized(
     open: Signal<bool>,
     progress: AnimatedValue,
     title: &'static str,
+    height_frac: f32,
+    content: impl IntoElement,
+) -> View {
+    bottom_sheet_sized_dyn(state, open, progress, move || title, height_frac, content)
+}
+
+/// Reactive-title variant of [`bottom_sheet_sized`].
+pub fn bottom_sheet_sized_dyn(
+    state: &AppState,
+    open: Signal<bool>,
+    progress: AnimatedValue,
+    title: impl Fn() -> &'static str + 'static,
     height_frac: f32,
     content: impl IntoElement,
 ) -> View {
@@ -857,6 +895,7 @@ pub fn bottom_sheet_sized(
     let st_title = state.clone();
     let st_close = state.clone();
     let st_close_active = state.clone();
+    let st_close_lbl = state.clone();
     let close_press = {
         let open = open;
         move || open.set(false)
@@ -933,7 +972,7 @@ pub fn bottom_sheet_sized(
                     press_fx(
                         view()
                             .role(AccessibilityRole::Button)
-                            .label("关闭")
+                            .label(move || st_close_lbl.t("common.close"))
                             .items_center()
                             .justify_center()
                             .rounded_full()
@@ -960,9 +999,44 @@ pub fn bottom_sheet_sized(
                 ),
         );
 
+    // Soft solid-fade backing strip strictly over Android's 3-button nav bar
+    // (>= 32pt bottom inset) so scrolled sheet toggles never visually collide
+    // with the system triangle / circle / square buttons.
+    let st_nav_bg = state.clone();
+    let st_nav_vis = state.clone();
+    let nav_guard = dynamic(move || {
+        let sb = safe_area().bottom.0;
+        if sb < 32.0 {
+            return None;
+        }
+        let st_c = st_nav_bg.clone();
+        let _ = &st_nav_vis;
+        Some(
+            view()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(sb + 12.0))
+                .z_index(5)
+                .pointer_events(PointerEvents::None)
+                .style_with(move |s| {
+                    let p = st_c.palette.get();
+                    s.bg_linear(deg(180.0))
+                        .gradient_from(with_alpha(p.ground, 0.0))
+                        .gradient_via(with_alpha(p.ground, 0.88))
+                        .gradient_to(with_alpha(p.ground, 0.98))
+                        .gradient_from_position(percentage(0.0))
+                        .gradient_via_position(percentage(0.28))
+                        .gradient_to_position(percentage(1.0))
+                }),
+        )
+    });
+
     let panel_content = view()
         .flex_1()
         .min_h(px(0.0))
+        .relative()
         .flex_col()
         .child(drag_header)
         .child(
@@ -975,10 +1049,11 @@ pub fn bottom_sheet_sized(
                     view()
                         .px(px(20.0))
                         .gap(px(14.0))
-                        .pb(move || px((safe_area().bottom.0 + 18.0).max(28.0)))
+                        .pb(move || px((safe_area().bottom.0 + 20.0).max(28.0)))
                         .child(content),
                 ),
-        );
+        )
+        .child(nav_guard);
 
     let sheet = glass_surface(
         state,
@@ -1062,12 +1137,41 @@ pub fn confirm_dialog(
     on_confirm: impl Fn() + 'static,
 ) -> View {
     let message: String = message.into();
+    confirm_dialog_dyn(
+        state,
+        open,
+        progress,
+        move || title,
+        move || message.clone(),
+        move || confirm_label,
+        move || cancel_label,
+        confirm_tone,
+        on_confirm,
+    )
+}
+
+/// Reactive-copy variant of [`confirm_dialog`] for live locale switching.
+pub fn confirm_dialog_dyn(
+    state: &AppState,
+    open: Signal<bool>,
+    progress: AnimatedValue,
+    title: impl Fn() -> &'static str + 'static,
+    message: impl Fn() -> String + 'static,
+    confirm_label: impl Fn() -> &'static str + 'static,
+    cancel_label: impl Fn() -> &'static str + 'static,
+    confirm_tone: PillTone,
+    on_confirm: impl Fn() + 'static,
+) -> View {
     let st_scrim = state.clone();
     let st_blur = state.clone();
     let st_badge_bg = state.clone();
     let st_badge_text = state.clone();
     let st_title = state.clone();
     let st_msg = state.clone();
+    let st_cancel_bg = state.clone();
+    let st_cancel_txt = state.clone();
+    let st_confirm_bg = state.clone();
+    let st_confirm_txt = state.clone();
 
     let scrim = view()
         .absolute()
@@ -1107,6 +1211,66 @@ pub fn confirm_dialog(
         on_confirm();
     };
 
+    let cancel_btn = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .h(px(32.0))
+            .px(px(13.0))
+            .rounded_full()
+            .border_1()
+            .style_with(move |s| {
+                let p = st_cancel_bg.palette.get();
+                let (bg, border, _) = pill_tone_colors(&p, PillTone::Neutral, false);
+                s.bg(bg).border_color(border)
+            })
+            .on_press(move || open.set(false))
+            .child(
+                text(cancel_label)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.5))
+                    .text_color(move || {
+                        let p = st_cancel_txt.palette.get();
+                        pill_tone_colors(&p, PillTone::Neutral, false).2
+                    }),
+            ),
+        state,
+        0.94,
+        0.88,
+    );
+
+    let confirm_btn = press_fx(
+        view()
+            .role(AccessibilityRole::Button)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .h(px(32.0))
+            .px(px(13.0))
+            .rounded_full()
+            .border_1()
+            .style_with(move |s| {
+                let p = st_confirm_bg.palette.get();
+                let (bg, border, _) = pill_tone_colors(&p, confirm_tone, false);
+                s.bg(bg).border_color(border)
+            })
+            .on_press(confirm_press)
+            .child(
+                text(confirm_label)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.5))
+                    .text_color(move || {
+                        let p = st_confirm_txt.palette.get();
+                        pill_tone_colors(&p, confirm_tone, false).2
+                    }),
+            ),
+        state,
+        0.94,
+        0.88,
+    );
+
     let panel_content = view()
         .p(px(18.0))
         .gap(px(14.0))
@@ -1136,22 +1300,8 @@ pub fn confirm_dialog(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(view().flex_1().child(action_pill(
-                    state,
-                    cancel_label,
-                    PillTone::Neutral,
-                    false,
-                    false,
-                    move || open.set(false),
-                )))
-                .child(view().flex_1().child(action_pill(
-                    state,
-                    confirm_label,
-                    confirm_tone,
-                    false,
-                    false,
-                    confirm_press,
-                ))),
+                .child(view().flex_1().child(cancel_btn))
+                .child(view().flex_1().child(confirm_btn)),
         );
 
     let panel = view()
@@ -1207,6 +1357,8 @@ pub fn overlay_open(state: &AppState) -> bool {
         || state.new_session_open.get()
         || state.new_session_dir_picker_open.get()
         || state.settings_open.get()
+        || state.update_sheet_open.get()
+        || state.machine_action_open.get()
         || state.regen_key_confirm_open.get()
         || state.model_switch_open.get()
         || state.context_sheet_open.get()

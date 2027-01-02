@@ -94,6 +94,126 @@ pub enum ThemePref {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum LocalePref {
+    System,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en")]
+    En,
+}
+
+impl Default for LocalePref {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpdateChannel {
+    Mirror,
+    GitHub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpdateFailureStage {
+    Check,
+    Download,
+    Verify,
+    Install,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    /// Dev build or non-Android host without packaged `nsh-updater.json`.
+    Unavailable,
+    Checking {
+        used_fallback: bool,
+    },
+    UpToDate {
+        channel: UpdateChannel,
+    },
+    Available {
+        version: String,
+        notes: String,
+        size: Option<u64>,
+        channel: UpdateChannel,
+        can_install: bool,
+        download_url: String,
+    },
+    Downloading {
+        version: String,
+        received: u64,
+        total: u64,
+        speed_bps: u64,
+        channel: UpdateChannel,
+        resuming: bool,
+        fallback_to_github: bool,
+    },
+    Verifying {
+        version: String,
+    },
+    ReadyToInstall {
+        version: String,
+        staged_path: String,
+        size: Option<u64>,
+        channel: UpdateChannel,
+        notes: String,
+    },
+    PermissionRequired {
+        version: String,
+        staged_path: String,
+        size: Option<u64>,
+        channel: UpdateChannel,
+        notes: String,
+    },
+    Installing {
+        version: String,
+    },
+    InstallerLaunched {
+        version: String,
+        staged_path: String,
+        size: Option<u64>,
+        channel: UpdateChannel,
+        notes: String,
+    },
+    Failed {
+        stage: UpdateFailureStage,
+        message: String,
+        retryable: bool,
+        download_url: Option<String>,
+    },
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+impl UpdateState {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking { .. }
+                | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+        )
+    }
+
+    pub fn has_attention_badge(&self) -> bool {
+        matches!(
+            self,
+            Self::Available { .. }
+                | Self::ReadyToInstall { .. }
+                | Self::PermissionRequired { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum InterfaceStyle {
     Glass,
     Classic,

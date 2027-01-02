@@ -14,7 +14,7 @@ use crate::models::{
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, HOVER_MS, radius, scaled_ms, with_alpha};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::{CardRim, PillTone, action_pill, bottom_sheet_sized, content_card, press_fx};
+use crate::ui::{CardRim, PillTone, action_pill, content_card, press_fx};
 
 fn format_tokens_grouped(tokens: u64) -> String {
     let digits = tokens.to_string();
@@ -636,11 +636,12 @@ pub fn context_sheet(state: &AppState, progress: AnimatedValue) -> View {
         Some(view().gap(px(12.0)).children(children))
     });
 
-    bottom_sheet_sized(
+    let st_sheet_title = state.clone();
+    crate::ui::bottom_sheet_sized_dyn(
         state,
         state.context_sheet_open,
         progress,
-        "上下文 & 压缩",
+        move || st_sheet_title.t("context.title"),
         0.74,
         body,
     )

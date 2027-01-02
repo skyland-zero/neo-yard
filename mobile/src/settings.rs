@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AgentAnim, BgStyle, ComposeSendMode, InterfaceStyle, MotionMode, SessionDisplayMode, ThemePref,
+    AgentAnim, BgStyle, ComposeSendMode, InterfaceStyle, LocalePref, MotionMode,
+    SessionDisplayMode, ThemePref,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MobileSettings {
     pub theme_pref: ThemePref,
+    pub locale_pref: LocalePref,
     pub interface_style: InterfaceStyle,
     pub bg_style: BgStyle,
     pub glass_blur_px: f32,
@@ -25,12 +27,15 @@ pub struct MobileSettings {
     pub session_display_mode: SessionDisplayMode,
     pub render_markdown: bool,
     pub claude_hooks_enabled: bool,
+    pub skipped_update_version: Option<String>,
+    pub last_update_check_ts: Option<i64>,
 }
 
 impl Default for MobileSettings {
     fn default() -> Self {
         Self {
             theme_pref: ThemePref::Light,
+            locale_pref: LocalePref::System,
             interface_style: InterfaceStyle::Glass,
             bg_style: BgStyle::Native,
             glass_blur_px: 26.0,
@@ -41,6 +46,8 @@ impl Default for MobileSettings {
             session_display_mode: SessionDisplayMode::Balanced,
             render_markdown: true,
             claude_hooks_enabled: false,
+            skipped_update_version: None,
+            last_update_check_ts: None,
         }
     }
 }
@@ -93,6 +100,7 @@ mod tests {
     fn settings_roundtrip_and_defaults_for_legacy_json() {
         let legacy: MobileSettings = serde_json::from_str(r#"{"themePref":"dark"}"#).unwrap();
         assert_eq!(legacy.theme_pref, ThemePref::Dark);
+        assert_eq!(legacy.locale_pref, LocalePref::System);
         assert_eq!(legacy.interface_style, InterfaceStyle::Glass);
         assert_eq!(legacy.bg_style, BgStyle::Native);
         assert_eq!(legacy.glass_blur_px, 26.0);
@@ -103,6 +111,8 @@ mod tests {
         assert_eq!(legacy.session_display_mode, SessionDisplayMode::Balanced);
         assert!(legacy.render_markdown);
         assert!(!legacy.claude_hooks_enabled);
+        assert_eq!(legacy.skipped_update_version, None);
+        assert_eq!(legacy.last_update_check_ts, None);
 
         let dir = std::env::temp_dir().join(format!(
             "yard-mobile-settings-test-{}",
@@ -111,6 +121,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = MobileSettings::default();
         s.theme_pref = ThemePref::Dark;
+        s.locale_pref = LocalePref::En;
         s.interface_style = InterfaceStyle::Classic;
         s.bg_style = BgStyle::Aurora;
         s.glass_blur_px = 18.0;
@@ -121,9 +132,12 @@ mod tests {
         s.session_display_mode = SessionDisplayMode::Detailed;
         s.render_markdown = false;
         s.claude_hooks_enabled = true;
+        s.skipped_update_version = Some("0.0.32".into());
+        s.last_update_check_ts = Some(1_700_000_000);
         save(&dir, &s).expect("save settings");
         let loaded = load(&dir);
         assert_eq!(loaded.theme_pref, ThemePref::Dark);
+        assert_eq!(loaded.locale_pref, LocalePref::En);
         assert_eq!(loaded.interface_style, InterfaceStyle::Classic);
         assert_eq!(loaded.bg_style, BgStyle::Aurora);
         assert_eq!(loaded.glass_blur_px, 18.0);
@@ -134,6 +148,8 @@ mod tests {
         assert_eq!(loaded.session_display_mode, SessionDisplayMode::Detailed);
         assert!(!loaded.render_markdown);
         assert!(loaded.claude_hooks_enabled);
+        assert_eq!(loaded.skipped_update_version.as_deref(), Some("0.0.32"));
+        assert_eq!(loaded.last_update_check_ts, Some(1_700_000_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

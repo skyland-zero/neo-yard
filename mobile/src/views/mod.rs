@@ -13,6 +13,7 @@ pub mod settings;
 pub mod tab_actions;
 pub mod tablet;
 pub mod terminal;
+pub mod update_sheet;
 
 pub use add_host::add_host_sheet;
 pub use agent::agent_panel;
@@ -24,3 +25,4 @@ pub use rename_host::rename_host_sheet;
 pub use settings::{regen_key_confirm_dialog, settings_sheet};
 pub use tab_actions::tab_action_sheet;
 pub use tablet::tablet_layout;
+pub use update_sheet::update_sheet;

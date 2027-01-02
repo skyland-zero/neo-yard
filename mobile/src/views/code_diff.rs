@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{
-    CardRim, GlassOpts, PillTone, action_pill, bottom_sheet, box_shadow, content_card,
+    CardRim, GlassOpts, PillTone, action_pill, bottom_sheet_dyn, box_shadow, content_card,
     glass_surface, overlay_open, press_fx, project_badge,
 };
 
@@ -128,12 +128,12 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         .absolute()
         .left_0()
         .top_0()
-        .w(px(45.0))
-        .h(px(24.0))
+        .w(px(52.0))
+        .h(px(30.0))
         .rounded_full()
         .border_1()
         .pointer_events(PointerEvents::None)
-        .bind_translate_x(&anim.code_mode.interpolate(&[0.0, 1.0], &[0.0, 45.0]))
+        .bind_translate_x(&anim.code_mode.interpolate(&[0.0, 1.0], &[0.0, 52.0]))
         .style_with(move |s| {
             let p = st_lens.palette.get();
             let bg = if p.dark {
@@ -161,25 +161,28 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
             s.bg(bg).border_color(border).shadow(shadow)
         });
 
+    let st_files_lbl = state.clone();
+    let st_files_a11y = state.clone();
+    let st_files_color = state.clone();
     let files_btn = press_fx(
         view()
             .role(AccessibilityRole::Button)
-            .label("文件")
+            .label(move || st_files_a11y.t("code.files"))
             .items_center()
             .justify_center()
-            .w(px(45.0))
-            .h(px(24.0))
+            .w(px(52.0))
+            .h(px(30.0))
             .rounded_full()
             .on_press(move || st_files_press.code_mode.set(CodeMode::Files))
             .child(
-                text("文件")
+                text(move || st_files_lbl.t("code.files"))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .line_height(px(16.0))
                     .text_color(move || {
-                        let p = st_files_text.palette.get();
-                        if st_files_text.code_mode.get() == CodeMode::Files {
-                            p.primary
+                        let p = st_files_color.palette.get();
+                        if st_files_color.code_mode.get() == CodeMode::Files {
+                            if p.dark { p.foreground } else { p.primary }
                         } else {
                             p.fg_muted
                         }
@@ -189,25 +192,28 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         0.95,
         1.0,
     );
+    let st_diff_lbl = state.clone();
+    let st_diff_a11y = state.clone();
+    let st_diff_color = state.clone();
     let diff_btn = press_fx(
         view()
             .role(AccessibilityRole::Button)
-            .label("Diff")
+            .label(move || st_diff_a11y.t("code.diff"))
             .items_center()
             .justify_center()
-            .w(px(45.0))
-            .h(px(24.0))
+            .w(px(52.0))
+            .h(px(30.0))
             .rounded_full()
             .on_press(move || st_diff_press.code_mode.set(CodeMode::Diff))
             .child(
-                text("Diff")
+                text(move || st_diff_lbl.t("code.diff"))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .line_height(px(16.0))
                     .text_color(move || {
-                        let p = st_diff_text.palette.get();
-                        if st_diff_text.code_mode.get() == CodeMode::Diff {
-                            p.primary
+                        let p = st_diff_color.palette.get();
+                        if st_diff_color.code_mode.get() == CodeMode::Diff {
+                            if p.dark { p.foreground } else { p.primary }
                         } else {
                             p.fg_muted
                         }
@@ -218,157 +224,133 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         1.0,
     );
 
-    // The segmented control is a plain trough inside the glass top bar: one
-    // layer of glass per surface (never glass-on-glass).
-    let st_lens_trough = state.clone();
-    let lens = view()
-        .rounded_full()
-        .border_curve(BorderCurve::Circular)
-        .border_1()
-        .relative()
-        .w(px(98.0))
-        .h(px(32.0))
-        .p(px(3.0))
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .style_with(move |s| {
-            let p = st_lens_trough.palette.get();
-            let bg = if p.dark {
-                rgba_u8(255, 255, 255, 0.08)
-            } else {
-                rgba_u8(120, 120, 128, 0.14)
-            };
-            s.bg(bg).border_color(p.glass_border)
-        })
-        .child(
-            view()
-                .relative()
-                .w(px(90.0))
-                .h(px(24.0))
-                .flex_row()
-                .items_center()
-                .child(lens_thumb)
-                .child(files_btn)
-                .child(diff_btn),
-        );
+    // Unified iOS 26 floating glass segmented capsule matching Inbox / Hosts top bars.
+    let st_frost_seg = state.clone();
+    let lens = glass_surface(
+        state,
+        GlassOpts::new(radius::FULL).strong().frosted(move || {
+            !compact
+                && st_frost_seg.active_tab.get() == crate::models::MobileTab::Code
+                && !overlay_open(&st_frost_seg)
+        }),
+        view()
+            .relative()
+            .w(px(104.0))
+            .h(px(30.0))
+            .flex_row()
+            .items_center()
+            .child(lens_thumb)
+            .child(files_btn)
+            .child(diff_btn),
+    )
+    .h(px(38.0))
+    .w(px(112.0))
+    .p(px(4.0))
+    .items_center()
+    .justify_center()
+    .flex_shrink_0();
 
-    let st_frost_bar = state.clone();
+    let st_top_title = state.clone();
+    let st_top_title_t = state.clone();
     let top_bar = view()
-        .px(px(if compact { 10.0 } else { 14.0 }))
-        .pt(move || px(if compact { 8.0 } else { safe_area().top.0 + 8.0 }))
+        .absolute()
+        .left_0()
+        .right_0()
+        .top_0()
+        .z_index(20)
+        .px(px(if compact { 12.0 } else { 16.0 }))
+        .pt(move || px(if compact { 10.0 } else { safe_area().top.0 + 10.0 }))
+        .pb(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .pointer_events(PointerEvents::BoxNone)
         .child(
-        glass_surface(
-            state,
-            GlassOpts::new(radius::CARD)
-                .strong()
-                .frosted(move || {
-                    !compact
-                        && st_frost_bar.active_tab.get() == crate::models::MobileTab::Code
-                        && !overlay_open(&st_frost_bar)
-                }),
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .flex_1()
-                        .min_w(px(0.0))
                         .child(
-                            view().flex_shrink_0().child(dynamic({
-                                let st_b = st_badge.clone();
-                                move || -> Option<AnyElement> {
-                                    let agent = st_b.active_agent.get()?;
-                                    let color =
-                                        crate::ui::badge_color_from_hex(&agent.badge_color);
-                                    Some(project_badge(&agent.project_badge, color).into_element())
+                            text(move || st_top_title_t.t("code.title"))
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(if compact { 24.0 } else { 30.0 }))
+                                .letter_spacing(px(-0.4))
+                                .text_color(move || st_top_title.palette.get().foreground),
+                        )
+                        .child(view().flex_shrink_0().child(dynamic({
+                            let st_b = st_badge.clone();
+                            move || -> Option<AnyElement> {
+                                let agent = st_b.active_agent.get()?;
+                                let color =
+                                    crate::ui::badge_color_from_hex(&agent.badge_color);
+                                Some(project_badge(&agent.project_badge, color).into_element())
+                            }
+                        }))),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text({
+                                let st = st_main.clone();
+                                move || {
+                                    if st.changed_files.get().is_empty() {
+                                        st.t("code.noRemoteChanges")
+                                    } else {
+                                        st.t("code.remoteChanges")
+                                    }
                                 }
-                            })),
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || {
+                                let p = st_main.palette.get();
+                                if st_main.changed_files.get().is_empty() {
+                                    p.fg_muted
+                                } else {
+                                    p.blocked
+                                }
+                            }),
                         )
                         .child(
-                            view()
-                                .gap(px(2.0))
-                                .min_w(px(0.0))
-                                .child(
-                                    text({
-                                        let st_t = st_title.clone();
-                                        move || {
-                                            st_t.active_agent
-                                                .get()
-                                                .and_then(|a| a.display_project_name())
-                                                .unwrap_or_else(|| "代码 Diff".to_owned())
-                                        }
-                                    })
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(14.0))
-                                    .number_of_lines(1)
-                                    .text_color(move || st_title.palette.get().foreground),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            text(move || {
-                                                if st_main.changed_files.get().is_empty() {
-                                                    "暂无远端变更"
-                                                } else {
-                                                    "● 远端改动"
-                                                }
-                                            })
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
-                                            .text_color(move || {
-                                                let p = st_main.palette.get();
-                                                if st_main.changed_files.get().is_empty() {
-                                                    p.fg_muted
-                                                } else {
-                                                    p.blocked
-                                                }
-                                            }),
-                                        )
-                                        .child(
-                                            text(move || {
-                                                let total: u32 = st_totals_add
-                                                    .changed_files
-                                                    .get()
-                                                    .iter()
-                                                    .map(|f| f.added)
-                                                    .sum();
-                                                format!("+{total}")
-                                            })
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
-                                            .text_color(move || st_add.palette.get().git_add),
-                                        )
-                                        .child(
-                                            text(move || {
-                                                let total: u32 = st_totals_del
-                                                    .changed_files
-                                                    .get()
-                                                    .iter()
-                                                    .map(|f| f.removed)
-                                                    .sum();
-                                                format!("-{total}")
-                                            })
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
-                                            .text_color(move || st_del.palette.get().git_del),
-                                        ),
-                                ),
+                            text(move || {
+                                let total: u32 = st_totals_add
+                                    .changed_files
+                                    .get()
+                                    .iter()
+                                    .map(|f| f.added)
+                                    .sum();
+                                format!("+{total}")
+                            })
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.0))
+                            .text_color(move || st_add.palette.get().git_add),
+                        )
+                        .child(
+                            text(move || {
+                                let total: u32 = st_totals_del
+                                    .changed_files
+                                    .get()
+                                    .iter()
+                                    .map(|f| f.removed)
+                                    .sum();
+                                format!("-{total}")
+                            })
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.0))
+                            .text_color(move || st_del.palette.get().git_del),
                         ),
-                )
-                .child(lens),
+                ),
         )
-        .px(px(14.0))
-        .py(px(10.0)),
-    );
+        .child(lens);
+    let _ = st_title;
 
     // --- Diff pane ---
     let st_pills = state.clone();
@@ -465,26 +447,51 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         let Some(file) = st_island.active_diff_file.get() else {
             let st_t = st_island.clone();
             let st_d = st_island.clone();
+            let st_files_go = st_island.clone();
+            let st_inbox_go = st_island.clone();
             return view().px(px(14.0)).child(
                 content_card(
                     &st_island,
                     CardRim::Default,
                     view()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .items_center()
                         .py(px(28.0))
                         .px(px(18.0))
                         .child(
-                            text("暂无文件变更")
+                            text(st_island.t("code.emptyDiffTitle"))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(15.0))
                                 .text_color(move || st_t.palette.get().foreground),
                         )
                         .child(
-                            text("连接 SSH 主机并在会话中产生文件改动后，这里会显示真实 Diff。")
+                            text(st_island.t("code.emptyDiffSub"))
                                 .text_size(px(12.5))
                                 .text_center()
                                 .text_color(move || st_d.palette.get().fg_muted),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .pt(px(4.0))
+                                .child(action_pill(
+                                    &st_island,
+                                    st_island.t("code.viewFiles"),
+                                    PillTone::Neutral,
+                                    true,
+                                    false,
+                                    move || st_files_go.code_mode.set(CodeMode::Files),
+                                ))
+                                .child(action_pill(
+                                    &st_island,
+                                    st_island.t("code.goInbox"),
+                                    PillTone::Primary,
+                                    true,
+                                    false,
+                                    move || st_inbox_go.switch_main_tab(crate::models::MainTab::Inbox),
+                                )),
                         ),
                 ),
             );
@@ -580,7 +587,11 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         };
         let active_id = active.id.clone();
         let staged = active.staged;
-        let stage_label = if staged { "取消暂存" } else { "暂存" };
+        let stage_label = if staged {
+            st_actions.t("code.unstage")
+        } else {
+            st_actions.t("code.stage")
+        };
         let st_stage = st_actions.clone();
         let st_commit = st_actions.clone();
         let st_discard = st_actions.clone();
@@ -618,7 +629,7 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
                         ))
                         .child(action_pill(
                             &st_actions,
-                            "提交",
+                            st_actions.t("code.commit"),
                             PillTone::Primary,
                             true,
                             false,
@@ -626,7 +637,11 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
                         ))
                         .child(action_pill(
                             &st_actions,
-                            if armed_now { "确认丢弃" } else { "丢弃" },
+                            if armed_now {
+                                st_actions.t("code.confirmDiscard")
+                            } else {
+                                st_actions.t("code.discard")
+                            },
                             PillTone::Danger,
                             true,
                             armed_now,
@@ -661,6 +676,7 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
     let diff_pane = view()
         .absolute()
         .inset_0()
+        .pt(move || px(if compact { 68.0 } else { safe_area().top.0 + 78.0 }))
         .gap(px(10.0))
         .bind_opacity(&anim.code_mode)
         .bind_translate_x(&anim.code_mode.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
@@ -704,6 +720,7 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
                 .scrollbar(false)
                 .child(
                     view()
+                        .pt(move || px(if compact { 68.0 } else { safe_area().top.0 + 78.0 }))
                         .px(px(if compact { 10.0 } else { 14.0 }))
                         .pb(move || px(if compact { 14.0 } else { safe_area().bottom.0 + 84.0 }))
                         .child(dynamic(move || {
@@ -720,13 +737,13 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
                                 .py(px(28.0))
                                 .px(px(18.0))
                                 .child(
-                                    text("暂无远端文件变更")
+                                    text(st_files_list.t("code.emptyFilesTitle"))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_size(px(15.0))
                                         .text_color(move || st_t.palette.get().foreground),
                                 )
                                 .child(
-                                    text("连接主机并打开会话后，可在此查看真实变动文件。")
+                                    text(st_files_list.t("code.emptyFilesSub"))
                                         .text_size(px(12.5))
                                         .text_center()
                                         .text_color(move || st_d.palette.get().fg_muted),
@@ -793,10 +810,26 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
 
     let _ = [st_files_press, st_diff_press, st_files_text, st_diff_text];
 
+    let top_scrim = if compact {
+        None
+    } else {
+        let st_ts = state.clone();
+        Some(
+            crate::ui::edge_scrim(
+                state,
+                crate::ui::EdgeSide::Top,
+                false,
+                true,
+                || safe_area().top.0 + 48.0,
+                move || st_ts.active_tab.get() == crate::models::MobileTab::Code,
+            )
+            .z_index(19),
+        )
+    };
+
     view()
         .flex_1()
-        .gap(px(10.0))
-        .child(top_bar)
+        .relative()
         .child(
             view()
                 .flex_1()
@@ -805,6 +838,8 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
                 .child(diff_pane)
                 .child(files_pane),
         )
+        .children(top_scrim)
+        .child(top_bar)
 }
 
 pub fn commit_sheet(state: &AppState, anim: Anim) -> View {
@@ -846,7 +881,10 @@ pub fn commit_sheet(state: &AppState, anim: Anim) -> View {
             input()
                 .multiline(true)
                 .value(move || commit_msg.get())
-                .placeholder("例如：feat(mobile): add liquid glass diff review")
+                .placeholder({
+                    let st = st_placeholder.clone();
+                    move || st.t("code.commitPlaceholder")
+                })
                 .placeholder_color(move || st_placeholder.palette.get().fg_dim)
                 .caret_color(move || st_caret.palette.get().primary)
                 .selection_color(move || st_caret.palette.get().primary)
@@ -858,10 +896,13 @@ pub fn commit_sheet(state: &AppState, anim: Anim) -> View {
                 .p(px(0.0)),
         );
 
+    let st_sub_lbl = state.clone();
+    let st_sub_a11y = state.clone();
+    let st_sheet_title = state.clone();
     let button = press_fx(
         view()
             .role(AccessibilityRole::Button)
-            .label("提交已暂存文件")
+            .label(move || st_sub_a11y.t("code.commitSubmit"))
             .items_center()
             .justify_center()
             .h(px(44.0))
@@ -877,7 +918,7 @@ pub fn commit_sheet(state: &AppState, anim: Anim) -> View {
                 s.bg(p.primary)
             })
             .child(
-                text("提交已暂存文件")
+                text(move || st_sub_lbl.t("code.commitSubmit"))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(14.0))
                     .text_color(move || st_btn_text.palette.get().primary_fg),
@@ -887,11 +928,11 @@ pub fn commit_sheet(state: &AppState, anim: Anim) -> View {
         1.0,
     );
 
-    bottom_sheet(
+    bottom_sheet_dyn(
         state,
         state.commit_open,
         anim.commit_sheet,
-        "提交变更",
+        move || st_sheet_title.t("code.commitTitle"),
         view().gap(px(12.0)).child(field).child(button),
     )
 }

@@ -17,7 +17,7 @@ use crate::theme::{
     FONT_MONO, HOVER_MS, motion_enabled, radius, scaled_ms, with_alpha,
 };
 use crate::ui::icons::{IconName, icon};
-use crate::ui::{CardRim, PillTone, action_pill, bottom_sheet_sized, content_card, press_fx};
+use crate::ui::{CardRim, PillTone, action_pill, content_card, press_fx};
 
 fn info_card(state: &AppState, kind: AgentCliKind, title: &str) -> View {
     let st_title = state.clone();
@@ -673,11 +673,12 @@ pub fn model_switch_sheet(state: &AppState, progress: AnimatedValue) -> View {
         }
     });
 
-    bottom_sheet_sized(
+    let st_sheet_title = state.clone();
+    crate::ui::bottom_sheet_sized_dyn(
         state,
         state.model_switch_open,
         progress,
-        "模型切换",
+        move || st_sheet_title.t("modelSwitch.title"),
         0.78,
         body,
     )

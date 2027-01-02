@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 
 use crate::state::{AppState, apply_ssh_target_input};
 use crate::theme::{FONT_MONO, radius};
-use crate::ui::{PillTone, action_pill, bottom_sheet_sized};
+use crate::ui::{PillTone, action_pill, bottom_sheet_sized_dyn};
 
 fn field_box(
     state: &AppState,
@@ -183,7 +183,7 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 .gap(px(8.0))
                 .child(action_pill(
                     state,
-                    "取消",
+                    state.t_untracked("common.cancel"),
                     PillTone::Neutral,
                     true,
                     false,
@@ -191,7 +191,7 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 ))
                 .child(action_pill(
                     state,
-                    "保存",
+                    state.t_untracked("common.save"),
                     PillTone::Primary,
                     true,
                     true,
@@ -199,11 +199,12 @@ pub fn rename_host_sheet(state: &AppState, progress: AnimatedValue) -> View {
                 )),
         );
 
-    bottom_sheet_sized(
+    let st_sheet_title = state.clone();
+    bottom_sheet_sized_dyn(
         state,
         state.rename_host_open,
         progress,
-        "编辑主机信息",
+        move || st_sheet_title.t("renameHost.title"),
         0.64,
         content,
     )

@@ -11,7 +11,7 @@ use crate::state::AppState;
 use crate::theme::{FONT_MONO, parse_hex_color, radius, rgba_u8, with_alpha};
 use crate::ui::icons::{IconName, icon, icon_static};
 use crate::ui::{
-    CardRim, PillTone, action_pill, action_pill_icon, bottom_sheet_sized, content_card, press_fx,
+    CardRim, PillTone, action_pill, action_pill_icon, content_card, press_fx,
 };
 use crate::views::dir_picker::{RemoteDirPicker, remote_dir_picker_view};
 
@@ -1188,11 +1188,12 @@ pub fn new_session_sheet(state: &AppState, progress: AnimatedValue) -> View {
         })
         .child(remote_dir_picker_view(state, picker, selected_cwd));
 
-    bottom_sheet_sized(
+    let st_sheet_title = state.clone();
+    crate::ui::bottom_sheet_sized_dyn(
         state,
         state.new_session_open,
         progress,
-        "新建会话",
+        move || st_sheet_title.t("newSession.title"),
         0.80,
         view().child(main_content).child(picker_content),
     )

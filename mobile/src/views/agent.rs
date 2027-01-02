@@ -105,6 +105,11 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
     let st_row = state.clone();
     let chips = dynamic(move || {
         let (active_id, tabs) = project_tabs.get();
+        // Hide the redundant tab strip when the active project only has one tab
+        // to reclaim vertical reading height on phones.
+        if tabs.len() <= 1 {
+            return view();
+        }
         let mut items: Vec<AnyElement> = Vec::with_capacity(tabs.len() + 1);
         for tab in tabs {
             let id = tab.id.clone();
@@ -178,10 +183,11 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
         let st_pi = st_plus_ico.clone();
         let st_pp = st_plus_press.clone();
         let st_pm = st_plus_motion.clone();
+        let st_pp_lbl = st_plus_press.clone();
         let add_btn = press_fx(
             view()
                 .role(AccessibilityRole::Button)
-                .label("在当前项目新建 Tab")
+                .label(move || st_pp_lbl.t("agent.newProjectTab"))
                 .w(px(28.0))
                 .h(px(28.0))
                 .rounded_full()
@@ -922,7 +928,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         })
         .child(glass_button_gated(
             state,
-            "切换字号",
+            state.t_untracked("agent.fontSize"),
             34.0,
             move || {
                 st_aa_frost.panel_mode.get() == PanelMode::Terminal
@@ -947,7 +953,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         top_row_children.push(
             glass_button_gated(
                 state,
-                "返回",
+                state.t_untracked("agent.back"),
                 38.0,
                 move || {
                     st_back_frost.active_tab.get() == MobileTab::Agent

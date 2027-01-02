@@ -6,12 +6,14 @@
 pub mod anim;
 pub mod cache;
 pub mod core;
+pub mod i18n;
 pub mod models;
 pub mod session_status;
 pub mod settings;
 pub mod state;
 pub mod theme;
 pub mod ui;
+pub mod updater;
 pub mod views;
 
 use nsh_core::prelude::*;
@@ -24,8 +26,9 @@ use crate::ui::{tab_bar, toast};
 use crate::views::{
     add_host_sheet, agent_panel, commit_sheet, context_sheet, model_switch_sheet,
     new_session_sheet, regen_key_confirm_dialog, rename_host_sheet, settings_sheet,
-    tab_action_sheet, tablet_layout,
+    tab_action_sheet, tablet_layout, update_sheet,
 };
+use crate::views::machines::machine_action_sheet;
 use crate::views::code_diff::code_diff;
 use crate::views::inbox::inbox;
 use crate::views::machines::machines;
@@ -307,6 +310,14 @@ pub fn App() -> impl IntoElement {
                 st.regen_key_confirm_open.set(false);
                 return true;
             }
+            if st.update_sheet_open.get_untracked() {
+                st.update_sheet_open.set(false);
+                return true;
+            }
+            if st.machine_action_open.get_untracked() {
+                st.machine_action_open.set(false);
+                return true;
+            }
             if st.settings_open.get_untracked() {
                 st.settings_open.set(false);
                 return true;
@@ -369,6 +380,8 @@ pub fn App() -> impl IntoElement {
     let st_tab_action = state.clone();
     let st_new_session = state.clone();
     let st_settings = state.clone();
+    let st_update = state.clone();
+    let st_machine_action = state.clone();
     let st_model = state.clone();
     let st_context = state.clone();
     let st_term_compose = state.clone();
@@ -404,6 +417,8 @@ pub fn App() -> impl IntoElement {
         .child(tab_action_sheet(&st_tab_action, anim.tab_action_sheet))
         .child(new_session_sheet(&st_new_session, anim.new_session_sheet))
         .child(settings_sheet(&st_settings, anim.settings_sheet))
+        .child(update_sheet(&st_update, anim.update_sheet))
+        .child(machine_action_sheet(&st_machine_action, anim.machine_action_sheet))
         .child(model_switch_sheet(&st_model, anim.model_sheet))
         .child(context_sheet(&st_context, anim.context_sheet))
         .child(crate::views::terminal::terminal_compose_sheet(
