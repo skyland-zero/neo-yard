@@ -254,7 +254,10 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         );
 
     let st_frost_bar = state.clone();
-    let top_bar = view().px(px(if compact { 10.0 } else { 14.0 })).pt(px(8.0)).child(
+    let top_bar = view()
+        .px(px(if compact { 10.0 } else { 14.0 }))
+        .pt(move || px(if compact { 8.0 } else { safe_area().top.0 + 8.0 }))
+        .child(
         glass_surface(
             state,
             GlassOpts::new(radius::CARD)
@@ -587,7 +590,7 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
         view()
             .items_center()
             .px(px(if compact { 10.0 } else { 14.0 }))
-            .pb(px(if compact { 12.0 } else { 78.0 }))
+            .pb(move || px(if compact { 12.0 } else { safe_area().bottom.0 + 78.0 }))
             .child(
                 glass_surface(
                     &st_actions,
@@ -702,7 +705,7 @@ pub fn code_diff(state: &AppState, anim: Anim, compact: bool) -> View {
                 .child(
                     view()
                         .px(px(if compact { 10.0 } else { 14.0 }))
-                        .pb(px(if compact { 14.0 } else { 84.0 }))
+                        .pb(move || px(if compact { 14.0 } else { safe_area().bottom.0 + 84.0 }))
                         .child(dynamic(move || {
                     let files = st_files_list.changed_files.get();
                     if files.is_empty() {

@@ -34,9 +34,6 @@ pub struct Anim {
     pub agent_s: AnimatedValue,
     pub agent_o: AnimatedValue,
     pub agent_visible: AnimatedValue,
-    /// Native UI-thread vertical offset (`-keyboard_lift`) for the Terminal
-    /// KeyStrip dock.
-    pub keyboard_y: AnimatedValue,
 
     /// 0 = chat, 1 = terminal.
     pub panel_mode: AnimatedValue,
@@ -341,7 +338,6 @@ pub fn install(state: &AppState) -> Anim {
         agent_s: animated_value(0.95),
         agent_o: animated_value(0.0),
         agent_visible: animated_value(0.0),
-        keyboard_y: animated_value(0.0),
         panel_mode: animated_value(0.0),
         aa: animated_value(0.0),
         approval: animated_value(0.0),
@@ -477,31 +473,6 @@ pub fn install(state: &AppState) -> Anim {
                 mode,
                 "gentle",
             );
-        });
-    }
-
-    // Native UI-thread keyboard avoidance for the Terminal KeyStrip dock: when
-    // the platform delivers a target height with `keyboard_duration() > 0`,
-    // animate smoothly on the UI thread; when Android `WindowInsetsAnimation`
-    // streams per-frame heights (`duration == 0`), track each frame via GPU
-    // transform with zero Taffy layout passes. The Chat transcript/dock use
-    // the live keyboard lift in flex layout instead.
-    {
-        let st = state.clone();
-        effect(move || {
-            let active = st.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0;
-            let target = if active {
-                -crate::theme::keyboard_lift(keyboard_height().0, safe_area().bottom.0)
-            } else {
-                0.0
-            };
-            let dur = keyboard_duration();
-            let mode = st.motion_mode.get();
-            if motion_enabled(mode) && dur > 1.0 {
-                let _ = anim.keyboard_y.timing(target, dur, Easing::EaseOut);
-            } else {
-                anim.keyboard_y.set(target);
-            }
         });
     }
 

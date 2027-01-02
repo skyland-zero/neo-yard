@@ -362,7 +362,7 @@ fn archived_page(state: &AppState, anim: Anim, compact: bool) -> View {
     });
 
     let header = view()
-        .pt(px(if compact { 10.0 } else { 8.0 }))
+        .pt(move || px(if compact { 10.0 } else { safe_area().top.0 + 8.0 }))
         .px(px(if compact { 12.0 } else { 14.0 }))
         .pb(px(10.0))
         .flex_row()
@@ -407,7 +407,7 @@ fn archived_page(state: &AppState, anim: Anim, compact: bool) -> View {
         .child(
             view()
                 .pt(px(4.0))
-                .pb(px(24.0))
+                .pb(move || px(if compact { 24.0 } else { safe_area().bottom.0 + 24.0 }))
                 .px(px(if compact { 12.0 } else { 14.0 }))
                 .child(list_view),
         );
@@ -709,8 +709,8 @@ pub fn inbox(state: &AppState, anim: Anim, compact: bool) -> View {
         .scrollbar(false)
         .child(
             view()
-                .pt(px(if compact { 116.0 } else { 128.0 }))
-                .pb(px(if compact { 16.0 } else { 96.0 }))
+                .pt(move || px(if compact { 116.0 } else { safe_area().top.0 + 128.0 }))
+                .pb(move || px(if compact { 16.0 } else { safe_area().bottom.0 + 96.0 }))
                 .px(px(if compact { 12.0 } else { 14.0 }))
                 .child(items),
         );
@@ -819,7 +819,7 @@ pub fn inbox(state: &AppState, anim: Anim, compact: bool) -> View {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .pt(px(10.0))
+                .pt(move || px(if compact { 10.0 } else { safe_area().top.0 + 10.0 }))
                 .px(px(if compact { 14.0 } else { 16.0 }))
                 .child(
                     view()
@@ -930,11 +930,31 @@ pub fn inbox(state: &AppState, anim: Anim, compact: bool) -> View {
                 ),
         );
 
+    let top_scrim = if compact {
+        None
+    } else {
+        let st_ts = state.clone();
+        Some(
+            crate::ui::edge_scrim(
+                state,
+                crate::ui::EdgeSide::Top,
+                false,
+                true,
+                || safe_area().top.0 + 52.0,
+                move || {
+                    st_ts.active_tab.get() == MobileTab::Inbox && !st_ts.inbox_more_open.get()
+                },
+            )
+            .z_index(19),
+        )
+    };
+
     view()
         .flex_1()
         .relative()
         .overflow_hidden()
         .child(body)
+        .children(top_scrim)
         .child(header)
         .child(archived_page(state, anim, compact))
 }

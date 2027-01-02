@@ -132,12 +132,16 @@ fn phone_layout(state: &AppState, anim: Anim) -> View {
 
     let st_tabbar_pe = state.clone();
     let st_tabbar_z = state.clone();
+    let st_tabbar_bottom = state.clone();
     let tabbar = view()
         .absolute()
         .left_0()
         .right_0()
-        .bottom_0()
-        .h(px(92.0))
+        .bottom(move || {
+            let _ = &st_tabbar_bottom;
+            px(safe_area().bottom.0)
+        })
+        .h(px(80.0))
         .bind_opacity(&anim.tabbar_o)
         .bind_translate_y(&anim.tabbar_y)
         .bind_scale(&anim.tabbar_s)
@@ -162,6 +166,21 @@ fn phone_layout(state: &AppState, anim: Anim) -> View {
             }
         })
         .child(tab_bar::floating_tab_bar(state, anim));
+
+    let st_home_bot_vis = state.clone();
+    let home_bottom_scrim = crate::ui::edge_scrim(
+        state,
+        crate::ui::EdgeSide::Bottom,
+        false,
+        true,
+        || safe_area().bottom.0 + 24.0,
+        move || {
+            let tab = st_home_bot_vis.active_tab.get();
+            tab != MobileTab::Agent
+                && !(tab == MobileTab::Inbox && st_home_bot_vis.inbox_more_open.get())
+        },
+    )
+    .z_index(24);
 
     let st_agent_pe = state.clone();
     let st_agent_z = state.clone();
@@ -195,6 +214,7 @@ fn phone_layout(state: &AppState, anim: Anim) -> View {
         .child(inbox_pane)
         .child(code_pane)
         .child(machines_pane)
+        .child(home_bottom_scrim)
         .child(tabbar)
         .child(agent_pane)
 }
@@ -331,8 +351,6 @@ pub fn App() -> impl IntoElement {
 
     let st_root = state.clone();
     let st_bg = state.clone();
-    let st_pad_top = state.clone();
-    let st_pad_bottom = state.clone();
     let st_pad_left = state.clone();
     let st_pad_right = state.clone();
 
@@ -367,17 +385,8 @@ pub fn App() -> impl IntoElement {
             let _ = &st_root;
             s.bg(p.ground)
         })
-        .pt(move || {
-            let _ = &st_pad_top;
-            px(safe_area().top.0)
-        })
-        .pb(move || {
-            let _ = &st_pad_bottom;
-            // Keep the root stable while the software keyboard animates; only
-            // the session dock / chat pane follow the keyboard natively via
-            // `mb_keyboard()` so the rest of the app does not relayout per frame.
-            px(safe_area().bottom.0)
-        })
+        // Phone layouts run edge-to-edge under the status bar and home/nav
+        // indicator; tablet keeps its outer safe-area insets inside `tablet_layout`.
         .pl(move || {
             let _ = &st_pad_left;
             px(safe_area().left.0)

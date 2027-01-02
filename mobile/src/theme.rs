@@ -161,10 +161,15 @@ pub fn supports_native_glass() -> bool {
     current_glass_platform() == GlassPlatform::Liquid
 }
 
-/// How far a bottom-anchored dock or the chat viewport must rise to clear the
-/// software keyboard. Android's IME inset already covers the navigation bar
-/// area the root pads by `safe_area().bottom`, so discount it once instead of
-/// lifting twice.
+/// How far a bottom-anchored overlay must rise from the physical bottom edge
+/// in an edge-to-edge window: clears the navigation bar/home indicator when
+/// the IME is closed, and hugs the top of the software keyboard when open.
+pub fn bottom_offset(keyboard: f32, safe_bottom: f32) -> f32 {
+    keyboard.max(safe_bottom).max(0.0)
+}
+
+/// Height of the software keyboard above the bottom safe area (0 when hidden
+/// or no taller than the navigation bar).
 pub fn keyboard_lift(keyboard: f32, safe_bottom: f32) -> f32 {
     (keyboard - safe_bottom).max(0.0)
 }
@@ -583,5 +588,9 @@ mod tests {
         assert_eq!(keyboard_lift(300.0, 24.0), 276.0);
         assert_eq!(keyboard_lift(24.0, 24.0), 0.0);
         assert_eq!(keyboard_lift(10.0, 24.0), 0.0);
+        assert_eq!(bottom_offset(0.0, 24.0), 24.0);
+        assert_eq!(bottom_offset(10.0, 24.0), 24.0);
+        assert_eq!(bottom_offset(300.0, 24.0), 300.0);
+        assert_eq!(bottom_offset(0.0, 0.0), 0.0);
     }
 }

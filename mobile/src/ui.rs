@@ -19,6 +19,118 @@ use crate::theme::{
     motion_enabled, radius, rgba_u8, scaled_ms, spring_for, white_a, with_alpha,
 };
 
+/// Edge anchored by [`edge_scrim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeSide {
+    Top,
+    Bottom,
+}
+
+/// Soft Liquid Glass scroll-edge scrim placed between full-bleed content and
+/// floating chrome (status bar / top glass bar, or bottom gesture indicator /
+/// navigation bar). Never draws a border, shadow or `glassEffect` so floating
+/// glass controls keep crisp single-layer optics.
+///
+/// When `blur` is enabled on platforms supporting `backdropFilter`
+/// (iOS/macOS, Android 12+), draws a masked progressive blur plus a light tint
+/// fade; elsewhere (Android < 12, Linux, or Terminal mode) falls back to a
+/// smooth solid-color fade.
+pub fn edge_scrim(
+    state: &AppState,
+    side: EdgeSide,
+    use_island: bool,
+    blur: bool,
+    height_fn: impl Fn() -> f32 + 'static,
+    visible: impl Fn() -> bool + 'static,
+) -> View {
+    let st_tint = state.clone();
+    let st_blur = state.clone();
+    let angle = match side {
+        EdgeSide::Top => deg(180.0),
+        EdgeSide::Bottom => deg(0.0),
+    };
+    let blur_px = match side {
+        EdgeSide::Top => 14.0,
+        EdgeSide::Bottom => 12.0,
+    };
+    let blur_solid_stop = match side {
+        EdgeSide::Top => 0.48,
+        EdgeSide::Bottom => 0.52,
+    };
+    let blur_layer = dynamic(move || -> Option<View> {
+        let allow = blur
+            && st_blur.glass_on.get()
+            && current_glass_platform() != GlassPlatform::Opaque;
+        if !allow {
+            return None;
+        }
+        Some(
+            view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .backdrop_blur(px(blur_px))
+                .mask_linear(
+                    angle,
+                    vec![
+                        ColorStop {
+                            color: crate::theme::black_a(1.0).into(),
+                            position: Some(percentage(0.0).into()),
+                        },
+                        ColorStop {
+                            color: crate::theme::black_a(1.0).into(),
+                            position: Some(percentage(blur_solid_stop).into()),
+                        },
+                        ColorStop {
+                            color: transparent_black().into(),
+                            position: Some(percentage(1.0).into()),
+                        },
+                    ],
+                ),
+        )
+    });
+    let tint_layer = view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .style_with(move |s| {
+            let p = st_tint.palette.get();
+            let base = if use_island { p.island } else { p.ground };
+            let frosted = blur
+                && st_tint.glass_on.get()
+                && current_glass_platform() != GlassPlatform::Opaque;
+            let (a0, a1) = match (side, frosted, use_island) {
+                (EdgeSide::Top, true, _) => (0.58, 0.28),
+                (EdgeSide::Bottom, true, _) => (0.72, 0.34),
+                (EdgeSide::Top, false, true) => (0.95, 0.70),
+                (EdgeSide::Top, false, false) => (0.92, 0.64),
+                (EdgeSide::Bottom, false, _) => (0.88, 0.56),
+            };
+            s.bg_linear(angle)
+                .gradient_from(with_alpha(base, a0))
+                .gradient_via(with_alpha(base, a1))
+                .gradient_to(with_alpha(base, 0.0))
+                .gradient_from_position(percentage(0.0))
+                .gradient_via_position(percentage(0.50))
+                .gradient_to_position(percentage(1.0))
+        });
+
+    let mut shell = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .pointer_events(PointerEvents::None)
+        .h(move || px(height_fn().max(0.0)))
+        .opacity(move || if visible() { 1.0_f32 } else { 0.0_f32 })
+        .child(blur_layer)
+        .child(tint_layer);
+    shell = match side {
+        EdgeSide::Top => shell.top_0(),
+        EdgeSide::Bottom => shell.bottom_0(),
+    };
+    shell
+}
+
 pub fn box_shadow(
     x: f32,
     y: f32,

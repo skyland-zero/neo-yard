@@ -1,10 +1,10 @@
-//! Agent focus panel: floating Liquid Glass top bar (back ‹, session pill with
-//! ≡ drawer trigger, [对话|终端] sliding lens, animated Aa font pill), cross-
-//! sliding Chat/Terminal panes, an in-flow Chat dock (approval bar + status
-//! capsule + composer) and the Terminal KeyStrip.
+//! Agent focus panel: full-bleed Chat/Terminal content layers underneath
+//! floating Liquid Glass overlays (top bar, quick tab strip, and a unified
+//! mode-isolated bottom dock hosting ApprovalBar + status capsule + ComposeBar
+//! in Chat, or slash suggestions + status capsule + KeyStrip in Terminal).
 
 use nsh_core::prelude::*;
-use nsh_core::{LayoutAnimation, LayoutTransition, PanActivation, PanDirection};
+use nsh_core::{PanActivation, PanDirection};
 
 use crate::anim::{Anim, drawer_should_settle_open, settle_drawer};
 use crate::models::{
@@ -13,18 +13,18 @@ use crate::models::{
 };
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, keyboard_lift, motion_enabled, radius, rgba_u8, scaled_ms, spring_for,
-    with_alpha,
+    FONT_MONO, HOVER_MS, Palette, bottom_offset, keyboard_lift, motion_enabled, radius, rgb_a,
+    rgba_u8, scaled_ms, spring_for, with_alpha,
 };
 use crate::ui::compose::{approval_bar, compose_bar, key_strip};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
-    GlassOpts, GlassTint, PillTone, action_pill, glass_button_gated, glass_surface, is_tablet,
-    overlay_open, press_fx, project_badge,
+    EdgeSide, GlassOpts, GlassTint, PillTone, action_pill, edge_scrim, glass_button_gated,
+    glass_surface, is_tablet, overlay_open, press_fx, project_badge,
 };
 use crate::views::chat::chat_view;
-use crate::views::terminal::terminal_view;
+use crate::views::terminal::{terminal_slash_suggestions, terminal_view};
 
 /// The other side of the Chat <-> Terminal toggle.
 fn toggled_panel_mode(mode: PanelMode) -> PanelMode {
@@ -34,16 +34,44 @@ fn toggled_panel_mode(mode: PanelMode) -> PanelMode {
     }
 }
 
-/// Bottom padding the Chat pane needs to clear the software keyboard.
-/// The transcript list and dock share one flex column, so shrinking the pane's
-/// content box moves both together with NSH's native keyboard layout animation;
-/// hidden panes keep zero padding so keyboard motion in Terminal or other tabs
-/// never relayouts the chat list.
+/// Bottom padding for the edge-to-edge Chat pane: zero while the software
+/// keyboard is hidden so transcript rows continue beneath the floating composer
+/// and home/nav indicator; once the keyboard rises above `safe_bottom`, clears
+/// the full keyboard height in lockstep with `bottom_overlay` along NSH's
+/// native `LayoutCurve::Keyboard` curve. Hidden panes stay at zero.
 fn chat_keyboard_padding(visible: bool, keyboard: f32, safe_bottom: f32) -> f32 {
-    if visible {
-        keyboard_lift(keyboard, safe_bottom)
+    if visible && keyboard > safe_bottom + 0.5 {
+        keyboard
     } else {
         0.0
+    }
+}
+
+/// Bottom offset for the floating bottom dock overlay in an edge-to-edge
+/// window: sits above the home/nav indicator while idle, and hugs the top edge
+/// of the software keyboard while open.
+fn dock_bottom_offset(visible: bool, tablet: bool, keyboard: f32, safe_bottom: f32) -> f32 {
+    if tablet {
+        if visible {
+            keyboard_lift(keyboard, safe_bottom)
+        } else {
+            0.0
+        }
+    } else if visible {
+        bottom_offset(keyboard, safe_bottom)
+    } else {
+        safe_bottom.max(0.0)
+    }
+}
+
+/// Opaque-enough surface fill for floating quick-tab chips so scrolled chat
+/// text underneath never bleeds through and collides with the chip label.
+fn quick_tab_chip_bg(p: &Palette, selected: bool) -> Hsla {
+    match (selected, p.dark) {
+        (true, true) => rgb_a(0x12263f, 0.95),
+        (true, false) => rgb_a(0xdceeff, 0.96),
+        (false, true) => rgba_u8(24, 30, 40, 0.94),
+        (false, false) => rgba_u8(255, 255, 255, 0.94),
     }
 }
 
@@ -113,17 +141,12 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .long_press_delay(360.0)
                 .style_with(move |s| {
                     let p = st_style.palette.get();
-                    if selected {
-                        s.bg(with_alpha(p.primary, if p.dark { 0.24 } else { 0.14 }))
-                            .border_color(with_alpha(p.primary, 0.50))
+                    let border = if selected {
+                        with_alpha(p.primary, 0.50)
                     } else {
-                        let bg = if p.dark {
-                            rgba_u8(20, 26, 36, 0.84)
-                        } else {
-                            rgba_u8(255, 255, 255, 0.84)
-                        };
-                        s.bg(bg).border_color(p.glass_border)
-                    }
+                        p.glass_border
+                    };
+                    s.bg(quick_tab_chip_bg(&p, selected)).border_color(border)
                 })
                 .transition()
                 .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
@@ -169,12 +192,8 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .on_press(move || st_pp.open_new_session_for_active_project())
                 .style_with(move |s| {
                     let p = st_pb.palette.get();
-                    let bg = if p.dark {
-                        rgba_u8(20, 26, 36, 0.84)
-                    } else {
-                        rgba_u8(255, 255, 255, 0.84)
-                    };
-                    s.bg(bg).border_color(p.glass_border)
+                    s.bg(quick_tab_chip_bg(&p, false))
+                        .border_color(p.glass_border)
                 })
                 .child(icon(IconName::Plus, 14.0, move || {
                     st_pi.palette.get().fg_secondary
@@ -196,7 +215,7 @@ fn quick_tab_strip(state: &AppState, anim: Anim, tablet: bool) -> View {
         .absolute()
         .left_0()
         .right_0()
-        .top(px(if tablet { 54.0 } else { 52.0 }))
+        .top(move || px(if tablet { 54.0 } else { safe_area().top.0 + 52.0 }))
         .h(px(30.0))
         .z_index(19)
         .pl(px(if tablet { 12.0 } else { 14.0 }))
@@ -248,17 +267,6 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyEle
                 if visible {
                     if let Some(display) = current {
                         let was_mounted = sm.get_untracked();
-                        let changed = ss.get_untracked().as_ref() != Some(&display);
-                        if was_mounted && changed && anim && st.runtime_available {
-                            animate_layout(LayoutAnimation {
-                                create: None,
-                                update: Some(LayoutTransition::spring(spring_for(
-                                    motion,
-                                    "snappy",
-                                ))),
-                                delete: None,
-                            });
-                        }
                         ss.set(Some(display));
                         sm.set(true);
                         if !was_mounted {
@@ -287,18 +295,6 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyEle
                                 .as_ref()
                                 .is_none_or(|d| !d.show_strip()))
                     {
-                        if st.runtime_available
-                            && motion_enabled(st.motion_mode.get_untracked())
-                        {
-                            animate_layout(LayoutAnimation {
-                                create: None,
-                                update: Some(LayoutTransition::spring(spring_for(
-                                    st.motion_mode.get_untracked(),
-                                    "gentle",
-                                ))),
-                                delete: None,
-                            });
-                        }
                         sm.set(false);
                         ss.set(None);
                     }
@@ -444,10 +440,11 @@ fn docked_status_pill(state: &AppState, tablet: bool, mode: PanelMode) -> AnyEle
     .into_element()
 }
 
-/// Floating Terminal KeyStrip dock (status capsule + key row). Only built
-/// while Terminal mode is active so it can never paint over or intercept taps
-/// from the Chat composer; the Terminal layer still animates its entrance.
-fn terminal_key_dock(
+/// Floating Terminal dock contents (slash suggestions above the measured
+/// status capsule + KeyStrip). Laid out in normal column flow inside the
+/// shared `bottom_overlay` so hit-testing always matches the rendered frame
+/// and suggestions never alter `key_wrap_h` or trigger PTY resize RPCs.
+fn terminal_dock_content(
     state: &AppState,
     anim: Anim,
     tablet: bool,
@@ -455,58 +452,83 @@ fn terminal_key_dock(
 ) -> View {
     let st_key_pe = state.clone();
     let st_key_measure = key_wrap_h;
-    let key_wrap = view()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom(relative(1.0))
-        .pb(px(8.0))
+    let measured_strip = view()
+        .w(relative(1.0))
         .flex_col()
         .gap(px(6.0))
-        .pointer_events(move || {
-            if st_key_pe.panel_mode.get() == PanelMode::Terminal {
-                PointerEvents::Auto
-            } else {
-                PointerEvents::None
-            }
-        })
-        .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
-        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
+        .pointer_events(PointerEvents::BoxNone)
         .on_layout(move |frame: &Bounds<Points>| {
             let h = frame.size.height.0;
-            if (st_key_measure.get_untracked() - h).abs() > 1.0 {
+            if h > 10.0 && (st_key_measure.get_untracked() - h).abs() > 1.0 {
                 st_key_measure.set(h);
             }
         })
         .child(docked_status_pill(state, tablet, PanelMode::Terminal))
         .child(key_strip(state));
 
-    // The outer dock container rides the IME via GPU `translate_y` (zero Taffy
-    // layout passes per keyboard frame). The keyboard offset must live on this
-    // outermost dock view: translating an inner wrapper leaves the dock's native
-    // frame at the bottom, so when the keyboard lifts it visually above that
-    // frame, Android hit-testing skips it and taps (e.g. the send button) fall
-    // through to the chat list behind and only dismiss the keyboard. The
-    // entrance slide stays on the inner wrapper so each view binds one
-    // translateY animation.
     view()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .px(px(14.0))
-        .pb(px(10.0))
-        .z_index(20)
-        .pointer_events(PointerEvents::BoxNone)
-        .bind_opacity(&anim.agent_visible)
-        .bind_translate_y(&anim.keyboard_y)
-        .child(
+        .w(relative(1.0))
+        .flex_col()
+        .pointer_events(move || {
+            if st_key_pe.panel_mode.get() == PanelMode::Terminal {
+                PointerEvents::BoxNone
+            } else {
+                PointerEvents::None
+            }
+        })
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
+        .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[14.0, 0.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.96, 1.0]))
+        .child(terminal_slash_suggestions(state))
+        .child(measured_strip)
+}
+
+/// Floating Chat dock contents (approval bar + status capsule + composer).
+/// Laid out in normal column flow inside the shared `bottom_overlay` while
+/// reporting its height to `state.agent_dock_h` for transcript clearance.
+fn chat_dock_content(state: &AppState, anim: Anim, tablet: bool) -> View {
+    let st_dock_measure = state.agent_dock_h;
+    let st_approval_content = state.clone();
+    let approval_wrap = dynamic(move || {
+        let st = st_approval_content.clone();
+        let prompt = st
+            .active_agent
+            .get()
+            .filter(|a| a.status == AgentStatus::Blocked)
+            .and_then(|a| a.blocked_prompt)?;
+        Some(
             view()
-                .relative()
-                .pointer_events(PointerEvents::BoxNone)
-                .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
-                .child(key_wrap),
+                .w(relative(1.0))
+                .bind_opacity(&anim.approval)
+                .bind_translate_y(&anim.approval.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
+                .bind_scale(&anim.approval.interpolate(&[0.0, 1.0], &[0.97, 1.0]))
+                .child(approval_bar(&st, &prompt)),
         )
+    });
+    let st_chat_pe = state.clone();
+    let status_pill_wrap = docked_status_pill(state, tablet, PanelMode::Chat);
+    view()
+        .w(relative(1.0))
+        .flex_col()
+        .gap(px(6.0))
+        .pointer_events(move || {
+            if st_chat_pe.panel_mode.get() == PanelMode::Chat {
+                PointerEvents::BoxNone
+            } else {
+                PointerEvents::None
+            }
+        })
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
+        .bind_translate_y(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 12.0]))
+        .on_layout(move |frame: &Bounds<Points>| {
+            let h = frame.size.height.0;
+            if h > 10.0 && (st_dock_measure.get_untracked() - h).abs() > 1.0 {
+                st_dock_measure.set(h);
+            }
+        })
+        .child(approval_wrap)
+        .child(status_pill_wrap)
+        .child(compose_bar(state))
 }
 
 pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
@@ -540,9 +562,9 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
     }
 
     // Debounce keyboard height for terminal PTY resize and the terminal compose
-    // sheet so IME animation frames never churn resize RPCs. Chat uses the live
-    // keyboard lift in its flex layout (NSH animates styles derived from
-    // `keyboard_height()` with the native keyboard curve).
+    // sheet so IME animation frames never churn resize RPCs. Chat and the
+    // floating bottom overlay use the live keyboard lift (NSH animates styles
+    // derived from `keyboard_height()` with the native keyboard curve).
     {
         let st_kb = state.clone();
         let kb_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
@@ -949,7 +971,7 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
         .right_0()
         .top_0()
         .z_index(20)
-        .pt(px(if tablet { 10.0 } else { 8.0 }))
+        .pt(move || px(if tablet { 10.0 } else { safe_area().top.0 + 8.0 }))
         .pl(px(if tablet { 12.0 } else { 14.0 }))
         .pr(px(if tablet { 12.0 } else { 14.0 }))
         .pointer_events(PointerEvents::BoxNone)
@@ -964,65 +986,12 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 .children(top_row_children),
         );
 
-    // --- Chat / Terminal panes ---
-    // Chat is a real vertical layout: the transcript list takes the space
-    // above the dock, and the dock (approval bar + status pill + composer)
-    // occupies its own layout slot. Nothing floats over the transcript, so a
-    // growing status capsule, approval bar or multiline composer shrinks the
-    // list viewport instead of covering the last rows. The pane's bottom
-    // padding carries the keyboard lift; NSH animates styles derived from
-    // `keyboard_height()` with its native keyboard curve, so the list viewport
-    // and dock move together with the IME and the list's `follow_end` keeps
-    // the newest row pinned above the dock.
-    let st_compose_mode = state.clone();
-    let chat_dock = dynamic(move || {
-        if st_compose_mode.panel_mode.get() != PanelMode::Chat {
-            return None;
-        }
-        let st_approval_content = st_compose_mode.clone();
-        let approval_wrap = dynamic(move || {
-            let st = st_approval_content.clone();
-            let prompt = st
-                .active_agent
-                .get()
-                .filter(|a| a.status == AgentStatus::Blocked)
-                .and_then(|a| a.blocked_prompt)?;
-            Some(
-                view()
-                    .w(relative(1.0))
-                    .bind_opacity(&anim.approval)
-                    .bind_translate_y(&anim.approval.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
-                    .bind_scale(&anim.approval.interpolate(&[0.0, 1.0], &[0.97, 1.0]))
-                    .child(approval_bar(&st, &prompt)),
-            )
-        });
-        let status_pill_wrap = docked_status_pill(&st_compose_mode, tablet, PanelMode::Chat);
-        Some(
-            view()
-                .w(relative(1.0))
-                .flex_col()
-                .gap(px(6.0))
-                .pointer_events(PointerEvents::BoxNone)
-                .child(approval_wrap)
-                .child(status_pill_wrap)
-                .child(compose_bar(&st_compose_mode)),
-        )
-    });
-    let chat_dock_shell = view()
-        .w(relative(1.0))
-        .flex_shrink_0()
-        .px(px(14.0))
-        .pb(px(10.0))
-        .pointer_events(PointerEvents::BoxNone)
-        .bind_opacity(&anim.agent_visible)
-        .child(
-            view()
-                .relative()
-                .pointer_events(PointerEvents::BoxNone)
-                .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
-                .child(chat_dock),
-        );
-
+    // --- Content layers (full-bleed beneath floating glass overlays) ---
+    // The Chat transcript extends under the floating top bar, quick tab strip
+    // and bottom glass dock so Liquid Glass always samples live rows. Only the
+    // opaque software keyboard shrinks the pane bottom via live `pb(kb_lift)`,
+    // moving in lockstep with the floating `bottom_overlay`'s `bottom(kb_lift)`
+    // along NSH's native `LayoutCurve::Keyboard` curve.
     let st_chat_pe = state.clone();
     let st_chat_kb = state.clone();
     let chat_pane = view()
@@ -1034,11 +1003,17 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             let visible = st_chat_kb.panel_mode.get() == PanelMode::Chat
                 && (st_chat_kb.active_tab.get() == MobileTab::Agent
                     || window().width.0 >= 700.0);
-            px(chat_keyboard_padding(
-                visible,
-                keyboard_height().0,
-                safe_area().bottom.0,
-            ))
+            let kb = keyboard_height().0;
+            let safe_bottom = safe_area().bottom.0;
+            if tablet {
+                px(if visible {
+                    keyboard_lift(kb, safe_bottom)
+                } else {
+                    0.0
+                })
+            } else {
+                px(chat_keyboard_padding(visible, kb, safe_bottom))
+            }
         })
         .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
         .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, -28.0]))
@@ -1050,30 +1025,22 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 PointerEvents::None
             }
         })
-        .child(chat_view(state))
-        .child(chat_dock_shell);
+        .child(chat_view(state, tablet));
 
-    // Terminal mode has no persistent ComposeBar: the card ends just above
-    // the terminal KeyStrip (which itself sits above the software keyboard).
+    // Terminal keeps its `island` surface full-bleed underneath the floating
+    // top bar and KeyStrip glass; only the inner PTY grid clears `key_wrap_h`
+    // and the debounced keyboard height so IME animations never spam SSH
+    // resize RPCs.
     let key_wrap_h = signal(46.0_f32);
-    let st_term_pb_key = key_wrap_h;
-
     let st_term_pe = state.clone();
-    let st_term_kb = state.clone();
-    // The terminal island fills the whole panel (floating top bar sits over
-    // its background). Resize against the settled keyboard height so opening
-    // the IME triggers one PTY resize instead of spamming SSH resize RPCs.
     let terminal_pane = view()
         .absolute()
         .inset_0()
-        .pb(move || {
-            let kb = if st_term_kb.panel_mode.get() == PanelMode::Terminal {
-                st_term_kb.settled_keyboard_lift.get()
-            } else {
-                0.0
-            };
-            px(st_term_pb_key.get() + 10.0 + kb)
-        })
+        .flex_col()
+        .min_h(px(0.0))
+        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
+        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
+        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
         .pointer_events(move || {
             if st_term_pe.panel_mode.get() == PanelMode::Terminal {
                 PointerEvents::Auto
@@ -1081,42 +1048,99 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
                 PointerEvents::None
             }
         })
-        .child(terminal_view(state, tablet));
+        .child(terminal_view(state, tablet, key_wrap_h));
 
-    // Build the KeyStrip only in Terminal mode: the dynamic node unmounts it
-    // completely in Chat, so it cannot leak over or block the chat composer.
-    let st_term_dock_mode = state.clone();
-    let terminal_dock = dynamic(move || {
-        if st_term_dock_mode.panel_mode.get() != PanelMode::Terminal {
-            return None;
-        }
-        Some(terminal_key_dock(
-            &st_term_dock_mode,
+    // --- Unified floating bottom overlay (mode-isolated) ---
+    // Mount only the active mode's dock so Terminal's KeyStrip can never leak
+    // over or block Chat's composer. Positioning via live `bottom(kb_lift)`
+    // moves the real native frame with the keyboard so Android hit-testing
+    // always lands on the send button and composer padding.
+    let st_dock_mode = state.clone();
+    let active_dock = dynamic(move || match st_dock_mode.panel_mode.get() {
+        PanelMode::Chat => Some(chat_dock_content(&st_dock_mode, anim, tablet)),
+        PanelMode::Terminal => Some(terminal_dock_content(
+            &st_dock_mode,
             anim,
             tablet,
             key_wrap_h,
-        ))
+        )),
     });
-
-    // One Terminal layer owns the panel-mode opacity/transform and pointer
-    // gating for both the terminal surface and its KeyStrip, so the strip can
-    // never leak into Chat or sit above the chat composer.
-    let st_term_layer_pe = state.clone();
-    let terminal_layer = view()
+    let st_kb_overlay = state.clone();
+    let bottom_overlay = view()
         .absolute()
-        .inset_0()
-        .bind_opacity(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.0, 1.0]))
-        .bind_translate_x(&anim.panel_mode.interpolate(&[0.0, 1.0], &[28.0, 0.0]))
-        .bind_scale(&anim.panel_mode.interpolate(&[0.0, 1.0], &[0.985, 1.0]))
-        .pointer_events(move || {
-            if st_term_layer_pe.panel_mode.get() == PanelMode::Terminal {
-                PointerEvents::Auto
-            } else {
-                PointerEvents::None
-            }
+        .left_0()
+        .right_0()
+        .bottom(move || {
+            let visible = st_kb_overlay.active_tab.get() == MobileTab::Agent
+                || window().width.0 >= 700.0;
+            px(dock_bottom_offset(
+                visible,
+                tablet,
+                keyboard_height().0,
+                safe_area().bottom.0,
+            ))
         })
-        .child(terminal_pane)
-        .child(terminal_dock);
+        .px(px(14.0))
+        .pb(px(10.0))
+        .z_index(20)
+        .pointer_events(PointerEvents::BoxNone)
+        .bind_opacity(&anim.agent_visible)
+        .child(
+            view()
+                .relative()
+                .w(relative(1.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .bind_translate_y(&anim.agent_visible.interpolate(&[0.0, 1.0], &[26.0, 0.0]))
+                .child(active_dock),
+        );
+
+    // Edge-to-edge soft scroll-edge scrims (phone only): sit between full-bleed
+    // content and floating glass chrome so status bar / home indicator stay
+    // legible without stacking glass-on-glass. Chat uses a masked progressive
+    // blur with fallback; Terminal uses a crisp solid `island` fade.
+    let top_scrim = if tablet {
+        None
+    } else {
+        let st_ts = state.clone();
+        Some(
+            dynamic(move || {
+                let is_term = st_ts.panel_mode.get() == PanelMode::Terminal;
+                let st_vis = st_ts.clone();
+                edge_scrim(
+                    &st_ts,
+                    EdgeSide::Top,
+                    is_term,
+                    !is_term,
+                    || safe_area().top.0 + 52.0,
+                    move || st_vis.active_tab.get() == MobileTab::Agent,
+                )
+                .z_index(18)
+            }),
+        )
+    };
+    let bottom_scrim = if tablet {
+        None
+    } else {
+        let st_bs = state.clone();
+        Some(
+            dynamic(move || {
+                let is_term = st_bs.panel_mode.get() == PanelMode::Terminal;
+                let st_vis = st_bs.clone();
+                edge_scrim(
+                    &st_bs,
+                    EdgeSide::Bottom,
+                    is_term,
+                    !is_term,
+                    || safe_area().bottom.0 + 24.0,
+                    move || {
+                        st_vis.active_tab.get() == MobileTab::Agent
+                            && keyboard_lift(keyboard_height().0, safe_area().bottom.0) <= 0.5
+                    },
+                )
+                .z_index(18)
+            }),
+        )
+    };
 
     let st_drawer_en = state.clone();
     let st_drawer_start = state.clone();
@@ -1144,9 +1168,12 @@ pub fn agent_panel(state: &AppState, anim: Anim, tablet: bool) -> View {
             settle_drawer(&st_drawer_end, anim, open, x, e.velocity_x);
         })
         .child(chat_pane)
-        .child(terminal_layer)
+        .child(terminal_pane)
+        .children(top_scrim)
+        .children(bottom_scrim)
         .child(top_bar)
         .child(quick_tab_strip(state, anim, tablet))
+        .child(bottom_overlay)
 }
 
 #[cfg(test)]
@@ -1162,8 +1189,27 @@ mod tests {
     #[test]
     fn chat_keyboard_padding_only_applies_when_chat_visible() {
         assert_eq!(chat_keyboard_padding(false, 300.0, 24.0), 0.0);
-        assert_eq!(chat_keyboard_padding(true, 300.0, 24.0), 276.0);
+        assert_eq!(chat_keyboard_padding(true, 300.0, 24.0), 300.0);
         assert_eq!(chat_keyboard_padding(true, 24.0, 24.0), 0.0);
         assert_eq!(chat_keyboard_padding(true, 10.0, 24.0), 0.0);
+        assert_eq!(dock_bottom_offset(true, false, 0.0, 24.0), 24.0);
+        assert_eq!(dock_bottom_offset(true, false, 300.0, 24.0), 300.0);
+        assert_eq!(dock_bottom_offset(false, false, 300.0, 24.0), 24.0);
+        assert_eq!(dock_bottom_offset(true, true, 300.0, 24.0), 276.0);
+        assert_eq!(dock_bottom_offset(true, true, 0.0, 24.0), 0.0);
+    }
+
+    #[test]
+    fn quick_tab_chip_bg_stays_legible_over_scrolled_text() {
+        let light = crate::theme::get_palette(false);
+        let dark = crate::theme::get_palette(true);
+        for (p, selected) in [
+            (&light, true),
+            (&light, false),
+            (&dark, true),
+            (&dark, false),
+        ] {
+            assert!(quick_tab_chip_bg(p, selected).a >= 0.94);
+        }
     }
 }

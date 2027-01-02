@@ -118,7 +118,7 @@ fn terminal_palette(palette: &crate::theme::Palette) -> TerminalPalette {
 }
 
 /// Non-live/demo sessions keep the old read-only transcript preview.
-fn legacy_transcript(state: &AppState, agent: &AgentSession) -> View {
+fn legacy_transcript(state: &AppState, agent: &AgentSession, embedded: bool) -> View {
     let st_line = state.clone();
     let st_size = state.clone();
     let st_lh = state.clone();
@@ -167,8 +167,20 @@ fn legacy_transcript(state: &AppState, agent: &AgentSession) -> View {
         .inset_0()
         .gap(px(2.0))
         .px(px(4.0))
-        .pt(px(86.0))
-        .pb(px(4.0))
+        .pt(move || {
+            px(if embedded {
+                86.0
+            } else {
+                safe_area().top.0 + 86.0
+            })
+        })
+        .pb(move || {
+            px(if embedded {
+                4.0
+            } else {
+                safe_area().bottom.0 + 4.0
+            })
+        })
         .style_with(move |s| s.bg(st_bg.palette.get().island))
         .child(
             scroll()
@@ -242,10 +254,82 @@ fn status_overlay(
         .child(card)
 }
 
+/// Inline slash-command suggestions rendered in the floating Terminal dock
+/// right above the status capsule and KeyStrip. Shown while typing a `/`
+/// command (or when the IME settles open with an empty line draft so `/compact`
+/// stays one tap away).
+pub fn terminal_slash_suggestions(state: &AppState) -> View {
+    let st_sugg_draft = state.clone();
+    let st_sugg_pick = state.clone();
+    let kb_settled = signal(false);
+    {
+        let st_kb = state.clone();
+        let seq = Rc::new(Cell::new(0u64));
+        effect(move || {
+            let active = st_kb.panel_mode.get() == PanelMode::Terminal
+                && (st_kb.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
+            // Subscribe to the debounced keyboard lift rather than raw
+            // `keyboard_height()` so IME animation frames never churn timers.
+            let show = active && st_kb.settled_keyboard_lift.get() > 0.5;
+            let g = seq.get().wrapping_add(1);
+            seq.set(g);
+            let seq_ref = seq.clone();
+            spawn(async move {
+                if seq_ref.get() == g && kb_settled.get_untracked() != show {
+                    kb_settled.set(show);
+                }
+            });
+        });
+    }
+    slash_suggestion_bar(
+        state,
+        move || {
+            let visible = st_sugg_draft.panel_mode.get() == PanelMode::Terminal
+                && (st_sugg_draft.active_tab.get() == MobileTab::Agent
+                    || window().width.0 >= 700.0);
+            if !visible {
+                return String::new();
+            }
+            let draft = st_sugg_draft.terminal_line_draft.get();
+            let trimmed = draft.trim_start();
+            if trimmed.starts_with('/') {
+                draft
+            } else if trimmed.is_empty() && kb_settled.get() {
+                // While an IME is still composing `/com`, the terminal has
+                // not received the text yet: show all CLI commands so
+                // `/compact` is still one tap away.
+                "/".to_owned()
+            } else {
+                String::new()
+            }
+        },
+        move |spec| st_sugg_pick.apply_terminal_suggestion(spec.command, spec.accepts_arg),
+    )
+}
+
+/// Terminal viewport bottom inset: clears the floating KeyStrip dock (plus
+/// the overlay's `10pt` bottom margin), the bottom safe area on phones, and
+/// the debounced keyboard lift so PTY resize RPCs never fire on every IME
+/// animation frame.
+fn terminal_viewport_bottom_padding(
+    visible: bool,
+    embedded: bool,
+    dock_h: f32,
+    settled_kb: f32,
+    safe_bottom: f32,
+) -> f32 {
+    let kb = if visible { settled_kb } else { 0.0 };
+    let base_safe = if embedded { 0.0 } else { safe_bottom.max(0.0) };
+    (dock_h + 10.0 + base_safe + kb).max(0.0)
+}
+
 /// Small non-blocking pill shown while a live terminal silently reconnects.
 /// Terminal mode: a real `nsh-base` terminal bound to the live attach stream,
-/// with a read-only legacy transcript fallback for non-live sessions.
-pub fn terminal_view(state: &AppState, embedded: bool) -> View {
+/// with a read-only legacy transcript fallback for non-live sessions. The
+/// `island` background always fills the full panel so the floating top bar and
+/// KeyStrip glass sit on one continuous surface; only the inner PTY grid clears
+/// the KeyStrip and settled keyboard height.
+pub fn terminal_view(state: &AppState, embedded: bool, dock_h: Signal<f32>) -> View {
     // Provide the automatic-input-aware emulator to terminals built here.
     install_terminal_emulator(state);
     let st_fs = state.clone();
@@ -391,7 +475,7 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
     let overlay = dynamic(move || -> Option<View> {
         let agent = st_overlay.active_agent.get()?;
         if !agent.is_live {
-            return Some(legacy_transcript(&st_overlay, &agent));
+            return Some(legacy_transcript(&st_overlay, &agent, embedded));
         }
         match st_overlay.terminal_status.get() {
             TerminalStatus::Attached | TerminalStatus::Reconnecting => None,
@@ -422,67 +506,9 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
         }
     });
 
-    // Inline slash-command suggestions overlay above the key strip; the
-    // terminal grid stays full-height (top bar floats over the island bg).
-    let st_sugg_draft = state.clone();
-    let st_sugg_pick = state.clone();
-    let kb_settled = signal(false);
-    {
-        let st_kb = state.clone();
-        let seq = Rc::new(Cell::new(0u64));
-        effect(move || {
-            let active = st_kb.panel_mode.get() == PanelMode::Terminal
-                && (st_kb.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0);
-            // Subscribe to the debounced keyboard lift rather than raw
-            // `keyboard_height()` so IME animation frames never churn timers.
-            let show = active && st_kb.settled_keyboard_lift.get() > 0.5;
-            let g = seq.get().wrapping_add(1);
-            seq.set(g);
-            let seq_ref = seq.clone();
-            spawn(async move {
-                if seq_ref.get() == g && kb_settled.get_untracked() != show {
-                    kb_settled.set(show);
-                }
-            });
-        });
-    }
-    let suggestions = view()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom(px(8.0))
-        .px(px(10.0))
-        .z_index(5)
-        .pointer_events(PointerEvents::BoxNone)
-        .child(slash_suggestion_bar(
-            state,
-            move || {
-                let visible = st_sugg_draft.panel_mode.get() == PanelMode::Terminal
-                    && (st_sugg_draft.active_tab.get() == MobileTab::Agent
-                        || window().width.0 >= 700.0);
-                if !visible {
-                    return String::new();
-                }
-                let draft = st_sugg_draft.terminal_line_draft.get();
-                let trimmed = draft.trim_start();
-                if trimmed.starts_with('/') {
-                    draft
-                } else if trimmed.is_empty() && kb_settled.get() {
-                    // While an IME is still composing `/com`, the terminal has
-                    // not received the text yet: show all CLI commands so
-                    // `/compact` is still one tap away.
-                    "/".to_owned()
-                } else {
-                    String::new()
-                }
-            },
-            move |spec| {
-                st_sugg_pick.apply_terminal_suggestion(spec.command, spec.accepts_arg)
-            },
-        ));
-
     let st_bg = state.clone();
-    let top_inset = if embedded { 88.0 } else { 86.0 };
+    let st_pb_mode = state.clone();
+    let st_pb_kb = state.clone();
     let container = view()
         .flex_1()
         .min_h(px(0.0))
@@ -501,10 +527,25 @@ pub fn terminal_view(state: &AppState, embedded: bool) -> View {
                 .min_w(px(0.0))
                 .flex_col()
                 .px(px(if embedded { 4.0 } else { 6.0 }))
-                .pt(px(top_inset))
+                .pt(move || {
+                    px(if embedded {
+                        88.0
+                    } else {
+                        safe_area().top.0 + 86.0
+                    })
+                })
+                .pb(move || {
+                    let visible = st_pb_mode.panel_mode.get() == PanelMode::Terminal;
+                    px(terminal_viewport_bottom_padding(
+                        visible,
+                        embedded,
+                        dock_h.get(),
+                        st_pb_kb.settled_keyboard_lift.get(),
+                        safe_area().bottom.0,
+                    ))
+                })
                 .child(term_el),
         )
-        .child(suggestions)
         .child(overlay);
 
     container
@@ -610,4 +651,17 @@ pub fn terminal_compose_sheet(state: &AppState, progress: AnimatedValue) -> View
             .child(hint)
             .child(actions),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_viewport_padding_respects_visibility_and_dock_height() {
+        assert_eq!(terminal_viewport_bottom_padding(false, true, 46.0, 260.0, 24.0), 56.0);
+        assert_eq!(terminal_viewport_bottom_padding(true, true, 46.0, 260.0, 24.0), 316.0);
+        assert_eq!(terminal_viewport_bottom_padding(true, false, 46.0, 0.0, 24.0), 80.0);
+        assert_eq!(terminal_viewport_bottom_padding(true, false, 46.0, 276.0, 24.0), 356.0);
+    }
 }

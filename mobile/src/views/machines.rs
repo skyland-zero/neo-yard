@@ -707,8 +707,8 @@ pub fn machines(state: &AppState, compact: bool) -> View {
         .scrollbar(false)
         .child(
             view()
-                .pt(px(if compact { 68.0 } else { 76.0 }))
-                .pb(px(if compact { 16.0 } else { 92.0 }))
+                .pt(move || px(if compact { 68.0 } else { safe_area().top.0 + 76.0 }))
+                .pb(move || px(if compact { 16.0 } else { safe_area().bottom.0 + 92.0 }))
                 .px(px(if compact { 10.0 } else { 14.0 }))
                 .gap(px(12.0))
                 .child(key_banner)
@@ -728,7 +728,7 @@ pub fn machines(state: &AppState, compact: bool) -> View {
         .right_0()
         .top_0()
         .px(px(if compact { 12.0 } else { 16.0 }))
-        .pt(px(10.0))
+        .pt(move || px(if compact { 10.0 } else { safe_area().top.0 + 10.0 }))
         .pb(px(12.0))
         .flex_row()
         .items_center()
@@ -821,5 +821,27 @@ pub fn machines(state: &AppState, compact: bool) -> View {
             )
         });
 
-    view().flex_1().relative().child(body).child(header)
+    let top_scrim = if compact {
+        None
+    } else {
+        let st_ts = state.clone();
+        Some(
+            crate::ui::edge_scrim(
+                state,
+                crate::ui::EdgeSide::Top,
+                false,
+                true,
+                || safe_area().top.0 + 48.0,
+                move || st_ts.active_tab.get() == crate::models::MobileTab::Machines,
+            )
+            .z_index(19),
+        )
+    };
+
+    view()
+        .flex_1()
+        .relative()
+        .child(body)
+        .children(top_scrim)
+        .child(header)
 }

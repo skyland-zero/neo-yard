@@ -208,6 +208,10 @@ pub struct AppState {
     pub new_session_host_id: Signal<String>,
     pub new_session_cwd: Signal<String>,
     pub new_session_project: Signal<Option<yard_core::tab_sync::TabProjectMeta>>,
+    /// Live measured height of the floating Chat bottom dock (excluding outer
+    /// `pb(10.0)` and keyboard lift), used to keep transcript rows and the
+    /// empty-state card clear of the glass composer.
+    pub agent_dock_h: Signal<f32>,
     /// Debounced keyboard lift height used by terminal PTY resize and the
     /// terminal compose sheet so IME animation frames never churn resize RPCs.
     pub settled_keyboard_lift: Signal<f32>,
@@ -1893,6 +1897,7 @@ impl AppState {
             new_session_host_id: signal(String::new()),
             new_session_cwd: signal(String::new()),
             new_session_project: signal(None),
+            agent_dock_h: signal(88.0),
             settled_keyboard_lift: signal(0.0),
             chat_scroll_to_end_seq: signal(0),
             new_session_dir_picker_open: signal(false),

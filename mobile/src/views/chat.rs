@@ -2077,7 +2077,29 @@ fn chat_block(
     }
 }
 
-pub fn chat_view(state: &AppState) -> AnyElement {
+/// Bottom padding reserved by the Chat list for the floating bottom dock
+/// (`agent_dock_h` excludes the dock overlay's `pb(10.0)`), leaving ~20pt of
+/// breathing room above the glass composer. The pane itself already clears the
+/// software keyboard via `pb(kb_lift)`.
+fn chat_list_bottom_padding(dock_h: f32, safe_bottom_extra: f32) -> f32 {
+    (dock_h + 30.0).max(108.0) + safe_bottom_extra.max(0.0)
+}
+
+/// Bottom padding for the centered empty-chat card so it stays balanced above
+/// the floating dock (and home/nav indicator while the keyboard is closed).
+fn chat_empty_bottom_padding(dock_h: f32, safe_bottom_extra: f32) -> f32 {
+    (dock_h + 34.0).max(116.0) + safe_bottom_extra.max(0.0)
+}
+
+/// Whether the chat list should explicitly jump to the end when the floating
+/// dock grows (`ApprovalBar`, status capsule, multiline composer, queue row).
+/// Only fires while the user was already anchored near the end so reading
+/// earlier history is never interrupted.
+fn should_follow_dock_growth(old_h: f32, new_h: f32, near_end: bool) -> bool {
+    near_end && new_h > old_h + 1.0
+}
+
+pub fn chat_view(state: &AppState, tablet: bool) -> AnyElement {
     // One stable, virtualized list for the whole app lifetime. It only reacts
     // to the active session's chat items (not terminal text/status changes),
     // so polling never rebuilds or replays the whole transcript.
@@ -2109,7 +2131,27 @@ pub fn chat_view(state: &AppState) -> AnyElement {
 
     let st_list = state.clone();
     let st_gap = state.clone();
+    let st_dock_pb = state.clone();
     let list_ref = element_ref();
+    let near_end = std::rc::Rc::new(std::cell::Cell::new(true));
+    let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
+    let scroll_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let drag_start = dragging.clone();
+    let drag_end = dragging.clone();
+    let drag_momentum_end = dragging.clone();
+    let drag_scroll = dragging.clone();
+    let near_end_scroll = near_end.clone();
+    let near_end_switch = near_end.clone();
+    let near_end_send = near_end.clone();
+    let near_end_dock = near_end.clone();
+    let scroll_seq_drag = scroll_seq.clone();
+    let scroll_seq_switch = scroll_seq.clone();
+    let user_scrolled = std::rc::Rc::new(std::cell::Cell::new(false));
+    let user_scrolled_drag = user_scrolled.clone();
+    let user_scrolled_scroll = user_scrolled.clone();
+    let user_scrolled_switch = user_scrolled.clone();
+    let user_scrolled_send = user_scrolled.clone();
+    let user_scrolled_dock = user_scrolled.clone();
     let rows = nsh_core::element::list(
         move || chat_rows.with(|(_, _, _, _, rows)| rows.len()),
         move |at: Position| {
@@ -2173,24 +2215,30 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     .initial_scroll_at_end()
     // Follow content growth and viewport shrink immediately (no animated
     // catch-up, which made streaming output visibly slide back to earlier
-    // rows). The dock sits below the list in normal flex flow, so status
-    // capsules, approval bars and the keyboard shrink this list's viewport and
-    // `follow_end` keeps the newest row above the dock. Rows still scroll
-    // underneath the floating top bar and quick tab strip.
+    // rows). The list extends underneath the floating top bar, quick tab strip
+    // and bottom glass dock so Liquid Glass always samples live transcript
+    // rows. Keep `content_inset` at zero and reserve top/bottom chrome room
+    // with `content_padding_*`: NSH v0.12.0's Android `ScrollBox.scrollToPx`
+    // clamps `maxY` without `scroller.getPaddingTop()`, which left
+    // `scroll_to_end()` short by `insetTop` (86pt) on initial open.
     .follow_end(px(96.0))
     .scrollbar(false)
     .flex_1()
-    .content_inset(EdgeInsets {
-        // Top bar (38pt) + gap (6pt) + quick tab strip (30pt) + breathing room.
-        top: px(if window().width.0 >= 700.0 { 88.0 } else { 86.0 }),
-        right: px(0.0),
-        bottom: px(0.0),
-        left: px(0.0),
+    .content_padding_top(move || {
+        px(if tablet {
+            88.0
+        } else {
+            safe_area().top.0 + 86.0
+        })
     })
-    .content_padding_top(px(0.0))
-    // The dock is a sibling below the list now; only a small breathing gap is
-    // needed between the last row and the dock's own top edge.
-    .content_padding_bottom(px(12.0))
+    .content_padding_bottom(move || {
+        let extra = if !tablet && keyboard_height().0 <= safe_area().bottom.0 + 0.5 {
+            safe_area().bottom.0
+        } else {
+            0.0
+        };
+        px(chat_list_bottom_padding(st_dock_pb.agent_dock_h.get(), extra))
+    })
     .content_padding_x(px(0.0))
     .row_gap(move || {
         let st = st_gap.clone();
@@ -2201,34 +2249,82 @@ pub fn chat_view(state: &AppState) -> AnyElement {
         })
     })
     .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+    .on_scroll_drag_start(move |_: &Point<Points>| {
+        drag_start.set(true);
+        user_scrolled_drag.set(true);
+        // Immediately cancel any pending session-entry scroll settles so we
+        // never fight the user's finger.
+        scroll_seq_drag.set(scroll_seq_drag.get().wrapping_add(1));
+    })
+    .on_scroll(move |e: &ScrollEvent| {
+        // Only user drags decide whether we are still pinned to the end, so
+        // dock-height padding updates never trick the tracker into detaching.
+        if drag_scroll.get() {
+            let at_end = e.offset.y + e.size.height >= e.content_size.height - px(96.0);
+            near_end_scroll.set(at_end);
+            if at_end {
+                user_scrolled_scroll.set(false);
+            }
+        }
+    })
+    .on_momentum_end(move |_: &Point<Points>| {
+        drag_momentum_end.set(false);
+    })
+    .on_scroll_end(move |_: &Point<Points>| {
+        drag_end.set(false);
+    })
     .element_ref(&list_ref);
 
     // Jump to the newest message when switching sessions or when the active
-    // session's transcript first loads. The second pass catches rows whose
-    // measured height lands after the first layout commit.
+    // session's transcript first loads. Long Markdown transcripts often finish
+    // measuring their real row heights past the first layout commit (after
+    // `scroll_to_end` read estimated heights), so schedule cancellable settle
+    // passes that stop the instant the user drags or switches sessions.
     {
         let last_scroll = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
-        let scroll_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
         effect(move || {
             let (id, len) = chat_rows.with(|(id, _, _, _, rows)| (id.clone(), rows.len()));
             let mut last = last_scroll.borrow_mut();
             let switched = last.0 != id;
             let populated = last.1 == 0 && len > 0;
+            let grew = len > last.1 && !switched && !populated;
             *last = (id.clone(), len);
             drop(last);
+            if id.is_empty() {
+                scroll_seq_switch.set(scroll_seq_switch.get().wrapping_add(1));
+                return;
+            }
             if switched || populated {
+                user_scrolled_switch.set(false);
+                near_end_switch.set(true);
                 list_ref.scroll_to_end(false);
                 if len > 0 {
-                    let g = scroll_seq.get().wrapping_add(1);
-                    scroll_seq.set(g);
-                    let seq_ref = scroll_seq.clone();
+                    let g = scroll_seq_switch.get().wrapping_add(1);
+                    scroll_seq_switch.set(g);
+                    let seq_ref = scroll_seq_switch.clone();
+                    let scrolled_ref = user_scrolled_switch.clone();
                     spawn(async move {
-                        timer(std::time::Duration::from_millis(40)).await;
-                        if seq_ref.get() == g {
+                        for delay_ms in [40u64, 120, 260] {
+                            timer(std::time::Duration::from_millis(delay_ms)).await;
+                            if seq_ref.get() != g || scrolled_ref.get() {
+                                break;
+                            }
                             list_ref.scroll_to_end(false);
                         }
                     });
                 }
+            } else if grew && !user_scrolled_switch.get() {
+                list_ref.scroll_to_end(false);
+                let g = scroll_seq_switch.get().wrapping_add(1);
+                scroll_seq_switch.set(g);
+                let seq_ref = scroll_seq_switch.clone();
+                let scrolled_ref = user_scrolled_switch.clone();
+                spawn(async move {
+                    timer(std::time::Duration::from_millis(80)).await;
+                    if seq_ref.get() == g && !scrolled_ref.get() {
+                        list_ref.scroll_to_end(false);
+                    }
+                });
             }
         });
     }
@@ -2255,16 +2351,44 @@ pub fn chat_view(state: &AppState) -> AnyElement {
             if !visible {
                 return;
             }
+            near_end_send.set(true);
+            user_scrolled_send.set(false);
             list_ref.scroll_to_end(false);
             let g = follow_seq.get().wrapping_add(1);
             follow_seq.set(g);
             let seq_ref = follow_seq.clone();
+            let scrolled_ref = user_scrolled_send.clone();
             spawn(async move {
                 timer(std::time::Duration::from_millis(80)).await;
-                if seq_ref.get() == g {
+                if seq_ref.get() == g && !scrolled_ref.get() {
                     list_ref.scroll_to_end(false);
                 }
             });
+        });
+    }
+
+    // Re-anchor to the newest row when the floating dock grows asynchronously
+    // (via `on_layout`) while the user is already following the end.
+    {
+        let st_dock = state.clone();
+        let prev_dock = std::rc::Rc::new(std::cell::Cell::new(
+            st_dock.agent_dock_h.get_untracked(),
+        ));
+        effect(move || {
+            let new_h = st_dock.agent_dock_h.get();
+            let old_h = prev_dock.replace(new_h);
+            let visible = st_dock.panel_mode.get_untracked() == PanelMode::Chat
+                && (st_dock.active_tab.get_untracked() == MobileTab::Agent
+                    || window().width.0 >= 700.0);
+            if visible
+                && should_follow_dock_growth(
+                    old_h,
+                    new_h,
+                    near_end_dock.get() || !user_scrolled_dock.get(),
+                )
+            {
+                list_ref.scroll_to_end(false);
+            }
         });
     }
 
@@ -2352,13 +2476,30 @@ pub fn chat_view(state: &AppState) -> AnyElement {
 
     let st_empty_ui = state.clone();
     let st_empty_pe = state.clone();
+    let st_empty_pb = state.clone();
     let empty_overlay = view()
         .absolute()
         .inset_0()
         .items_center()
         .justify_center()
-        .pt(px(86.0))
-        .pb(px(12.0))
+        .pt(move || {
+            px(if tablet {
+                86.0
+            } else {
+                safe_area().top.0 + 86.0
+            })
+        })
+        .pb(move || {
+            let extra = if !tablet && keyboard_height().0 <= safe_area().bottom.0 + 0.5 {
+                safe_area().bottom.0
+            } else {
+                0.0
+            };
+            px(chat_empty_bottom_padding(
+                st_empty_pb.agent_dock_h.get(),
+                extra,
+            ))
+        })
         .pointer_events(move || {
             if empty_state.get().is_some()
                 && st_empty_pe.panel_mode.get() == PanelMode::Chat
@@ -2669,5 +2810,18 @@ mod tests {
             output_preview_tail("l1\nl2\nl3\nl4\nl5\nl6\nl7\nerr!", 3),
             "…\nl6\nl7\nerr!"
         );
+    }
+
+    #[test]
+    fn dock_padding_and_follow_growth_helpers() {
+        assert_eq!(chat_list_bottom_padding(0.0, 0.0), 108.0);
+        assert_eq!(chat_list_bottom_padding(88.0, 0.0), 118.0);
+        assert_eq!(chat_list_bottom_padding(88.0, 24.0), 142.0);
+        assert_eq!(chat_empty_bottom_padding(0.0, 0.0), 116.0);
+        assert_eq!(chat_empty_bottom_padding(120.0, 24.0), 178.0);
+        assert!(should_follow_dock_growth(68.0, 108.0, true));
+        assert!(!should_follow_dock_growth(68.0, 68.5, true));
+        assert!(!should_follow_dock_growth(108.0, 68.0, true));
+        assert!(!should_follow_dock_growth(68.0, 120.0, false));
     }
 }

@@ -211,6 +211,8 @@ pub fn tablet_layout(state: &AppState, anim: Anim) -> View {
         .flex_row()
         .gap(px(12.0))
         .p(px(12.0))
+        .pt(move || px(safe_area().top.0 + 12.0))
+        .pb(move || px(safe_area().bottom.0 + 12.0))
         .child(sidebar)
         .child(island)
 }
