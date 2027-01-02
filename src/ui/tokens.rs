@@ -45,7 +45,7 @@ pub fn ui_caption_font_size(ui: f32) -> f32 {
     (ui - 2.0).max(9.0)
 }
 
-/// Project monogram badge text (`[NY]`, `[AS]`).
+/// Project monogram badge text (`NY`, `AS`).
 pub fn ui_badge_font_size(ui: f32) -> f32 {
     (ui - 3.0).max(8.0)
 }

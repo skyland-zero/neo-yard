@@ -1,4 +1,4 @@
-//! OpenCode-style compact project monogram badges (`[NY]`, `[DT]`, `[DO]`).
+//! OpenCode-style compact project monogram badges (`NY`, `DT`, `DO`).
 
 use nsh_core::prelude::*;
 

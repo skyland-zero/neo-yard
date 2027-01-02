@@ -10,12 +10,18 @@ use crate::theme::{radius, rgba_u8, with_alpha};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::{GlassOpts, glass_surface, overlay_open, press_fx};
 
-const ITEMS: [(MobileTab, IconName, &str); 4] = [
-    (MobileTab::Inbox, IconName::Inbox, "收件箱"),
-    (MobileTab::Agent, IconName::Terminal, "终端"),
-    (MobileTab::Code, IconName::Code, "代码"),
-    (MobileTab::Machines, IconName::Server, "主机"),
+const ITEMS: [(MainTab, IconName, &str); 3] = [
+    (MainTab::Inbox, IconName::Inbox, "收件箱"),
+    (MainTab::Code, IconName::Code, "代码"),
+    (MainTab::Machines, IconName::Server, "主机"),
 ];
+
+fn is_tab_selected(state: &AppState, main: MainTab) -> bool {
+    match state.active_tab.get() {
+        MobileTab::Agent => state.last_main_tab.get() == main,
+        tab => tab == main.to_mobile(),
+    }
+}
 
 pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
     let track_w = anim.tabbar_track_w;
@@ -38,7 +44,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
         .h(px(52.0))
         .rounded_full()
         .pointer_events(PointerEvents::None)
-        .w(move || px(((track_w.get() - 8.0) / 4.0).max(60.0)))
+        .w(move || px(crate::anim::tabbar_pill_width(track_w.get())))
         .bind_translate_x(&anim.tabbar_pill_x)
         .style_with(move |s| {
             let p = st_lens.palette.get();
@@ -54,7 +60,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
         });
 
     let mut item_views: Vec<View> = Vec::with_capacity(ITEMS.len());
-    for (tab, icon_name, label) in ITEMS {
+    for (main, icon_name, label) in ITEMS {
         let st_press = state.clone();
         let st_text = state.clone();
         let st_label = state.clone();
@@ -71,11 +77,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
             .h(px(52.0))
             .rounded_full()
             .on_press(move || {
-                if let Some(main) = MainTab::from_mobile(tab) {
-                    st_press.switch_main_tab(main);
-                } else {
-                    st_press.active_tab.set(tab);
-                }
+                st_press.switch_main_tab(main);
             })
             .child(
                 view()
@@ -84,7 +86,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
                     .justify_center()
                     .child(icon(icon_name, 19.0, move || {
                         let p = st_text.palette.get();
-                        if st_text.active_tab.get() == tab {
+                        if is_tab_selected(&st_text, main) {
                             p.primary
                         } else {
                             p.fg_secondary
@@ -92,7 +94,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
                     }))
                     .child(when(
                         move || {
-                            tab == MobileTab::Inbox
+                            main == MainTab::Inbox
                                 && st_badge.active_tab.get() != MobileTab::Agent
                                 && st_badge.counts.get().blocked > 0
                         },
@@ -115,7 +117,7 @@ pub fn floating_tab_bar(state: &AppState, anim: Anim) -> View {
                     .text_size(px(10.5))
                     .text_color(move || {
                         let p = st_label.palette.get();
-                        if st_label.active_tab.get() == tab {
+                        if is_tab_selected(&st_label, main) {
                             p.primary
                         } else {
                             p.fg_secondary

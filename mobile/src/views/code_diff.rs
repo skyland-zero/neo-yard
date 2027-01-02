@@ -276,22 +276,38 @@ pub fn code_diff(state: &AppState, anim: Anim) -> View {
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
-                            view()
-                                .flex_shrink_0()
-                                .child(project_badge(
-                                    "NY",
-                                    st_badge.palette.get_untracked().primary,
-                                )),
+                            view().flex_shrink_0().child(dynamic({
+                                let st_b = st_badge.clone();
+                                move || {
+                                    if let Some(agent) = st_b.active_agent.get() {
+                                        let color =
+                                            crate::ui::badge_color_from_hex(&agent.badge_color);
+                                        project_badge(&agent.project_badge, color).into_element()
+                                    } else {
+                                        project_badge("NY", st_b.palette.get().primary)
+                                            .into_element()
+                                    }
+                                }
+                            })),
                         )
                         .child(
                             view()
                                 .gap(px(2.0))
                                 .min_w(px(0.0))
                                 .child(
-                                    text("代码 Diff")
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(14.0))
-                                        .text_color(move || st_title.palette.get().foreground),
+                                    text({
+                                        let st_t = st_title.clone();
+                                        move || {
+                                            st_t.active_agent
+                                                .get()
+                                                .and_then(|a| a.display_project_name())
+                                                .unwrap_or_else(|| "代码 Diff".to_owned())
+                                        }
+                                    })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(14.0))
+                                    .number_of_lines(1)
+                                    .text_color(move || st_title.palette.get().foreground),
                                 )
                                 .child(
                                     view()

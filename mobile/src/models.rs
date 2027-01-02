@@ -182,6 +182,7 @@ pub enum SessionDisplayState {
         error: Option<String>,
     },
     LoadingCache,
+    SyncingChat,
     WaitingTranscript,
     TranscriptError {
         title: String,
@@ -258,6 +259,7 @@ impl SessionDisplayState {
                 | Self::Reconnecting { .. }
                 | Self::OfflineCached { .. }
                 | Self::LoadingCache
+                | Self::SyncingChat
                 | Self::WaitingTranscript
                 | Self::TranscriptError { .. }
         )
@@ -1129,6 +1131,86 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    /// Human-readable project name for session cards and headers: prefers
+    /// synced `neo-yard.project_name`, falling back to the last meaningful
+    /// directory segment of `project_cwd` or `cwd`.
+    pub fn display_project_name(&self) -> Option<String> {
+        if let Some(name) = self
+            .project_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+        let path = self
+            .project_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.cwd.trim());
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "~" {
+            return None;
+        }
+        let seg = trimmed
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty() && *s != "~" && !s.ends_with(':'))?;
+        Some(seg.to_owned())
+    }
+
+    /// Deduplicated `(card_title, card_project_name)` for list cards so a
+    /// default `"claude · neo-yard"` title doesn't repeat `neo-yard` right
+    /// above the project metadata line, and a directory-titled shell doesn't
+    /// repeat its own name as a project subtitle.
+    pub fn card_title_and_project(&self) -> (String, Option<String>) {
+        let raw_title = self.title.trim();
+        let proj = self.display_project_name();
+        let Some(proj_name) = proj else {
+            return (raw_title.to_owned(), None);
+        };
+        if raw_title.eq_ignore_ascii_case(&proj_name) {
+            return (raw_title.to_owned(), None);
+        }
+        if let Some((prefix, suffix)) = raw_title.rsplit_once(" · ")
+            && suffix.trim().eq_ignore_ascii_case(&proj_name)
+            && !prefix.trim().is_empty()
+        {
+            return (prefix.trim().to_owned(), Some(proj_name));
+        }
+        (raw_title.to_owned(), Some(proj_name))
+    }
+
+    /// Returns `Some(summary)` only when `self.summary` adds real context
+    /// beyond generic status placeholders (which already appear in the section
+    /// header and status indicator) and does not duplicate the title/project.
+    pub fn meaningful_summary(&self) -> Option<String> {
+        let s = self.summary.trim();
+        if s.is_empty()
+            || matches!(
+                s,
+                "运行中"
+                    | "正在工作"
+                    | "已完成"
+                    | "等待确认"
+                    | "空闲"
+                    | "出错"
+                    | "Agent 正在执行任务"
+            )
+        {
+            return None;
+        }
+        if s.eq_ignore_ascii_case(self.title.trim()) {
+            return None;
+        }
+        if let Some(proj) = self.display_project_name()
+            && s.eq_ignore_ascii_case(&proj)
+        {
+            return None;
+        }
+        Some(s.to_owned())
+    }
+
     /// Copy only the lightweight metadata persisted in the cache index (no
     /// chat/terminal clone).
     pub fn metadata_clone(&self) -> Self {
@@ -1362,6 +1444,7 @@ pub fn single_line_status_text(
             }
         }
         SessionDisplayState::LoadingCache => "正在载入缓存…".to_owned(),
+        SessionDisplayState::SyncingChat => "正在同步最新消息…".to_owned(),
         SessionDisplayState::WaitingTranscript => "等待对话日志 · 自动重试中".to_owned(),
         SessionDisplayState::TranscriptError { title, .. } => title.clone(),
         _ => String::new(),
@@ -2221,5 +2304,38 @@ mod tests {
             single_line_session_status_text(&SessionDisplayState::Working, &thought_no_dur, None),
             "思考中…"
         );
+    }
+
+    #[test]
+    fn card_title_project_and_summary_deduplicate_cleanly() {
+        let mut s = initial_agents().into_iter().next().expect("agent");
+        s.project_name = Some("neo-yard".into());
+        s.title = "claude · neo-yard".into();
+        s.summary = "运行中".into();
+        assert_eq!(
+            s.card_title_and_project(),
+            ("claude".to_owned(), Some("neo-yard".to_owned()))
+        );
+        assert_eq!(s.meaningful_summary(), None);
+
+        s.title = "修复重连延迟".into();
+        s.summary = "正在执行 cargo test".into();
+        assert_eq!(
+            s.card_title_and_project(),
+            ("修复重连延迟".to_owned(), Some("neo-yard".to_owned()))
+        );
+        assert_eq!(
+            s.meaningful_summary().as_deref(),
+            Some("正在执行 cargo test")
+        );
+
+        s.project_name = None;
+        s.project_cwd = None;
+        s.cwd = "/Users/dev/api-gateway/".into();
+        s.title = "api-gateway".into();
+        s.summary = "api-gateway".into();
+        assert_eq!(s.display_project_name().as_deref(), Some("api-gateway"));
+        assert_eq!(s.card_title_and_project(), ("api-gateway".to_owned(), None));
+        assert_eq!(s.meaningful_summary(), None);
     }
 }

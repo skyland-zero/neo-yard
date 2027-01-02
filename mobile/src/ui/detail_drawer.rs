@@ -624,7 +624,9 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
     let st_scrim_press = state.clone();
 
     let w_now = detail_drawer_width();
-    let progress = anim.detail_x.interpolate(&[0.0, w_now], &[0.0, 1.0]);
+    // `detail_x` runs `0.0` (fully open) -> `w_now` (fully closed), matching
+    // native `pan_values` `+translation.x` on a right-swipe dismiss gesture.
+    let progress = anim.detail_x.interpolate(&[0.0, w_now], &[1.0, 0.0]);
 
     // Pure opacity scrim (no per-frame Android backdrop blur re-recording).
     let scrim = view()
@@ -1099,7 +1101,7 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
             let p = st_panel_bg.palette.get();
             s.bg(p.island).border_l_color(p.glass_border)
         })
-        .bind_translate_x(&anim.detail_x.interpolate(&[0.0, w_now], &[w_now + 2.0, 0.0]))
+        .bind_translate_x(&anim.detail_x.interpolate(&[0.0, w_now], &[0.0, w_now + 2.0]))
         .child(inner);
 
     view()
@@ -1127,7 +1129,7 @@ pub fn detail_drawer(state: &AppState, anim: Anim) -> View {
         })
         .on_pan_end(move |e: &PanEvent| {
             let width = detail_drawer_width();
-            let x = e.value_x.unwrap_or(width - e.translation.x.0);
+            let x = e.value_x.unwrap_or(e.translation.x.0);
             let open = detail_should_settle_open(true, x, width, e.velocity_x, e.cancelled);
             settle_detail_drawer(&st_root_end, anim, open, x, width, e.velocity_x);
         })

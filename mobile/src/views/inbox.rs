@@ -3,6 +3,7 @@
 
 use nsh_core::prelude::*;
 
+use crate::anim::Anim;
 use crate::models::{
     AgentSession, AgentStatus, InboxFilter, MobileTab, SESSION_PAGE_SIZE, SessionDisplayState,
     now_epoch_ms, sort_agent_sessions, split_sessions_active_archived,
@@ -10,12 +11,10 @@ use crate::models::{
 use crate::state::AppState;
 use crate::theme::{FONT_MONO, rgba_u8, status_color, with_alpha};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::status_indicator::{
-    display_indicator, status_indicator, working_card_glow, working_dots,
-};
+use crate::ui::status_indicator::{display_indicator, status_indicator, working_card_glow};
 use crate::ui::{
-    CardRim, GlassOpts, PillTone, action_pill, action_pill_icon, content_card, glass_surface,
-    overlay_open, press_fx, project_badge,
+    CardRim, GlassOpts, PillTone, action_pill, action_pill_icon, content_card, glass_button,
+    glass_surface, overlay_open, press_fx, project_badge,
 };
 
 fn inbox_visible(state: &AppState, compact: bool) -> impl Fn() -> bool + 'static {
@@ -29,10 +28,9 @@ fn inbox_visible(state: &AppState, compact: bool) -> impl Fn() -> bool + 'static
 
 fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let id = a.id.clone();
-    let title = a.title.clone();
-    let summary = a.summary.clone();
-    let machine_name = a.machine_name.clone();
-    let machine_label = machine_name.clone();
+    let (title, project_name) = a.card_title_and_project();
+    let summary = a.meaningful_summary();
+    let machine_name = a.machine_name.trim().to_owned();
     let updated_at = a.updated_at.clone();
     let stale = a.stale;
     let display = state.machines.with(|machines| {
@@ -46,28 +44,10 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
             | SessionDisplayState::TranscriptError { .. }
     );
     let trailing_label = match &display {
-        SessionDisplayState::Reconnecting { .. } => {
-            if compact {
-                format!("{machine_name} · 重连中")
-            } else {
-                "重连中".to_owned()
-            }
-        }
-        SessionDisplayState::OfflineCached { .. } => {
-            if compact {
-                format!("{machine_name} · 离线缓存")
-            } else {
-                "离线缓存".to_owned()
-            }
-        }
+        SessionDisplayState::Reconnecting { .. } => "重连中".to_owned(),
+        SessionDisplayState::OfflineCached { .. } => "离线缓存".to_owned(),
         _ => {
-            if compact {
-                if stale {
-                    format!("{machine_name} · 缓存")
-                } else {
-                    machine_name.clone()
-                }
-            } else if stale {
+            if stale {
                 format!("缓存 · {updated_at}")
             } else {
                 updated_at.clone()
@@ -88,8 +68,9 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
     let st_summary = state.clone();
     let st_time = state.clone();
     let st_pin = state.clone();
-    let st_machine_pill = state.clone();
-    let st_machine_text = state.clone();
+    let st_proj = state.clone();
+    let st_sep = state.clone();
+    let st_machine = state.clone();
 
     let rim = if is_offline {
         CardRim::Blocked
@@ -103,7 +84,7 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
         CardRim::Default
     };
 
-    // Assemble header row separately so the pin/machine elements sit inline.
+    // Row 1: status indicator + project monogram + full-width title + pin + time/link state.
     let mut header_children: Vec<AnyElement> = Vec::new();
     header_children.push(display_indicator(
         state,
@@ -116,6 +97,7 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
         text(title)
             .font_weight(FontWeight::SEMIBOLD)
             .flex_1()
+            .min_w(px(0.0))
             .text_size(px(if compact { 13.0 } else { 14.0 }))
             .number_of_lines(1)
             .text_color(move || st_title.palette.get().foreground)
@@ -126,76 +108,84 @@ fn agent_card(state: &AppState, a: &AgentSession, compact: bool) -> View {
             icon(IconName::Pin, 12.0, move || st_pin.palette.get().fg_muted).into_element(),
         );
     }
-    if !compact {
-        header_children.push(
-            view()
-                .px(px(8.0))
-                .items_center()
-                .justify_center()
-                .h(px(20.0))
-                .rounded_full()
-                .border_1()
-                .style_with(move |s| {
-                    let p = st_machine_pill.palette.get();
-                    let bg = if p.dark {
-                        rgba_u8(255, 255, 255, 0.08)
-                    } else {
-                        rgba_u8(15, 23, 42, 0.06)
-                    };
-                    s.bg(bg).border_color(p.glass_border)
-                })
-                .child(
-                    text(machine_label.clone())
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .text_color(move || st_machine_text.palette.get().fg_secondary),
-                )
+    header_children.push(
+        text(trailing_label)
+            .font_family(FONT_MONO)
+            .flex_shrink_0()
+            .text_size(px(11.0))
+            .text_color(move || st_time.palette.get().fg_dim)
+            .into_element(),
+    );
+
+    // Row 2: project name · host name (consistent on phone and tablet, never crowds the title).
+    let mut meta_children: Vec<AnyElement> = Vec::new();
+    if let Some(proj) = project_name {
+        meta_children.push(
+            text(proj)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(11.5))
+                .number_of_lines(1)
+                .flex_shrink_1()
+                .min_w(px(0.0))
+                .text_color(move || st_proj.palette.get().fg_secondary)
+                .into_element(),
+        );
+    }
+    if !meta_children.is_empty() && !machine_name.is_empty() {
+        meta_children.push(
+            text("·")
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(move || st_sep.palette.get().fg_dim)
+                .into_element(),
+        );
+    }
+    if !machine_name.is_empty() {
+        meta_children.push(
+            text(machine_name)
+                .font_family(FONT_MONO)
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .number_of_lines(1)
+                .text_color(move || st_machine.palette.get().fg_dim)
                 .into_element(),
         );
     }
 
-    let card_body = view()
-        .gap(if compact { px(6.0) } else { px(8.0) })
+    let mut card_body = view()
+        .gap(if compact { px(5.0) } else { px(6.0) })
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .children(header_children),
-        )
-        .child(
+        );
+    if !meta_children.is_empty() {
+        card_body = card_body.child(
             view()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(summary)
-                        .flex_1()
-                        .text_size(px(12.5))
-                        .number_of_lines(1)
-                        .text_color(move || {
-                            let p = st_summary.palette.get();
-                            match status {
-                                AgentStatus::Blocked => p.blocked,
-                                AgentStatus::Done => p.done,
-                                AgentStatus::Error => p.error,
-                                _ => p.fg_muted,
-                            }
-                        }),
-                )
-                .when(is_working, |v| {
-                    let st_dots = state.clone();
-                    v.child(working_dots(&st_dots, 3.0, inbox_visible(state, compact)))
-                })
-                .child(
-                    text(trailing_label)
-                    .font_family(FONT_MONO)
-                    .flex_shrink_0()
-                    .text_size(px(11.0))
-                    .text_color(move || st_time.palette.get().fg_dim),
-                ),
+                .gap(px(6.0))
+                .children(meta_children),
         );
+    }
+    if let Some(summary_text) = summary {
+        card_body = card_body.child(
+            text(summary_text)
+                .text_size(px(12.0))
+                .number_of_lines(1)
+                .text_color(move || {
+                    let p = st_summary.palette.get();
+                    match status {
+                        AgentStatus::Blocked => p.blocked,
+                        AgentStatus::Done => p.done,
+                        AgentStatus::Error => p.error,
+                        _ => p.fg_muted,
+                    }
+                }),
+        );
+    }
 
     let id_press = id.clone();
     let id_long = id.clone();
@@ -290,7 +280,161 @@ fn sorted(list: Vec<AgentSession>) -> Vec<AgentSession> {
     sort_agent_sessions(list)
 }
 
-pub fn inbox(state: &AppState, compact: bool) -> View {
+fn archived_page(state: &AppState, anim: Anim, compact: bool) -> View {
+    let st_pe = state.clone();
+    let st_bg = state.clone();
+    let st_back = state.clone();
+    let st_back_ico = state.clone();
+    let st_title = state.clone();
+    let st_sub = state.clone();
+    let st_sub_fg = state.clone();
+
+    let list_view = dynamic({
+        let st = state.clone();
+        move || {
+            if !st.inbox_more_open.get() {
+                return view();
+            }
+            let tab = st.active_tab.get();
+            let visible = if compact {
+                !matches!(tab, MobileTab::Code | MobileTab::Machines)
+            } else {
+                tab == MobileTab::Inbox
+            };
+            if !visible {
+                return view();
+            }
+            let list: Vec<AgentSession> = st
+                .agents
+                .with(|all| all.iter().map(AgentSession::metadata_clone).collect());
+            let (_, archived) = split_sessions_active_archived(list, now_epoch_ms());
+            if archived.is_empty() {
+                let st_empty_t = st.clone();
+                let st_empty_d = st.clone();
+                return content_card(
+                    &st,
+                    CardRim::Default,
+                    view()
+                        .gap(px(8.0))
+                        .items_center()
+                        .py(px(28.0))
+                        .px(px(18.0))
+                        .child(
+                            text("暂无归档会话")
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.0))
+                                .text_color(move || st_empty_t.palette.get().foreground),
+                        )
+                        .child(
+                            text("非当前打开 Tab 或超过 7 天无活动的会话会归档到这里。")
+                                .text_size(px(12.0))
+                                .text_center()
+                                .text_color(move || st_empty_d.palette.get().fg_muted),
+                        ),
+                );
+            }
+            let limit = st.inbox_more_limit.get().max(SESSION_PAGE_SIZE);
+            let visible_items: Vec<AgentSession> = archived.iter().take(limit).cloned().collect();
+            let mut children: Vec<AnyElement> = visible_items
+                .iter()
+                .map(|a| agent_card(&st, a, compact).into_element())
+                .collect();
+            if archived.len() > visible_items.len() {
+                let remaining = archived.len() - visible_items.len();
+                let st_more = st.clone();
+                children.push(
+                    view()
+                        .items_center()
+                        .pt(px(6.0))
+                        .child(action_pill(
+                            &st,
+                            format!("加载更多 · 还有 {remaining} 个"),
+                            PillTone::Neutral,
+                            false,
+                            false,
+                            move || st_more.show_more_archived(),
+                        ))
+                        .into_element(),
+                );
+            }
+            view().gap(px(10.0)).children(children)
+        }
+    });
+
+    let header = view()
+        .pt(px(if compact { 10.0 } else { 8.0 }))
+        .px(px(if compact { 12.0 } else { 14.0 }))
+        .pb(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .flex_shrink_0()
+        .child(glass_button(
+            state,
+            "返回收件箱",
+            38.0,
+            move || st_back.close_archived_page(),
+            icon(IconName::ChevronLeft, 20.0, move || {
+                st_back_ico.palette.get().foreground
+            }),
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.0))
+                .child(
+                    text("归档会话")
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(if compact { 18.0 } else { 20.0 }))
+                        .text_color(move || st_title.palette.get().foreground),
+                )
+                .child(
+                    text(move || {
+                        let count = st_sub.counts.get().archived;
+                        format!("共 {count} 个 · 非当前打开 Tab 或超过 7 天无活动")
+                    })
+                    .text_size(px(11.5))
+                    .number_of_lines(1)
+                    .text_color(move || st_sub_fg.palette.get().fg_muted),
+                ),
+        );
+
+    let body = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .scrollbar(false)
+        .child(
+            view()
+                .pt(px(4.0))
+                .pb(px(24.0))
+                .px(px(if compact { 12.0 } else { 14.0 }))
+                .child(list_view),
+        );
+
+    view()
+        .absolute()
+        .inset_0()
+        .z_index(24)
+        .flex_col()
+        .bind_opacity(&anim.archive_page)
+        .bind_translate_x(&anim.archive_page.interpolate(&[0.0, 1.0], &[44.0, 0.0]))
+        .pointer_events(move || {
+            if st_pe.inbox_more_open.get() {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .style_with(move |s| {
+            let p = st_bg.palette.get();
+            s.bg(if compact { p.solid_card } else { p.ground })
+        })
+        .child(header)
+        .child(body)
+}
+
+pub fn inbox(state: &AppState, anim: Anim, compact: bool) -> View {
     let items = dynamic({
         let st = state.clone();
         move || {
@@ -309,29 +453,29 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
             // for every session on each agents update is very expensive.
             let list: Vec<AgentSession> =
                 st.agents.with(|all| all.iter().map(AgentSession::metadata_clone).collect());
-            let filtered: Vec<AgentSession> = match f {
-                InboxFilter::Blocked => list
+
+            // Split active vs archived BEFORE applying status filters so the
+            // Inbox main list only shows active sessions, and archived sessions
+            // live in their own dedicated subpage.
+            let now_ms = now_epoch_ms();
+            let (active_all, archived_all) = split_sessions_active_archived(list, now_ms);
+            let active: Vec<AgentSession> = match f {
+                InboxFilter::Blocked => active_all
                     .into_iter()
                     .filter(|a| {
                         matches!(a.status, AgentStatus::Blocked | AgentStatus::Error)
                     })
                     .collect(),
-                InboxFilter::Done => list
-                    .into_iter()
-                    .filter(|a| a.status == AgentStatus::Done)
-                    .collect(),
-                InboxFilter::Working => list
+                InboxFilter::Working => active_all
                     .into_iter()
                     .filter(|a| a.status == AgentStatus::Working)
                     .collect(),
-                InboxFilter::All => list,
+                InboxFilter::Done => active_all
+                    .into_iter()
+                    .filter(|a| a.status == AgentStatus::Done)
+                    .collect(),
+                InboxFilter::All => active_all,
             };
-
-            // Newest activity first; sessions inactive for >7 days go to the
-            // collapsed "更多" archive. Both lists paginate to avoid rendering
-            // hundreds of terminals at once.
-            let now_ms = now_epoch_ms();
-            let (active, archived) = split_sessions_active_archived(filtered, now_ms);
             let visible_limit = st.inbox_visible_limit.get().max(SESSION_PAGE_SIZE);
             let visible: Vec<AgentSession> = active.iter().take(visible_limit).cloned().collect();
 
@@ -344,17 +488,17 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                     .cloned()
                     .collect(),
             );
-            let done = sorted(
-                visible
-                    .iter()
-                    .filter(|a| a.status == AgentStatus::Done)
-                    .cloned()
-                    .collect(),
-            );
             let working = sorted(
                 visible
                     .iter()
                     .filter(|a| a.status == AgentStatus::Working)
+                    .cloned()
+                    .collect(),
+            );
+            let done = sorted(
+                visible
+                    .iter()
+                    .filter(|a| a.status == AgentStatus::Done)
                     .cloned()
                     .collect(),
             );
@@ -370,16 +514,9 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
             for group in [
                 section_group(
                     &st,
-                    "需要处理",
+                    "待处理",
                     status_color(&p, AgentStatus::Blocked),
                     &blocked,
-                    compact,
-                ),
-                section_group(
-                    &st,
-                    "已完成",
-                    status_color(&p, AgentStatus::Done),
-                    &done,
                     compact,
                 ),
                 section_group(
@@ -387,6 +524,13 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                     "工作中",
                     status_color(&p, AgentStatus::Working),
                     &working,
+                    compact,
+                ),
+                section_group(
+                    &st,
+                    "已处理",
+                    status_color(&p, AgentStatus::Done),
+                    &done,
                     compact,
                 ),
                 section_group(
@@ -421,14 +565,14 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                 );
             }
 
-            if !archived.is_empty() {
-                let open = st.inbox_more_open.get();
-                let st_toggle = st.clone();
+            let show_archive_entry = f == InboxFilter::All && !archived_all.is_empty();
+            let archive_entry_el = if show_archive_entry {
+                let st_open = st.clone();
                 let st_fg = st.clone();
                 let st_muted = st.clone();
-                let st_link = st.clone();
-                let archived_count = archived.len();
-                let more_header = content_card(
+                let st_chev = st.clone();
+                let archived_count = archived_all.len();
+                let entry_card = content_card(
                     &st,
                     CardRim::Default,
                     view()
@@ -444,7 +588,7 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(
-                                    text(format!("归档 · {archived_count}"))
+                                    text(format!("归档会话 · {archived_count}"))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_size(px(14.0))
                                         .text_color(move || st_fg.palette.get().foreground),
@@ -455,52 +599,21 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                                         .text_color(move || st_muted.palette.get().fg_muted),
                                 ),
                         )
-                        .child(
-                            text(if open { "收起" } else { "展开" })
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(12.0))
-                                .text_color(move || st_link.palette.get().primary),
-                        ),
+                        .child(icon(IconName::ChevronRight, 16.0, move || {
+                            st_chev.palette.get().fg_muted
+                        })),
                 )
                 .role(AccessibilityRole::Button)
-                .label("归档会话")
-                .on_press(move || st_toggle.toggle_inbox_more());
-                children.push(press_fx(more_header, &st, 0.985, 0.94).into_element());
-
-                if open {
-                    let more_limit = st.inbox_more_limit.get().max(SESSION_PAGE_SIZE);
-                    let archived_visible: Vec<AgentSession> =
-                        archived.iter().take(more_limit).cloned().collect();
-                    let cards: Vec<View> = archived_visible
-                        .iter()
-                        .map(|a| agent_card(&st, a, compact))
-                        .collect();
-                    if !cards.is_empty() {
-                        children.push(view().gap(px(10.0)).children(cards).into_element());
-                    }
-                    if archived.len() > archived_visible.len() {
-                        let remaining = archived.len() - archived_visible.len();
-                        let st_more = st.clone();
-                        children.push(
-                            view()
-                                .items_center()
-                                .child(action_pill(
-                                    &st,
-                                    format!("加载更多 · 还有 {remaining} 个"),
-                                    PillTone::Neutral,
-                                    false,
-                                    false,
-                                    move || st_more.show_more_archived(),
-                                ))
-                                .into_element(),
-                        );
-                    }
-                }
-            }
+                .label("进入归档会话")
+                .on_press(move || st_open.open_archived_page());
+                Some(press_fx(entry_card, &st, 0.985, 0.94).into_element())
+            } else {
+                None
+            };
 
             if children.is_empty() {
                 let has_machines = st.machines.with(|m| !m.is_empty());
-                let has_any_agents = st.agents.with(|a| !a.is_empty());
+                let has_active_agents = st.counts.get().all > 0;
                 let st_t = st.clone();
                 let st_d = st.clone();
                 let (title, desc, cta_label, cta_action): (&str, &str, &str, Box<dyn Fn()>) =
@@ -515,7 +628,7 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                                 st_go.add_host_open.set(true);
                             }),
                         )
-                    } else if !has_any_agents {
+                    } else if !has_active_agents {
                         let st_new = st.clone();
                         (
                             "暂无活跃会话",
@@ -527,12 +640,12 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                         let st_all = st.clone();
                         (
                             "当前筛选暂无会话",
-                            "切换筛选条件或点击「全部」查看所有会话。",
+                            "切换筛选条件或点击「全部」查看所有活跃会话。",
                             "查看全部",
                             Box::new(move || st_all.set_inbox_filter(InboxFilter::All)),
                         )
                     };
-                return content_card(
+                let empty_card = content_card(
                     &st,
                     CardRim::Default,
                     view()
@@ -574,6 +687,17 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                             )
                         }),
                 );
+                if let Some(entry) = archive_entry_el {
+                    return view()
+                        .gap(px(14.0))
+                        .child(empty_card)
+                        .child(entry);
+                }
+                return empty_card;
+            }
+
+            if let Some(entry) = archive_entry_el {
+                children.push(entry);
             }
 
             view().gap(px(16.0)).children(children)
@@ -605,8 +729,8 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
     let filters: [(InboxFilter, &str); 4] = [
         (InboxFilter::All, "全部"),
         (InboxFilter::Blocked, "待处理"),
-        (InboxFilter::Done, "已完成"),
         (InboxFilter::Working, "工作中"),
+        (InboxFilter::Done, "已处理"),
     ];
     let mut filter_views: Vec<View> = Vec::with_capacity(4);
     for (fid, label) in filters {
@@ -701,7 +825,7 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                     view()
                         .gap(px(2.0))
                         .child(
-                            text(if compact { "收件箱" } else { "收件箱" })
+                            text("收件箱")
                                 .font_weight(FontWeight::BOLD)
                                 .text_size(px(if compact { 24.0 } else { 30.0 }))
                                 .letter_spacing(px(-0.4))
@@ -725,9 +849,10 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
                     let opts = GlassOpts::new(crate::theme::radius::FULL)
                         .strong()
                         .interactive()
-                                        .frosted(move || {
+                        .frosted(move || {
                             !compact
                                 && st_frost.active_tab.get() == crate::models::MobileTab::Inbox
+                                && !st_frost.inbox_more_open.get()
                                 && !overlay_open(&st_frost)
                         });
                     glass_surface(
@@ -809,6 +934,8 @@ pub fn inbox(state: &AppState, compact: bool) -> View {
     view()
         .flex_1()
         .relative()
+        .overflow_hidden()
         .child(body)
         .child(header)
+        .child(archived_page(state, anim, compact))
 }

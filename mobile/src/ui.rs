@@ -509,16 +509,17 @@ pub fn project_badge(label: &str, color: Hsla) -> View {
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .px(px(6.0))
+        .min_w(px(22.0))
+        .px(px(5.0))
         .h(px(18.0))
-        .rounded(px(6.0))
+        .rounded(px(5.0))
         .border_1()
         .bg(with_alpha(color, 0.16))
         .border_color(with_alpha(color, 0.34))
         .child(
-            text(format!("[{label}]"))
+            text(label.to_owned())
                 .font_family(FONT_MONO)
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_size(px(10.0))
                 .text_color(color)
                 .letter_spacing(px(0.2)),
@@ -886,10 +887,27 @@ pub fn bottom_sheet_sized(
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
-        .mb_keyboard()
+        // Gate keyboard subscriptions on `open.get()` so the 9 closed root
+        // sheets never re-layout or trigger keyboard animations when the user
+        // opens the IME in Chat / Terminal.
+        .mb(move || {
+            if open.get() {
+                px(crate::theme::keyboard_lift(
+                    keyboard_height().0,
+                    safe_area().bottom.0,
+                ))
+            } else {
+                px(0.0)
+            }
+        })
         .z_index(2)
         .h(move || {
-            let visible = (window().height.0 - keyboard_height().0).max(240.0);
+            let kb = if open.get() {
+                crate::theme::keyboard_lift(keyboard_height().0, safe_area().bottom.0)
+            } else {
+                0.0
+            };
+            let visible = (window().height.0 - kb).max(240.0);
             px((visible * height_frac).clamp(240.0, 740.0))
         })
         .max_h(relative(0.88))
@@ -1091,12 +1109,34 @@ pub fn glass_button(
     on_press: impl Fn() + 'static,
     content: impl IntoElement,
 ) -> View {
+    let st_frost = state.clone();
+    glass_button_gated(
+        state,
+        label,
+        size,
+        move || !overlay_open(&st_frost),
+        on_press,
+        content,
+    )
+}
+
+/// A frosted glass circle/pill button whose live material is gated by `frosted`
+/// so hidden or off-screen buttons never hold active GPU blur surfaces.
+pub fn glass_button_gated(
+    state: &AppState,
+    label: &'static str,
+    size: f32,
+    frosted: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+    content: impl IntoElement,
+) -> View {
     let glass = glass_surface(
         state,
         GlassOpts::new(radius::FULL)
             .strong()
             .interactive()
-            .tint(GlassTint::Secondary),
+            .tint(GlassTint::Secondary)
+            .frosted(frosted),
         view()
             .items_center()
             .justify_center()

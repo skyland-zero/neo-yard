@@ -444,13 +444,20 @@ pub fn approval_bar(state: &AppState, prompt: &str) -> View {
     let st_term = state.clone();
     let st_reject = state.clone();
 
+    let st_frost = state.clone();
     glass_surface(
         state,
         GlassOpts::new(radius::CARD)
             .strong()
             .tint(GlassTint::Wash)
             .rim(Tint::Blocked(0.58))
-            .glow(Tint::Blocked(0.16)),
+            .glow(Tint::Blocked(0.16))
+            .frosted(move || {
+                st_frost.panel_mode.get() == PanelMode::Chat
+                    && (st_frost.active_tab.get() == crate::models::MobileTab::Agent
+                        || is_tablet())
+                    && !overlay_open(&st_frost)
+            }),
         view()
             .gap(px(8.0))
             .child(
@@ -581,11 +588,21 @@ pub fn key_strip(state: &AppState) -> View {
         keys.push(keycap);
     }
 
+    let st_key_frost = state.clone();
     glass_surface(
         state,
         GlassOpts::new(radius::FULL)
             .strong()
-            .tint(GlassTint::Wash),
+            .tint(GlassTint::Wash)
+            .frosted(move || {
+                // Only run the GPU glass shader while Terminal mode is visible;
+                // keeping it active while hidden (`opacity = 0`) in Chat mode
+                // adds a wasted AGSL pass on every keyboard frame.
+                st_key_frost.panel_mode.get() == PanelMode::Terminal
+                    && (st_key_frost.active_tab.get() == crate::models::MobileTab::Agent
+                        || is_tablet())
+                    && !overlay_open(&st_key_frost)
+            }),
         scroll()
             .horizontal()
             .scrollbar(false)

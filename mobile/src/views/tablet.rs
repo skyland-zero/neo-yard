@@ -53,7 +53,7 @@ pub fn tablet_layout(state: &AppState, anim: Anim) -> View {
         .relative()
         .overflow_hidden()
         .min_h(px(0.0))
-        .child(side_pane(state, anim, 0, inbox(state, true)))
+        .child(side_pane(state, anim, 0, inbox(state, anim, true)))
         .child(side_pane(state, anim, 1, code_diff(state, anim)))
         .child(side_pane(state, anim, 2, machines(state)));
 

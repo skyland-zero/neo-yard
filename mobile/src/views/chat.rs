@@ -1,18 +1,18 @@
 //! Chat transcript: iMessage-blue user bubbles, collapsible thinking pills,
 //! tool call cards with diff stats and expandable output, and assistant text.
 
-use std::collections::HashSet;
-
 use nsh_core::prelude::*;
+use nsh_core::{LayoutAnimation, LayoutTransition};
 
 use crate::models::{
     AgentStatus, ChatItem, MobileTab, PanelMode, SessionDisplayMode, ToolStatus,
 };
 use crate::state::AppState;
 use crate::theme::{
-    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms, with_alpha,
+    FONT_MONO, HOVER_MS, allow_box_shadows, motion_enabled, radius, rgba_u8, scaled_ms,
+    spring_for, with_alpha,
 };
-use crate::ui::icons::{IconName, icon, icon_dyn};
+use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::{working_card_glow, working_shimmer_line};
 use crate::ui::{CardRim, box_shadow, content_card};
 
@@ -32,9 +32,110 @@ fn enter_animation(state: &AppState, en: View) -> View {
         return en;
     }
     let shown = animated_value(0.0);
-    let _ = shown.timing(1.0, scaled_ms(mode, 260.0), Easing::EaseOut);
+    let _ = shown.spring(1.0, spring_for(mode, "gentle"));
     en.bind_opacity(&shown)
-        .bind_translate_y(&shown.interpolate(&[0.0, 1.0], &[10.0, 0.0]))
+        .bind_translate_y(&shown.interpolate(&[0.0, 1.0], &[8.0, 0.0]))
+}
+
+/// Spring-driven expand/collapse reveal shared by tool groups and thought
+/// pills. Takes `initial` untracked so the enclosing list row `dynamic(...)`
+/// never subscribes to the expansion map (which would destroy and recreate the
+/// row on every toggle instead of animating it). Keeps the content mounted
+/// through its collapse spring and triggers `animate_layout` on the exact frame
+/// the body mounts or unmounts. Returns `progress` (`0.0` closed .. `1.0` open)
+/// so the header chevron rotates smoothly in lockstep.
+fn collapsible_reveal(
+    state: &AppState,
+    initial: bool,
+    is_open: impl Fn() -> bool + 'static,
+    render_body: impl Fn() -> View + 'static,
+) -> (AnimatedValue, AnyElement) {
+    let progress = animated_value(if initial { 1.0 } else { 0.0 });
+    let mounted = signal(initial);
+    {
+        let st = state.clone();
+        let p = progress.clone();
+        let m = mounted;
+        let seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let initialized = std::rc::Rc::new(std::cell::Cell::new(false));
+        effect(move || {
+            let open = is_open();
+            if !initialized.replace(true) {
+                return;
+            }
+            let mode = st.motion_mode.get_untracked();
+            let anim = motion_enabled(mode);
+            let g = seq.get().wrapping_add(1);
+            seq.set(g);
+            let seq_ref = seq.clone();
+            let p_run = p.clone();
+            let st_layout = st.clone();
+            spawn(async move {
+                if seq_ref.get() != g {
+                    return;
+                }
+                if open {
+                    let was = m.get_untracked();
+                    if !was {
+                        if anim && st_layout.runtime_available {
+                            animate_layout(LayoutAnimation {
+                                create: None,
+                                update: Some(LayoutTransition::spring(spring_for(mode, "liquid"))),
+                                delete: None,
+                            });
+                        }
+                        m.set(true);
+                    }
+                    if anim {
+                        if !was {
+                            p_run.set(0.0);
+                        }
+                        let _ = p_run.spring(1.0, spring_for(mode, "liquid"));
+                    } else {
+                        p_run.set(1.0);
+                    }
+                } else if anim {
+                    let _ = p_run.spring(0.0, spring_for(mode, "snappy"));
+                    timer(std::time::Duration::from_millis(180)).await;
+                    if seq_ref.get() == g {
+                        if st_layout.runtime_available
+                            && motion_enabled(st_layout.motion_mode.get_untracked())
+                        {
+                            animate_layout(LayoutAnimation {
+                                create: None,
+                                update: Some(LayoutTransition::spring(spring_for(
+                                    st_layout.motion_mode.get_untracked(),
+                                    "gentle",
+                                ))),
+                                delete: None,
+                            });
+                        }
+                        m.set(false);
+                    }
+                } else {
+                    p_run.set(0.0);
+                    m.set(false);
+                }
+            });
+        });
+    }
+    let progress_body = progress.clone();
+    let body_el = dynamic(move || {
+        if !mounted.get() {
+            return None;
+        }
+        Some(
+            view()
+                .w(relative(1.0))
+                .overflow_hidden()
+                .bind_opacity(&progress_body)
+                .bind_translate_y(&progress_body.interpolate(&[0.0, 1.0], &[-6.0, 0.0]))
+                .bind_scale(&progress_body.interpolate(&[0.0, 1.0], &[0.98, 1.0]))
+                .child(render_body()),
+        )
+    })
+    .into_element();
+    (progress, body_el)
 }
 
 fn wrap_enter(state: &AppState, en: View, animate: bool) -> View {
@@ -505,13 +606,11 @@ enum ChatRow {
     },
     MinimalGroup {
         key: String,
-        expanded: bool,
         items: Vec<ChatItem>,
     },
     TypedGroup {
         key: String,
         kind: ToolGroupKind,
-        expanded: bool,
         items: Vec<ChatItem>,
     },
 }
@@ -525,31 +624,30 @@ impl ChatRow {
             | Self::TypedGroup { key, .. } => key.clone(),
         }
     }
+
+    /// Underlying `ChatItem` ids represented by this row so a Running tool card
+    /// that completes and folds into a group does not replay a fresh entrance
+    /// bounce under a new group key.
+    fn member_ids(&self) -> Vec<String> {
+        match self {
+            Self::Item(item) | Self::MergedEdit { item, .. } => vec![item.id().to_owned()],
+            Self::MinimalGroup { items, .. } | Self::TypedGroup { items, .. } => {
+                items.iter().map(|i| i.id().to_owned()).collect()
+            }
+        }
+    }
 }
 
-fn flush_minimal_group(
-    pending: &mut Vec<ChatItem>,
-    out: &mut Vec<ChatRow>,
-    expanded: &HashSet<String>,
-) {
+fn flush_minimal_group(pending: &mut Vec<ChatItem>, out: &mut Vec<ChatRow>) {
     if pending.is_empty() {
         return;
     }
     let key = format!("steps:{}", pending[0].id());
     let items = std::mem::take(pending);
-    let is_expanded = expanded.contains(&key);
-    out.push(ChatRow::MinimalGroup {
-        key,
-        expanded: is_expanded,
-        items,
-    });
+    out.push(ChatRow::MinimalGroup { key, items });
 }
 
-fn flush_balanced_stage(
-    stage: &mut Vec<ChatItem>,
-    out: &mut Vec<ChatRow>,
-    expanded: &HashSet<String>,
-) {
+fn flush_balanced_stage(stage: &mut Vec<ChatItem>, out: &mut Vec<ChatRow>) {
     if stage.is_empty() {
         return;
     }
@@ -568,21 +666,15 @@ fn flush_balanced_stage(
             continue;
         }
         let key = format!("{}:{}", group_key_tag(kind), bucket[0].id());
-        let is_expanded = expanded.contains(&key);
         out.push(ChatRow::TypedGroup {
             key,
             kind,
-            expanded: is_expanded,
             items: bucket,
         });
     }
 }
 
-fn build_chat_rows(
-    items: Vec<ChatItem>,
-    mode: SessionDisplayMode,
-    expanded: &HashSet<String>,
-) -> Vec<ChatRow> {
+fn build_chat_rows(items: Vec<ChatItem>, mode: SessionDisplayMode) -> Vec<ChatRow> {
     if mode == SessionDisplayMode::Detailed {
         return items.into_iter().map(ChatRow::Item).collect();
     }
@@ -596,23 +688,23 @@ fn build_chat_rows(
                     pending.push(item)
                 }
                 ChatItem::Tool { .. } => {
-                    flush_minimal_group(&mut pending, &mut out, expanded);
+                    flush_minimal_group(&mut pending, &mut out);
                     out.push(ChatRow::Item(item));
                 }
                 ChatItem::SystemNote { text, .. } if is_error_system_note(text) => {
-                    flush_minimal_group(&mut pending, &mut out, expanded);
+                    flush_minimal_group(&mut pending, &mut out);
                     out.push(ChatRow::Item(item));
                 }
                 // Drop non-error SystemNote and RawFallback completely so no
                 // blank list slots or extra row gaps remain.
                 ChatItem::SystemNote { .. } | ChatItem::RawFallback { .. } => {}
                 _ => {
-                    flush_minimal_group(&mut pending, &mut out, expanded);
+                    flush_minimal_group(&mut pending, &mut out);
                     out.push(ChatRow::Item(item));
                 }
             }
         }
-        flush_minimal_group(&mut pending, &mut out, expanded);
+        flush_minimal_group(&mut pending, &mut out);
         return out;
     }
 
@@ -624,22 +716,22 @@ fn build_chat_rows(
             ChatItem::Tool { name, status, .. } => {
                 let kind = tool_group_kind(name);
                 if *status == ToolStatus::Error || *status == ToolStatus::Running {
-                    flush_balanced_stage(&mut pending, &mut out, expanded);
+                    flush_balanced_stage(&mut pending, &mut out);
                     out.push(ChatRow::Item(item));
                 } else if kind == ToolGroupKind::EditWrite {
-                    flush_balanced_stage(&mut pending, &mut out, expanded);
+                    flush_balanced_stage(&mut pending, &mut out);
                     push_or_merge_edit(&mut out, item);
                 } else {
                     pending.push(item);
                 }
             }
             _ => {
-                flush_balanced_stage(&mut pending, &mut out, expanded);
+                flush_balanced_stage(&mut pending, &mut out);
                 out.push(ChatRow::Item(item));
             }
         }
     }
-    flush_balanced_stage(&mut pending, &mut out, expanded);
+    flush_balanced_stage(&mut pending, &mut out);
     out
 }
 
@@ -696,8 +788,7 @@ fn compact_group_pill_row(
     state: &AppState,
     kind: Option<ToolGroupKind>,
     label: String,
-    expanded: bool,
-    single_open: bool,
+    expand_progress: Option<&AnimatedValue>,
     on_press: impl Fn() + 'static,
 ) -> View {
     let st_style = state.clone();
@@ -706,12 +797,18 @@ fn compact_group_pill_row(
     let st_chevron = state.clone();
     let st_motion = state.clone();
     let lead_icon = kind.map(group_icon).unwrap_or(IconName::More);
-    let chev = if single_open {
-        IconName::ChevronRight
-    } else if expanded {
-        IconName::ChevronDown
+    let chevron_icon = icon(IconName::ChevronRight, 11.5, move || {
+        st_chevron.palette.get().fg_dim
+    });
+    let chevron: AnyElement = if let Some(progress) = expand_progress {
+        view()
+            .items_center()
+            .justify_center()
+            .bind_rotate(&progress.interpolate(&[0.0, 1.0], &[0.0, 90.0]))
+            .child(chevron_icon)
+            .into_element()
     } else {
-        IconName::ChevronRight
+        chevron_icon.into_element()
     };
     view()
         .role(AccessibilityRole::Button)
@@ -750,9 +847,7 @@ fn compact_group_pill_row(
                 .min_w(px(0.0))
                 .text_color(move || st_text.palette.get().fg_secondary),
         )
-        .child(icon(chev, 11.5, move || {
-            st_chevron.palette.get().fg_dim
-        }))
+        .child(chevron)
 }
 
 fn compact_expanded_items(
@@ -904,20 +999,31 @@ fn compact_expanded_items(
 fn minimal_group_block(
     state: &AppState,
     key: &str,
-    expanded: bool,
     items: &[ChatItem],
     animate: bool,
 ) -> View {
     let st_press = state.clone();
+    let st_open = state.clone();
+    let st_body = state.clone();
     let key_toggle = key.to_owned();
+    let key_open = key.to_owned();
+    let items_body = items.to_vec();
     let label = format_minimal_summary(items);
-    let header = compact_group_pill_row(state, None, label, expanded, false, move || {
+    let initial_open = state.minimal_group_is_open_untracked(key);
+    let (progress, body) = collapsible_reveal(
+        state,
+        initial_open,
+        move || st_open.minimal_group_is_open(&key_open),
+        move || view().pt(px(6.0)).child(compact_expanded_items(&st_body, None, &items_body)),
+    );
+    let header = compact_group_pill_row(state, None, label, Some(&progress), move || {
         st_press.toggle_minimal_group(&key_toggle);
     });
-    let mut col = view().w(relative(1.0)).items_start().gap(px(6.0)).child(header);
-    if expanded {
-        col = col.child(compact_expanded_items(state, None, items));
-    }
+    let col = view()
+        .w(relative(1.0))
+        .items_start()
+        .child(header)
+        .child(body);
     wrap_enter(state, col, animate)
 }
 
@@ -925,7 +1031,6 @@ fn typed_group_block(
     state: &AppState,
     key: &str,
     kind: ToolGroupKind,
-    expanded: bool,
     items: &[ChatItem],
     animate: bool,
 ) -> View {
@@ -934,20 +1039,36 @@ fn typed_group_block(
     if items.len() == 1 && kind != ToolGroupKind::Thought {
         let st_open = state.clone();
         let single = items[0].clone();
-        let pill = compact_group_pill_row(state, Some(kind), label, false, true, move || {
+        let pill = compact_group_pill_row(state, Some(kind), label, None, move || {
             open_tool_detail(&st_open, &single);
         });
         return wrap_enter(state, view().w(relative(1.0)).items_start().child(pill), animate);
     }
     let st_press = state.clone();
+    let st_open = state.clone();
+    let st_body = state.clone();
     let key_toggle = key.to_owned();
-    let header = compact_group_pill_row(state, Some(kind), label, expanded, false, move || {
+    let key_open = key.to_owned();
+    let items_body = items.to_vec();
+    let initial_open = state.minimal_group_is_open_untracked(key);
+    let (progress, body) = collapsible_reveal(
+        state,
+        initial_open,
+        move || st_open.minimal_group_is_open(&key_open),
+        move || {
+            view()
+                .pt(px(5.0))
+                .child(compact_expanded_items(&st_body, Some(kind), &items_body))
+        },
+    );
+    let header = compact_group_pill_row(state, Some(kind), label, Some(&progress), move || {
         st_press.toggle_minimal_group(&key_toggle);
     });
-    let mut col = view().w(relative(1.0)).items_start().gap(px(5.0)).child(header);
-    if expanded {
-        col = col.child(compact_expanded_items(state, Some(kind), items));
-    }
+    let col = view()
+        .w(relative(1.0))
+        .items_start()
+        .child(header)
+        .child(body);
     wrap_enter(state, col, animate)
 }
 
@@ -1031,16 +1152,39 @@ fn chat_block(
                 let st = state.clone();
                 move || st.thought_is_open(&id, default_open)
             };
-            let open_char = {
-                let id = id_owned.clone();
-                let st = state.clone();
-                move || st.thought_is_open(&id, default_open)
-            };
             let open_body = {
                 let id = id_owned.clone();
                 let st = state.clone();
                 move || st.thought_is_open(&id, default_open)
             };
+
+            let thought_text_owned = thought_text.clone();
+            let st_thought_card = state.clone();
+            let st_thought_text = state.clone();
+            let initial_open = state.thought_is_open_untracked(&id_owned, default_open);
+            let (progress, thought_body) = collapsible_reveal(
+                state,
+                initial_open,
+                open_body,
+                move || {
+                    let st_card = st_thought_card.clone();
+                    let st_text = st_thought_text.clone();
+                    let body_text = thought_text_owned.clone();
+                    view().pt(px(6.0)).w(relative(1.0)).child(
+                        content_card(
+                            &st_card,
+                            CardRim::Default,
+                            text(body_text)
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(move || st_text.palette.get().fg_muted),
+                        )
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .w(relative(1.0)),
+                    )
+                },
+            );
 
             let pill = view()
                 .role(AccessibilityRole::Button)
@@ -1067,17 +1211,15 @@ fn chat_block(
                 .duration(move || scaled_ms(st_motion.motion_mode.get(), HOVER_MS))
                 .ease_bezier(0.22, 1.0, 0.36, 1.0)
                 .active(|s| s.scale(0.96))
-                .child(icon_dyn(
-                    move || {
-                        if open_char() {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        }
-                    },
-                    12.5,
-                    move || st_arrow_char.palette.get().fg_muted,
-                ))
+                .child(
+                    view()
+                        .items_center()
+                        .justify_center()
+                        .bind_rotate(&progress.interpolate(&[0.0, 1.0], &[0.0, 90.0]))
+                        .child(icon(IconName::ChevronRight, 12.5, move || {
+                            st_arrow_char.palette.get().fg_muted
+                        })),
+                )
                 .child(
                     text(if duration.is_empty() || duration == "—" {
                         "思考过程".to_owned()
@@ -1088,34 +1230,12 @@ fn chat_block(
                     .text_color(move || st_text_color.palette.get().fg_secondary),
                 );
 
-            let thought_text_owned = thought_text.clone();
-            let st_thought_card = state.clone();
-            let st_thought_text = state.clone();
-            let thought_body = when(open_body, move || {
-                let st_card = st_thought_card.clone();
-                let st_text = st_thought_text.clone();
-                let body_text = thought_text_owned.clone();
-                view().w(relative(1.0)).child(
-                    content_card(
-                        &st_card,
-                        CardRim::Default,
-                        text(body_text)
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(move || st_text.palette.get().fg_muted),
-                    )
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .w(relative(1.0)),
-                )
-            });
-
-            let _ = (st_arrow_char, st_arrow_color, st_text_color);
+            let _ = (st_arrow_color, st_text_color);
             wrap_enter(
                 state,
                 view()
+                    .w(relative(1.0))
                     .items_start()
-                    .gap(px(6.0))
                     .child(pill)
                     .child(thought_body),
                 animate,
@@ -1699,15 +1819,7 @@ pub fn chat_view(state: &AppState) -> AnyElement {
             ChatItem::Thought { id, .. } => Some(id.clone()),
             _ => None,
         });
-        let prefix = format!("{agent_id}\u{1f}");
-        let expanded: HashSet<String> = st_rows
-            .minimal_expanded_groups
-            .with(|set| {
-                set.iter()
-                    .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
-                    .collect()
-            });
-        let rows = build_chat_rows(items, mode, &expanded);
+        let rows = build_chat_rows(items, mode);
         (agent_id, mode, render_md, latest_thought_id, rows)
     });
 
@@ -1733,16 +1845,26 @@ pub fn chat_view(state: &AppState) -> AnyElement {
             dynamic(move || {
                 let (agent_id, mode, _render_md, latest_thought_id, row) = row.get();
                 let row = row?;
-                // Only rows rendered for the first time play the entrance
-                // animation; streaming updates to an existing item update in
-                // place without replaying it.
+                // Only rows with previously unseen items play the entrance
+                // animation: when a Running tool completes and folds into a
+                // TypedGroup/MinimalGroup, its member id is already seen so
+                // the newly formed group pill settles cleanly via layout
+                // animation instead of double-bouncing.
                 let animate = {
                     let mut current = st.chat_anim_agent.borrow_mut();
                     if *current != agent_id {
                         *current = agent_id.clone();
                         st.chat_anim_seen.borrow_mut().clear();
                     }
-                    st.chat_anim_seen.borrow_mut().insert(row.key())
+                    let mut seen = st.chat_anim_seen.borrow_mut();
+                    let row_new = seen.insert(row.key());
+                    let mut any_member_new = false;
+                    for mid in row.member_ids() {
+                        if seen.insert(mid) {
+                            any_member_new = true;
+                        }
+                    }
+                    row_new && any_member_new
                 };
                 Some(match row {
                     ChatRow::Item(item) => {
@@ -1758,18 +1880,12 @@ pub fn chat_view(state: &AppState) -> AnyElement {
                         count,
                     )
                     .into_element(),
-                    ChatRow::MinimalGroup {
-                        key,
-                        expanded,
-                        items,
-                    } => minimal_group_block(&st, &key, expanded, &items, animate).into_element(),
-                    ChatRow::TypedGroup {
-                        key,
-                        kind,
-                        expanded,
-                        items,
-                    } => typed_group_block(&st, &key, kind, expanded, &items, animate)
-                        .into_element(),
+                    ChatRow::MinimalGroup { key, items } => {
+                        minimal_group_block(&st, &key, &items, animate).into_element()
+                    }
+                    ChatRow::TypedGroup { key, kind, items } => {
+                        typed_group_block(&st, &key, kind, &items, animate).into_element()
+                    }
                 })
             })
         },
@@ -1794,10 +1910,11 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     })
     .content_padding_top(px(0.0))
     .content_padding_bottom(move || {
-        // The chat pane clears the keyboard itself (native keyboard layout
-        // animation); this only reserves room for the floating dock.
-        // `agent_dock_h` excludes `bottom_dock`'s `pb(10.0)`, so `+ 30.0` leaves ~20pt above the composer.
-        px((st_dock_pb.agent_dock_h.get() + 30.0).max(108.0))
+        // Reserve room for the floating dock (`bottom_dock`'s `pb(10.0)` +
+        // `chat_dock` including status pill + breathing room) plus the
+        // debounced keyboard lift so IME animations never relayout the list.
+        px((st_dock_pb.agent_dock_h.get() + st_dock_pb.settled_keyboard_lift.get() + 34.0)
+            .max(116.0))
     })
     .content_padding_x(px(0.0))
     .row_gap(move || {
@@ -1812,20 +1929,75 @@ pub fn chat_view(state: &AppState) -> AnyElement {
     .element_ref(&list_ref);
 
     // Jump to the newest message when switching sessions or when the active
-    // session's transcript first loads; while staying in a session, `follow_end`
-    // smoothly follows new rows unless the user scrolled up to read history.
-    let last_scroll = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
-    effect(move || {
-        let (id, len) = chat_rows.with(|(id, _, _, _, rows)| (id.clone(), rows.len()));
-        let mut last = last_scroll.borrow_mut();
-        let switched = last.0 != id;
-        let populated = last.1 == 0 && len > 0;
-        *last = (id, len);
-        drop(last);
-        if switched || populated {
-            list_ref.scroll_to_end(false);
-        }
-    });
+    // session's transcript first loads. Also keep following the bottom briefly
+    // after entering so an asynchronously mounted status pill (`Working` /
+    // `WaitingTranscript`) that grows `agent_dock_h` never covers the last
+    // message.
+    let settle_until = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+    {
+        let last_scroll = std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
+        let scroll_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let settle_ref = settle_until.clone();
+        effect(move || {
+            let (id, len) = chat_rows.with(|(id, _, _, _, rows)| (id.clone(), rows.len()));
+            let mut last = last_scroll.borrow_mut();
+            let switched = last.0 != id;
+            let populated = last.1 == 0 && len > 0;
+            *last = (id.clone(), len);
+            drop(last);
+            if switched || populated {
+                settle_ref.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_millis(800),
+                ));
+                list_ref.scroll_to_end(false);
+                if len > 0 {
+                    let g = scroll_seq.get().wrapping_add(1);
+                    scroll_seq.set(g);
+                    let seq_ref = scroll_seq.clone();
+                    spawn(async move {
+                        timer(std::time::Duration::from_millis(40)).await;
+                        if seq_ref.get() == g {
+                            list_ref.scroll_to_end(false);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // Re-settle to the bottom when `agent_dock_h` grows right after entering a
+    // session (e.g. a Working status capsule mounting) or when the software
+    // keyboard finishes opening.
+    {
+        let st_dock = state.clone();
+        let prev_dock = std::rc::Rc::new(std::cell::Cell::new(
+            st_dock.agent_dock_h.get_untracked(),
+        ));
+        let prev_kb = std::rc::Rc::new(std::cell::Cell::new(
+            st_dock.settled_keyboard_lift.get_untracked(),
+        ));
+        let settle_ref = settle_until.clone();
+        effect(move || {
+            let dock_h = st_dock.agent_dock_h.get();
+            let kb = st_dock.settled_keyboard_lift.get();
+            let old_dock = prev_dock.replace(dock_h);
+            let old_kb = prev_kb.replace(kb);
+            let visible = st_dock.panel_mode.get_untracked() == PanelMode::Chat
+                && (st_dock.active_tab.get_untracked() == MobileTab::Agent
+                    || window().width.0 >= 700.0);
+            if !visible {
+                return;
+            }
+            let kb_opened = kb > old_kb + 1.0;
+            let dock_grew_on_enter = dock_h > old_dock + 1.0
+                && settle_ref
+                    .get()
+                    .is_some_and(|until| std::time::Instant::now() <= until);
+            if kb_opened || dock_grew_on_enter {
+                list_ref.scroll_to_end(false);
+            }
+        });
+    }
 
     // Explicitly jump past the newly inserted message whenever the user sends
     // one (even if previously scrolled up). The updated dock height is
@@ -1929,11 +2101,10 @@ mod tests {
                 text: "raw".to_owned(),
             },
         ];
-        let expanded = HashSet::new();
-        let rows = build_chat_rows(items, SessionDisplayMode::Minimal, &expanded);
+        let rows = build_chat_rows(items, SessionDisplayMode::Minimal);
         assert!(matches!(
             &rows[0],
-            ChatRow::MinimalGroup { key, expanded: false, items }
+            ChatRow::MinimalGroup { key, items }
                 if key == "steps:t1" && items.len() == 2
         ));
         assert!(matches!(&rows[1], ChatRow::Item(ChatItem::User { .. })));
@@ -1941,22 +2112,7 @@ mod tests {
         assert!(matches!(&rows[3], ChatRow::Item(ChatItem::Tool { status: ToolStatus::Error, .. })));
         assert!(matches!(&rows[4], ChatRow::Item(ChatItem::SystemNote { id, .. }) if id == "s2"));
         assert_eq!(rows.len(), 5);
-
-        let mut expanded = HashSet::new();
-        expanded.insert("steps:t1".to_owned());
-        let rows = build_chat_rows(
-            vec![ChatItem::Thought {
-                id: "t1".to_owned(),
-                text: "thinking".to_owned(),
-                duration: "2s".to_owned(),
-            }],
-            SessionDisplayMode::Minimal,
-            &expanded,
-        );
-        assert!(matches!(
-            &rows[0],
-            ChatRow::MinimalGroup { expanded: true, .. }
-        ));
+        assert_eq!(rows[0].member_ids(), vec!["t1", "a1"]);
     }
 
     #[test]
@@ -1969,7 +2125,7 @@ mod tests {
             named_tool("e2", "Edit", "mobile/src/ui/drawer.rs", Some("mobile/src/ui/drawer.rs"), ToolStatus::Done, Some((5, 2))),
             named_tool("b1", "Bash", "cargo test", None, ToolStatus::Done, None),
         ];
-        let rows = build_chat_rows(items, SessionDisplayMode::Balanced, &HashSet::new());
+        let rows = build_chat_rows(items, SessionDisplayMode::Balanced);
         assert_eq!(rows.len(), 4);
         assert!(matches!(&rows[0], ChatRow::TypedGroup { kind: ToolGroupKind::Read, items, .. } if items.len() == 2));
         assert!(matches!(&rows[1], ChatRow::TypedGroup { kind: ToolGroupKind::Search, items, .. } if items.len() == 1));
@@ -1982,7 +2138,7 @@ mod tests {
             named_tool("b1", "Bash", "cargo build", None, ToolStatus::Running, None),
             named_tool("r2", "Read", "b.rs", Some("src/b.rs"), ToolStatus::Done, None),
         ];
-        let active_rows = build_chat_rows(active, SessionDisplayMode::Balanced, &HashSet::new());
+        let active_rows = build_chat_rows(active, SessionDisplayMode::Balanced);
         assert_eq!(active_rows.len(), 3);
         assert!(matches!(&active_rows[1], ChatRow::Item(ChatItem::Tool { status: ToolStatus::Running, .. })));
     }
@@ -2014,8 +2170,7 @@ mod tests {
                 text: "raw".to_owned(),
             },
         ];
-        let expanded = HashSet::new();
-        assert_eq!(build_chat_rows(items, SessionDisplayMode::Detailed, &expanded).len(), 2);
+        assert_eq!(build_chat_rows(items, SessionDisplayMode::Detailed).len(), 2);
         assert_eq!(
             output_preview_tail("l1\nl2\nl3\nl4\nl5\nl6\nl7\nerr!", 3),
             "…\nl6\nl7\nerr!"

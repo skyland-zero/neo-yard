@@ -16,33 +16,45 @@ use nsh_core::prelude::*;
 
 use crate::models::{AgentAnim, AgentStatus, MotionMode, SessionDisplayState};
 use crate::state::AppState;
-use crate::theme::{motion_enabled, radius, scaled_ms, status_color, with_alpha};
+use crate::theme::{motion_enabled, radius, status_color, with_alpha};
 
-pub const ARC_SPIN_MS: f32 = 700.0;
-pub const PULSE_MS: f32 = 700.0;
-pub const BLOCKED_PING_MS: f32 = 1100.0;
-pub const DOTS_PERIOD_MS: f32 = 780.0;
-pub const DOTS_STAGGER_MS: f32 = 130.0;
-pub const HALO_MS: f32 = 900.0;
-pub const ORBIT_MS: f32 = 620.0;
-pub const ORBIT_PULSE_MS: f32 = 520.0;
-pub const LIQUID_MS: f32 = 900.0;
-pub const CHASE_MS: f32 = 720.0;
-pub const BEAT_MS: f32 = 720.0;
-pub const RIPPLE_MS: f32 = 1100.0;
-pub const TURBO_OUTER_MS: f32 = 650.0;
-pub const TURBO_INNER_MS: f32 = 950.0;
-pub const SCAN_MS: f32 = 620.0;
-pub const SOLAR_INNER_MS: f32 = 650.0;
-pub const SOLAR_OUTER_MS: f32 = 1050.0;
-pub const SOLAR_MOON_MS: f32 = 420.0;
-pub const SOLAR_SUN_MS: f32 = 1100.0;
-pub const SOLAR_HALO_MS: f32 = 1400.0;
-pub const CARD_GLOW_MS: f32 = 1700.0;
-pub const SHIMMER_MS: f32 = 1400.0;
+pub const ARC_SPIN_MS: f32 = 1050.0;
+pub const PULSE_MS: f32 = 1150.0;
+pub const BLOCKED_PING_MS: f32 = 1300.0;
+pub const DOTS_PERIOD_MS: f32 = 1100.0;
+pub const DOTS_STAGGER_MS: f32 = 180.0;
+pub const HALO_MS: f32 = 1250.0;
+pub const ORBIT_MS: f32 = 960.0;
+pub const ORBIT_PULSE_MS: f32 = 880.0;
+pub const LIQUID_MS: f32 = 1250.0;
+pub const CHASE_MS: f32 = 1050.0;
+pub const BEAT_MS: f32 = 1050.0;
+pub const RIPPLE_MS: f32 = 1400.0;
+pub const TURBO_OUTER_MS: f32 = 980.0;
+pub const TURBO_INNER_MS: f32 = 1350.0;
+pub const SCAN_MS: f32 = 960.0;
+pub const SOLAR_INNER_MS: f32 = 1000.0;
+pub const SOLAR_OUTER_MS: f32 = 1500.0;
+pub const SOLAR_MOON_MS: f32 = 680.0;
+pub const SOLAR_SUN_MS: f32 = 1450.0;
+pub const SOLAR_HALO_MS: f32 = 1750.0;
+pub const CARD_GLOW_MS: f32 = 2300.0;
+pub const SHIMMER_MS: f32 = 2000.0;
 pub const INDICATOR_FPS: f32 = 30.0;
 pub const PULSE_EASE: [f32; 4] = [0.4, 0.0, 0.6, 1.0];
 pub const SCAN_EASE: [f32; 4] = [0.55, 0.0, 0.35, 1.0];
+
+/// Ambient looping indicators keep a poised cadence even in `Snappy` mode
+/// (90% instead of 72%) so working spinners and tool shimmers never feel frantic.
+fn ambient_ms(mode: MotionMode, ms: f32) -> f32 {
+    if !motion_enabled(mode) {
+        0.0
+    } else if mode == MotionMode::Snappy {
+        (ms * 0.90).round()
+    } else {
+        ms
+    }
+}
 
 fn dot(size: f32, col: Hsla, opacity: f32) -> View {
     view()
@@ -79,7 +91,7 @@ fn arc_ring(cell: f32, stroke: f32, col: Hsla, mode: MotionMode, animate: bool) 
     if animate {
         ring = ring.animation(
             KeyframeAnimation::new(Keyframes::Spin)
-                .duration(scaled_ms(mode, ARC_SPIN_MS))
+                .duration(ambient_ms(mode, ARC_SPIN_MS))
                 .frame_rate(INDICATOR_FPS),
         );
     }
@@ -199,7 +211,7 @@ pub fn display_indicator(
                         .pointer_events(PointerEvents::None)
                         .animation(
                             KeyframeAnimation::new(Keyframes::Ping)
-                                .duration(scaled_ms(mode, BLOCKED_PING_MS))
+                                .duration(ambient_ms(mode, BLOCKED_PING_MS))
                                 .frame_rate(INDICATOR_FPS),
                         );
                     root.child(centered_overlay(ping))
@@ -230,8 +242,8 @@ pub fn display_indicator(
                             if animate {
                                 dv = dv.animation(
                                     KeyframeAnimation::new(Keyframes::Pulse)
-                                        .duration(scaled_ms(mode, DOTS_PERIOD_MS))
-                                        .delay(scaled_ms(mode, DOTS_STAGGER_MS) * i as f32)
+                                        .duration(ambient_ms(mode, DOTS_PERIOD_MS))
+                                        .delay(ambient_ms(mode, DOTS_STAGGER_MS) * i as f32)
                                         .easing(PULSE_EASE)
                                         .frame_rate(INDICATOR_FPS),
                                 );
@@ -247,7 +259,7 @@ pub fn display_indicator(
                         if animate {
                             pulse = pulse.animation(
                                 KeyframeAnimation::new(Keyframes::Pulse)
-                                    .duration(scaled_ms(mode, PULSE_MS))
+                                    .duration(ambient_ms(mode, PULSE_MS))
                                     .easing(PULSE_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             );
@@ -270,7 +282,7 @@ pub fn display_indicator(
                                 .pointer_events(PointerEvents::None)
                                 .animation(
                                     KeyframeAnimation::new(Keyframes::Ping)
-                                        .duration(scaled_ms(mode, HALO_MS))
+                                        .duration(ambient_ms(mode, HALO_MS))
                                         .easing(PULSE_EASE)
                                         .frame_rate(INDICATOR_FPS),
                                 ),
@@ -278,7 +290,7 @@ pub fn display_indicator(
                         .child(
                             dot(core, col, 1.0).animation(
                                 KeyframeAnimation::new(Keyframes::Pulse)
-                                    .duration(scaled_ms(mode, PULSE_MS))
+                                    .duration(ambient_ms(mode, PULSE_MS))
                                     .easing(PULSE_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             ),
@@ -301,7 +313,7 @@ pub fn display_indicator(
                         if animate {
                             ring = ring.animation(
                                 KeyframeAnimation::new(Keyframes::Spin)
-                                    .duration(scaled_ms(mode, ORBIT_MS))
+                                    .duration(ambient_ms(mode, ORBIT_MS))
                                     .frame_rate(INDICATOR_FPS),
                             );
                         }
@@ -309,7 +321,7 @@ pub fn display_indicator(
                         if animate {
                             core_dot = core_dot.animation(
                                 KeyframeAnimation::new(Keyframes::Pulse)
-                                    .duration(scaled_ms(mode, ORBIT_PULSE_MS))
+                                    .duration(ambient_ms(mode, ORBIT_PULSE_MS))
                                     .easing(PULSE_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             );
@@ -324,7 +336,7 @@ pub fn display_indicator(
                         }
                         let d = (size * 0.52).max(2.5);
                         let reach = (size * 0.34).max(1.8);
-                        let dur = scaled_ms(mode, LIQUID_MS);
+                        let dur = ambient_ms(mode, LIQUID_MS);
                         let timing = KeyframeTiming::new(dur)
                             .infinite()
                             .frame_rate(INDICATOR_FPS);
@@ -384,7 +396,7 @@ pub fn display_indicator(
                         if animate {
                             chase = chase.animation(
                                 KeyframeAnimation::new(Keyframes::Spin)
-                                    .duration(scaled_ms(mode, CHASE_MS))
+                                    .duration(ambient_ms(mode, CHASE_MS))
                                     .frame_rate(INDICATOR_FPS),
                             );
                         }
@@ -401,7 +413,7 @@ pub fn display_indicator(
                             return root.child(dot(size * 0.6, col, 1.0)).into_element();
                         }
                         let d = (size * 0.56).max(2.2);
-                        let dur = scaled_ms(mode, BEAT_MS);
+                        let dur = ambient_ms(mode, BEAT_MS);
                         let timing = KeyframeTiming::new(dur)
                             .infinite()
                             .frame_rate(INDICATOR_FPS);
@@ -455,7 +467,7 @@ pub fn display_indicator(
                         let d = (size * 0.46).max(2.0);
                         let ring = (size * 0.8).max(3.0);
                         let stroke_r = (size * 0.16).max(1.1);
-                        let period = scaled_ms(mode, RIPPLE_MS);
+                        let period = ambient_ms(mode, RIPPLE_MS);
                         let make_ring = |delay: f32| {
                             let mut r = view()
                                 .w(px(ring))
@@ -482,7 +494,7 @@ pub fn display_indicator(
                                 if animate {
                                     core = core.animation(
                                         KeyframeAnimation::new(Keyframes::Pulse)
-                                            .duration(scaled_ms(mode, PULSE_MS))
+                                            .duration(ambient_ms(mode, PULSE_MS))
                                             .easing(PULSE_EASE)
                                             .frame_rate(INDICATOR_FPS),
                                     );
@@ -506,7 +518,7 @@ pub fn display_indicator(
                         if animate {
                             outer = outer.animation(
                                 KeyframeAnimation::new(Keyframes::Spin)
-                                    .duration(scaled_ms(mode, TURBO_OUTER_MS))
+                                    .duration(ambient_ms(mode, TURBO_OUTER_MS))
                                     .frame_rate(INDICATOR_FPS),
                             );
                         }
@@ -523,7 +535,7 @@ pub fn display_indicator(
                         if animate {
                             inner_ring = inner_ring.animation(
                                 KeyframeAnimation::new(Keyframes::Spin)
-                                    .duration(scaled_ms(mode, TURBO_INNER_MS))
+                                    .duration(ambient_ms(mode, TURBO_INNER_MS))
                                     .frame_rate(INDICATOR_FPS),
                             );
                         }
@@ -531,7 +543,7 @@ pub fn display_indicator(
                         if animate {
                             core = core.animation(
                                 KeyframeAnimation::new(Keyframes::Pulse)
-                                    .duration(scaled_ms(mode, PULSE_MS))
+                                    .duration(ambient_ms(mode, PULSE_MS))
                                     .easing(PULSE_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             );
@@ -555,7 +567,7 @@ pub fn display_indicator(
                         if animate {
                             ring = ring.animation(
                                 KeyframeAnimation::new(Keyframes::Spin)
-                                    .duration(scaled_ms(mode, SCAN_MS))
+                                    .duration(ambient_ms(mode, SCAN_MS))
                                     .easing(SCAN_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             );
@@ -564,7 +576,7 @@ pub fn display_indicator(
                         if animate {
                             core = core.animation(
                                 KeyframeAnimation::new(Keyframes::Pulse)
-                                    .duration(scaled_ms(mode, PULSE_MS * 0.8))
+                                    .duration(ambient_ms(mode, PULSE_MS * 0.8))
                                     .easing(PULSE_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             );
@@ -593,7 +605,7 @@ pub fn display_indicator(
                             -18.0,
                             1.0,
                             0.0,
-                            scaled_ms(mode, SOLAR_INNER_MS),
+                            ambient_ms(mode, SOLAR_INNER_MS),
                         );
                         let (ox, oy, os, oo) = solar_orbit_values(
                             outer_rx,
@@ -601,7 +613,7 @@ pub fn display_indicator(
                             -22.0,
                             1.0,
                             2.1,
-                            scaled_ms(mode, SOLAR_OUTER_MS),
+                            ambient_ms(mode, SOLAR_OUTER_MS),
                         );
                         let (mx, my, _, _) = solar_orbit_values(
                             size * 0.26,
@@ -609,7 +621,7 @@ pub fn display_indicator(
                             0.0,
                             -1.0,
                             0.0,
-                            scaled_ms(mode, SOLAR_MOON_MS),
+                            ambient_ms(mode, SOLAR_MOON_MS),
                         );
                         let inner_planet = centered_overlay(
                             dot(inner_d, col, 1.0)
@@ -673,7 +685,7 @@ pub fn display_indicator(
                                 .pointer_events(PointerEvents::None)
                                 .animation(
                                     KeyframeAnimation::new(Keyframes::Ping)
-                                        .duration(scaled_ms(mode, SOLAR_HALO_MS))
+                                        .duration(ambient_ms(mode, SOLAR_HALO_MS))
                                         .easing(PULSE_EASE)
                                         .frame_rate(INDICATOR_FPS),
                                 ),
@@ -681,7 +693,7 @@ pub fn display_indicator(
                         .child(
                             dot(sun_d, col, 1.0).animation(
                                 KeyframeAnimation::new(Keyframes::Pulse)
-                                    .duration(scaled_ms(mode, SOLAR_SUN_MS))
+                                    .duration(ambient_ms(mode, SOLAR_SUN_MS))
                                     .easing(PULSE_EASE)
                                     .frame_rate(INDICATOR_FPS),
                             ),
@@ -696,7 +708,9 @@ pub fn display_indicator(
                     .child(centered_overlay(dot(dot_size, col, 1.0)))
                     .into_element()
             }
-            SessionDisplayState::LoadingCache | SessionDisplayState::WaitingTranscript => {
+            SessionDisplayState::LoadingCache
+            | SessionDisplayState::SyncingChat
+            | SessionDisplayState::WaitingTranscript => {
                 let col = p.working;
                 root.child(arc_ring(cell, stroke, col, mode, animate))
                     .child(centered_overlay(dot(dot_size, col, 1.0)))
@@ -760,8 +774,8 @@ pub fn working_dots(
             if animate {
                 d = d.animation(
                     KeyframeAnimation::new(Keyframes::Pulse)
-                        .duration(scaled_ms(mode, DOTS_PERIOD_MS))
-                        .delay(scaled_ms(mode, DOTS_STAGGER_MS) * i as f32)
+                        .duration(ambient_ms(mode, DOTS_PERIOD_MS))
+                        .delay(ambient_ms(mode, DOTS_STAGGER_MS) * i as f32)
                         .easing(PULSE_EASE)
                         .frame_rate(INDICATOR_FPS),
                 );
@@ -804,7 +818,7 @@ pub fn working_shimmer_line(
         if animate {
             line = line.animation(
                 KeyframeAnimation::new(Keyframes::Pulse)
-                    .duration(scaled_ms(mode, SHIMMER_MS))
+                    .duration(ambient_ms(mode, SHIMMER_MS))
                     .easing(PULSE_EASE)
                     .frame_rate(INDICATOR_FPS),
             );
@@ -835,7 +849,7 @@ pub fn working_card_glow(
         if animate {
             glow = glow.animation(
                 KeyframeAnimation::new(Keyframes::Pulse)
-                    .duration(scaled_ms(mode, CARD_GLOW_MS))
+                    .duration(ambient_ms(mode, CARD_GLOW_MS))
                     .easing(PULSE_EASE)
                     .frame_rate(INDICATOR_FPS),
             );
@@ -843,4 +857,23 @@ pub fn working_card_glow(
         glow.into_element()
     })
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambient_ms_keeps_poised_cadence_in_snappy_and_zero_when_off() {
+        assert_eq!(ambient_ms(MotionMode::Off, SHIMMER_MS), 0.0);
+        if motion_enabled(MotionMode::Fluid) {
+            assert_eq!(ambient_ms(MotionMode::Fluid, SHIMMER_MS), SHIMMER_MS);
+            assert_eq!(
+                ambient_ms(MotionMode::Snappy, SHIMMER_MS),
+                (SHIMMER_MS * 0.90).round()
+            );
+            assert!(ARC_SPIN_MS >= 1000.0);
+            assert!(SHIMMER_MS >= 1800.0);
+        }
+    }
 }

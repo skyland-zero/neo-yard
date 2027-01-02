@@ -206,16 +206,19 @@ pub(crate) fn scan_proc_candidates(pid: u32, map: &mut HashMap<String, Transcrip
 /// agent conversation started). Used by mobile chat mode to keep multiple
 /// sessions in the same working directory isolated from each other.
 pub(crate) fn transcript_session_start_ms(path: &Path, source: TranscriptSource) -> Option<u64> {
+    const START_SCAN_BYTES: u64 = 256 * 1024;
+    const MAX_START_LINES: usize = 16;
+
     if source == TranscriptSource::OpenCode
         || path.to_string_lossy().starts_with(OPENCODE_DB_PREFIX)
     {
         return None;
     }
     let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take(MAX_FIRST_LINE_BYTES));
+    let mut reader = BufReader::new(file.take(START_SCAN_BYTES));
     let mut line = String::new();
     let mut checked = 0usize;
-    while checked < 4 {
+    while checked < MAX_START_LINES {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
@@ -235,7 +238,9 @@ pub(crate) fn transcript_session_start_ms(path: &Path, source: TranscriptSource)
                 .or_else(|| value.get("time_created"))
                 .or_else(|| value.pointer("/payload/timestamp"))
                 .or_else(|| value.pointer("/payload/created_at"))
-                .or_else(|| value.pointer("/message/timestamp"));
+                .or_else(|| value.pointer("/message/timestamp"))
+                .or_else(|| value.pointer("/message/created_at"))
+                .or_else(|| value.pointer("/snapshot/timestamp"));
             if let Some(ts) = parse_timestamp_ms(ts) {
                 return Some(ts);
             }
@@ -565,5 +570,28 @@ mod tests {
         let expected = parse_iso8601_ms("2026-12-30T10:00:00.000Z").unwrap();
         assert_eq!(candidates[0].session_start_ms, Some(expected));
         assert_ne!(candidates[0].mtime_ms, Some(expected));
+    }
+
+    #[test]
+    fn transcript_session_start_ms_reads_nested_snapshot_and_large_first_lines() {
+        let tmp = TempDir::new("session-start-large");
+        let snapshot_path = tmp.write(
+            "claude-snapshot.jsonl",
+            &format!(
+                "{}\n",
+                json!({
+                    "type": "file-history-snapshot",
+                    "snapshot": {
+                        "blob": "x".repeat(24 * 1024),
+                        "timestamp": "2026-12-30T10:05:00.000Z"
+                    }
+                })
+            ),
+        );
+        let expected = parse_iso8601_ms("2026-12-30T10:05:00.000Z").unwrap();
+        assert_eq!(
+            transcript_session_start_ms(&snapshot_path, TranscriptSource::Claude),
+            Some(expected)
+        );
     }
 }

@@ -3874,10 +3874,11 @@ fn pane_island(
                                     })
                                     .unwrap_or("");
                                 let dirty_tag = if t.dirty { " •" } else { "" };
-                                let trailing = if t.pinned {
-                                    Some(format!("[{proj_code}] ★"))
-                                } else {
-                                    Some(format!("[{proj_code}]"))
+                                let trailing = match (proj_code.is_empty(), t.pinned) {
+                                    (true, true) => Some("★".to_owned()),
+                                    (true, false) => None,
+                                    (false, true) => Some(format!("{proj_code} ★")),
+                                    (false, false) => Some(proj_code),
                                 };
                                 let label = format!("{st_tag}{}{dirty_tag}", t.title);
                                 let checked = t.id == g.active_tab_id;

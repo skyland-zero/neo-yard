@@ -14,7 +14,7 @@ use crate::theme::{FONT_MONO, allow_box_shadows, rgba_u8, white_a, with_alpha};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::status_indicator::display_indicator;
 use crate::ui::{
-    GlassOpts, GlassTint, PillTone, action_pill, box_shadow, glass_surface, press_fx, project_badge,
+    PillTone, action_pill, box_shadow, press_fx, project_badge,
 };
 
 pub const DRAWER_OPEN_DISTANCE: f32 = DRAWER_W;
@@ -59,9 +59,9 @@ fn drawer_circle_button(
 
 fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     let id = a.id.clone();
-    let title = a.title.clone();
-    let machine_name = a.machine_name.clone();
-    let summary = a.summary.clone();
+    let (title, project_name) = a.card_title_and_project();
+    let machine_name = a.machine_name.trim().to_owned();
+    let summary = a.meaningful_summary();
     let badge = a.project_badge.clone();
     let badge_color = crate::ui::badge_color_from_hex(&a.badge_color);
     let status = a.status;
@@ -74,6 +74,8 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
     let st_long = state.clone();
     let st_style = state.clone();
     let st_title = state.clone();
+    let st_proj = state.clone();
+    let st_sep = state.clone();
     let st_machine = state.clone();
     let st_summary = state.clone();
 
@@ -170,28 +172,60 @@ fn drawer_item(state: &AppState, a: &AgentSession) -> View {
                         .text_size(px(13.0))
                         .truncate()
                         .text_color(move || st_title.palette.get().foreground),
-                )
-                .child(
-                    text(machine_name)
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .text_color(move || st_machine.palette.get().fg_dim),
                 ),
         )
-        .child(
-            text(summary)
-                .text_size(px(11.5))
-                .truncate()
-                .text_color(move || {
-                    let p = st_summary.palette.get();
-                    match status {
-                        AgentStatus::Blocked => p.blocked,
-                        AgentStatus::Done => p.done,
-                        AgentStatus::Error => p.error,
-                        _ => p.fg_muted,
-                    }
-                }),
-        );
+        .when(project_name.is_some() || !machine_name.is_empty(), |v| {
+            let mut meta: Vec<AnyElement> = Vec::new();
+            if let Some(proj) = project_name {
+                meta.push(
+                    text(proj)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(11.0))
+                        .number_of_lines(1)
+                        .flex_shrink_1()
+                        .min_w(px(0.0))
+                        .text_color(move || st_proj.palette.get().fg_secondary)
+                        .into_element(),
+                );
+            }
+            if !meta.is_empty() && !machine_name.is_empty() {
+                meta.push(
+                    text("·")
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(move || st_sep.palette.get().fg_dim)
+                        .into_element(),
+                );
+            }
+            if !machine_name.is_empty() {
+                meta.push(
+                    text(machine_name)
+                        .font_family(FONT_MONO)
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .number_of_lines(1)
+                        .text_color(move || st_machine.palette.get().fg_dim)
+                        .into_element(),
+                );
+            }
+            v.child(view().flex_row().items_center().gap(px(5.0)).children(meta))
+        })
+        .when_some(summary, |v, summary_text| {
+            v.child(
+                text(summary_text)
+                    .text_size(px(11.5))
+                    .truncate()
+                    .text_color(move || {
+                        let p = st_summary.palette.get();
+                        match status {
+                            AgentStatus::Blocked => p.blocked,
+                            AgentStatus::Done => p.done,
+                            AgentStatus::Error => p.error,
+                            _ => p.fg_muted,
+                        }
+                    }),
+            )
+        });
     let _ = selected_closure2;
     let _ = selected_closure3;
 
@@ -340,12 +374,12 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         }
     });
 
-    // Filter pills
+    // Filter pills (matches Inbox order and labels).
     let filters: [(InboxFilter, &str); 4] = [
         (InboxFilter::All, "全部"),
         (InboxFilter::Blocked, "待处理"),
         (InboxFilter::Working, "工作中"),
-        (InboxFilter::Done, "已完成"),
+        (InboxFilter::Done, "已处理"),
     ];
     let mut filter_views: Vec<View> = Vec::with_capacity(4);
     for (fid, flabel) in filters {
@@ -420,25 +454,30 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
                 let all: Vec<AgentSession> = st_list
                     .agents
                     .with(|list| list.iter().map(AgentSession::metadata_clone).collect());
-                let filtered: Vec<AgentSession> = match f {
-                    InboxFilter::Blocked => all
+                let now_ms = now_epoch_ms();
+                let (active_all, archived_all) = split_sessions_active_archived(all, now_ms);
+                let active: Vec<AgentSession> = match f {
+                    InboxFilter::Blocked => active_all
                         .into_iter()
                         .filter(|a| {
                             matches!(a.status, AgentStatus::Blocked | AgentStatus::Error)
                         })
                         .collect(),
-                    InboxFilter::Working => all
+                    InboxFilter::Working => active_all
                         .into_iter()
                         .filter(|a| a.status == AgentStatus::Working)
                         .collect(),
-                    InboxFilter::Done => all
+                    InboxFilter::Done => active_all
                         .into_iter()
                         .filter(|a| a.status == AgentStatus::Done)
                         .collect(),
-                    InboxFilter::All => sort_agent_sessions(all),
+                    InboxFilter::All => sort_agent_sessions(active_all),
                 };
-                let now_ms = now_epoch_ms();
-                let (active, archived) = split_sessions_active_archived(filtered, now_ms);
+                let archived = if f == InboxFilter::All {
+                    archived_all
+                } else {
+                    Vec::new()
+                };
                 let limit = visible_limit.get().max(SESSION_PAGE_SIZE);
                 let active_visible: Vec<AgentSession> =
                     active.iter().take(limit).cloned().collect();
@@ -700,30 +739,28 @@ pub fn session_drawer(state: &AppState, anim: Anim) -> View {
         .child(list)
         .child(footer);
 
-    let st_frost_drawer = state.clone();
-    let glass = glass_surface(
-        state,
-        GlassOpts::new(28.0)
-            .strong()
-            .right_only()
-            .tint(GlassTint::Wash)
-            .frosted(move || st_frost_drawer.drawer_open.get()),
-        inner,
-    )
-    .w(relative(1.0))
-    .h(relative(1.0));
-
+    // Solid full-height reading surface (per AGENTS.md §4: never use
+    // pane-sized glass, keeping drawer drag at 120fps on Android).
+    let st_panel_bg = state.clone();
     let panel = view()
         .relative()
         .z_index(2)
         .w(px(DRAWER_W))
         .h(relative(1.0))
+        .rounded_tr(px(26.0))
+        .rounded_br(px(26.0))
+        .border_r_1()
+        .overflow_hidden()
+        .style_with(move |s| {
+            let p = st_panel_bg.palette.get();
+            s.bg(p.solid_card).border_r_color(p.glass_border)
+        })
         .bind_translate_x(
             &anim
                 .drawer_x
                 .interpolate(&[0.0, DRAWER_W], &[-(DRAWER_W + 2.0), 0.0]),
         )
-        .child(glass);
+        .child(inner);
 
     view()
         .absolute()

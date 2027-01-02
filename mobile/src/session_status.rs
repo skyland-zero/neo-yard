@@ -128,6 +128,16 @@ pub fn active_dock_display(state: &AppState, mode: PanelMode) -> Option<SessionD
                 && agent.blocked_prompt.is_some()
             {
                 None
+            } else if !matches!(
+                display,
+                SessionDisplayState::Reconnecting { .. }
+                    | SessionDisplayState::OfflineCached { .. }
+                    | SessionDisplayState::LoadingCache
+                    | SessionDisplayState::WaitingTranscript
+                    | SessionDisplayState::TranscriptError { .. }
+            ) && state.is_chat_syncing(&agent.id)
+            {
+                Some(SessionDisplayState::SyncingChat)
             } else {
                 Some(display)
             }
@@ -269,5 +279,11 @@ mod tests {
         );
         assert!(!SessionDisplayState::WaitingTranscript.blocks_compose());
         assert!(SessionDisplayState::Working.show_strip());
+        assert!(SessionDisplayState::SyncingChat.show_strip());
+        assert!(!SessionDisplayState::SyncingChat.blocks_compose());
+        assert_eq!(
+            crate::models::single_line_status_text(&SessionDisplayState::SyncingChat, None),
+            "正在同步最新消息…"
+        );
     }
 }

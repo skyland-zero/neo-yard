@@ -125,7 +125,7 @@ fn peer_pane(
 }
 
 fn phone_layout(state: &AppState, anim: Anim) -> View {
-    let inbox_pane = peer_pane(state, anim, 0, MobileTab::Inbox, inbox(state, false));
+    let inbox_pane = peer_pane(state, anim, 0, MobileTab::Inbox, inbox(state, anim, false));
     let code_pane = peer_pane(state, anim, 1, MobileTab::Code, code_diff(state, anim));
     let machines_pane =
         peer_pane(state, anim, 2, MobileTab::Machines, machines(state));
@@ -142,14 +142,20 @@ fn phone_layout(state: &AppState, anim: Anim) -> View {
         .bind_translate_y(&anim.tabbar_y)
         .bind_scale(&anim.tabbar_s)
         .z_index(move || {
-            if st_tabbar_z.active_tab.get() == MobileTab::Agent {
+            let tab = st_tabbar_z.active_tab.get();
+            if tab == MobileTab::Agent
+                || (tab == MobileTab::Inbox && st_tabbar_z.inbox_more_open.get())
+            {
                 5
             } else {
                 25
             }
         })
         .pointer_events(move || {
-            if st_tabbar_pe.active_tab.get() == MobileTab::Agent {
+            let tab = st_tabbar_pe.active_tab.get();
+            if tab == MobileTab::Agent
+                || (tab == MobileTab::Inbox && st_tabbar_pe.inbox_more_open.get())
+            {
                 PointerEvents::None
             } else {
                 PointerEvents::Auto
@@ -311,6 +317,12 @@ pub fn App() -> impl IntoElement {
             }
             if st.active_tab.get_untracked() == MobileTab::Agent {
                 st.exit_agent();
+                return true;
+            }
+            if st.active_tab.get_untracked() == MobileTab::Inbox
+                && st.inbox_more_open.get_untracked()
+            {
+                st.close_archived_page();
                 return true;
             }
             false

@@ -563,6 +563,20 @@ pub fn context_sheet(state: &AppState, progress: AnimatedValue) -> View {
     let custom_cmd = signal(String::new());
     let armed_destructive = signal(None::<&'static str>);
 
+    // Disarm any pending destructive command confirmation when the sheet closes.
+    {
+        let st_open = state.clone();
+        effect(move || {
+            if !st_open.context_sheet_open.get() {
+                spawn(async move {
+                    if armed_destructive.get_untracked().is_some() {
+                        armed_destructive.set(None);
+                    }
+                });
+            }
+        });
+    }
+
     let st_info = state.clone();
     let info = computed(move || {
         let agent = st_info.active_agent.get()?;

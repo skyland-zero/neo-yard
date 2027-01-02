@@ -262,6 +262,136 @@ pub fn terminal_is_visible(record: &serde_json::Value) -> bool {
     yard_core::tab_sync::terminal_is_tab_visible(record)
 }
 
+fn normalize_cmd_bin(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw.trim());
+    let lower = base.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower)
+        .to_owned()
+}
+
+fn is_interpreter_bin(bin: &str) -> bool {
+    matches!(
+        bin,
+        "node"
+            | "bun"
+            | "bunx"
+            | "deno"
+            | "python"
+            | "python3"
+            | "npx"
+            | "pnpm"
+            | "yarn"
+            | "uv"
+            | "uvx"
+            | "ruby"
+            | "bundle"
+            | "env"
+            | "sudo"
+            | "nice"
+            | "time"
+            | "watch"
+            | "nodemon"
+    )
+}
+
+fn match_known_agent_token(raw: &str) -> Option<String> {
+    let norm = normalize_cmd_bin(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    for agent in yard_core::programs::startable_agents() {
+        if normalize_cmd_bin(&agent.key) == norm
+            || agent
+                .run
+                .first()
+                .is_some_and(|cmd| normalize_cmd_bin(cmd) == norm)
+            || agent
+                .aliases
+                .iter()
+                .any(|alias| normalize_cmd_bin(alias) == norm)
+        {
+            return Some(agent.key);
+        }
+    }
+    None
+}
+
+fn infer_agent_from_argv(args: &[String]) -> Option<String> {
+    // Unwrap `yard_core::programs::remote_launch_posix_argv`:
+    // `["sh", "-c", "<script>", "sh", "<cmd>", ...]`.
+    let slice = if args.len() >= 5
+        && normalize_cmd_bin(&args[0]) == "sh"
+        && args[1].trim() == "-c"
+        && normalize_cmd_bin(&args[3]) == "sh"
+    {
+        &args[4..]
+    } else {
+        args
+    };
+    for arg in slice {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let norm = normalize_cmd_bin(trimmed);
+        if norm.is_empty() || is_interpreter_bin(&norm) {
+            continue;
+        }
+        if let Some(agent_key) = match_known_agent_token(trimmed) {
+            return Some(agent_key);
+        }
+        break;
+    }
+    None
+}
+
+fn infer_app_hint_from_record(record: &serde_json::Value) -> Option<String> {
+    if let Some(explicit) = yard_hc::status_str(record, "app")
+        .or_else(|| record.pointer("/report/app").and_then(|v| v.as_str()))
+        .or_else(|| record["app"].as_str())
+        .or_else(|| record["program"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(explicit.to_owned());
+    }
+    if let Some(fg_name) = record
+        .pointer("/foreground/name")
+        .and_then(|v| v.as_str())
+        .and_then(match_known_agent_token)
+    {
+        return Some(fg_name);
+    }
+    if let Some(fg_argv) = record.pointer("/foreground/argv").and_then(|v| v.as_array()) {
+        let args: Vec<String> = fg_argv
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(agent_key) = infer_agent_from_argv(&args) {
+            return Some(agent_key);
+        }
+    }
+    if let Some(argv) = record.get("argv").and_then(|v| v.as_array()) {
+        let args: Vec<String> = argv
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(agent_key) = infer_agent_from_argv(&args) {
+            return Some(agent_key);
+        }
+    }
+    None
+}
+
 /// Convert one `hc terminal.list` terminal record into a live `AgentSession`.
 pub fn map_hc_terminal_record(
     host_id: &str,
@@ -293,13 +423,7 @@ pub fn map_hc_terminal_record(
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
-    let app_hint = status_str(record, "app")
-        .or_else(|| record.pointer("/report/app").and_then(|v| v.as_str()))
-        .or_else(|| record["app"].as_str())
-        .or_else(|| record["program"].as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    let app_hint = infer_app_hint_from_record(record);
 
     let word = status_word(&record["status"])
         .or_else(|| record["status"].as_str())
@@ -498,6 +622,12 @@ pub fn merge_live_sessions(
             };
             fresh.context_usage = old.context_usage;
             fresh.cache_hydrated = old.cache_hydrated;
+            if fresh.app_hint.is_none() {
+                fresh.app_hint = old.app_hint;
+            }
+            if fresh.created_at_ms == 0 {
+                fresh.created_at_ms = old.created_at_ms;
+            }
         }
         fresh.machine_name = machine_name.to_owned();
         fresh.stale = false;
@@ -1260,5 +1390,79 @@ mod tests {
         assert_eq!(s.badge_color, "#a78bfa");
         assert_eq!(s.custom_tab_title.as_deref(), Some("主控终端"));
         assert_eq!(s.title, "主控终端");
+    }
+
+    #[test]
+    fn app_hint_is_inferred_from_argv_and_foreground_and_preserved_across_merges() {
+        let wrapped_claude = yard_core::programs::remote_launch_posix_argv(&["claude".into()]);
+        let list = serde_json::json!({
+            "terminals": [
+                {
+                    "address": "t1",
+                    "state": "live",
+                    "cwd": "/home/u/app",
+                    "created_ms": 1_700_000_100_000u64,
+                    "argv": wrapped_claude,
+                    "labels": { "neo-yard.tab": "1", "neo-yard.source": "mobile" }
+                },
+                {
+                    "address": "t2",
+                    "state": "live",
+                    "cwd": "/home/u/app",
+                    "created_ms": 1_700_000_200_000u64,
+                    "argv": ["codex", "--no-daemon"],
+                    "labels": { "neo-yard.tab": "1", "neo-yard.source": "mobile" }
+                },
+                {
+                    "address": "t3",
+                    "state": "live",
+                    "cwd": "/home/u/app",
+                    "created_ms": 1_700_000_300_000u64,
+                    "foreground": {
+                        "pid": 99,
+                        "name": "node",
+                        "argv": ["node", "/usr/local/bin/pi"],
+                        "cwd": "/home/u/app"
+                    },
+                    "labels": { "neo-yard.tab": "1", "neo-yard.source": "mobile" }
+                },
+                {
+                    "address": "t4",
+                    "state": "live",
+                    "cwd": "/home/u/app",
+                    "created_ms": 1_700_000_400_000u64,
+                    "argv": [],
+                    "foreground": {
+                        "pid": 100,
+                        "name": "zsh",
+                        "argv": ["-zsh"],
+                        "cwd": "/home/u/app"
+                    },
+                    "labels": { "neo-yard.tab": "1", "neo-yard.source": "mobile" }
+                }
+            ]
+        });
+        let sessions = map_hc_terminal_list("vps", "VPS", &list);
+        assert_eq!(sessions.len(), 4);
+        assert_eq!(sessions[0].app_hint.as_deref(), Some("claude"));
+        assert_eq!(sessions[1].app_hint.as_deref(), Some("codex"));
+        assert_eq!(sessions[2].app_hint.as_deref(), Some("pi"));
+        assert!(sessions[3].app_hint.is_none());
+
+        // When a subsequent terminal.list event omits argv/status, merge keeps
+        // the previously known app_hint and created_at_ms instead of wiping them.
+        let bare = serde_json::json!({
+            "terminals": [{
+                "address": "t1",
+                "state": "live",
+                "cwd": "/home/u/app",
+                "labels": { "neo-yard.tab": "1", "neo-yard.source": "mobile" }
+            }]
+        });
+        let incoming = map_hc_terminal_list("vps", "VPS", &bare);
+        assert!(incoming[0].app_hint.is_none());
+        let merged = merge_live_sessions(sessions, "vps", "VPS", incoming);
+        assert_eq!(merged[0].app_hint.as_deref(), Some("claude"));
+        assert_eq!(merged[0].created_at_ms, 1_700_000_100_000);
     }
 }

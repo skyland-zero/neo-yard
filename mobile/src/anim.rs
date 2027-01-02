@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
-use crate::models::{CodeMode, MobileTab, PanelMode};
+use crate::models::{CodeMode, MainTab, MobileTab, PanelMode};
 use crate::state::AppState;
 use crate::theme::{motion_enabled, spring_for};
 
@@ -28,10 +28,14 @@ pub struct Anim {
     pub tabbar_s: AnimatedValue,
     pub tabbar_o: AnimatedValue,
 
+    pub archive_page: AnimatedValue,
+
     pub agent_y: AnimatedValue,
     pub agent_s: AnimatedValue,
     pub agent_o: AnimatedValue,
     pub agent_visible: AnimatedValue,
+    /// Native UI-thread vertical offset (`-keyboard_lift`) for `bottom_dock`.
+    pub keyboard_y: AnimatedValue,
 
     /// 0 = chat, 1 = terminal.
     pub panel_mode: AnimatedValue,
@@ -48,7 +52,7 @@ pub struct Anim {
     /// One-shot `(token, target_open, velocity_x)` carried from pan release into the drawer effect.
     drawer_gesture_vel: Signal<Option<(u64, bool, f32)>>,
     drawer_gesture_seq: Signal<u64>,
-    /// Native UI-thread right detail drawer offset in points (`0.0` = closed, `detail_drawer_width()` = open).
+    /// Native UI-thread right detail drawer offset in points (`0.0` = open, `detail_drawer_width()` = closed).
     pub detail_x: AnimatedValue,
     /// Keeps the detail drawer content mounted during the close spring.
     pub detail_keep_mounted: Signal<bool>,
@@ -79,6 +83,26 @@ fn spring_with_velocity(mode: crate::models::MotionMode, kind: &str, velocity: O
     let mut sp = spring_for(mode, kind);
     sp.velocity = velocity;
     sp
+}
+
+pub const TABBAR_TAB_COUNT: f32 = 3.0;
+
+pub fn tabbar_pill_width(track_w: f32) -> f32 {
+    ((track_w - 8.0) / TABBAR_TAB_COUNT).max(60.0)
+}
+
+pub fn tabbar_pill_offset(tab: MobileTab, last_main: MainTab, track_w: f32) -> f32 {
+    let idx = match tab {
+        MobileTab::Inbox => 0.0,
+        MobileTab::Code => 1.0,
+        MobileTab::Machines => 2.0,
+        MobileTab::Agent => match last_main {
+            MainTab::Inbox => 0.0,
+            MainTab::Code => 1.0,
+            MainTab::Machines => 2.0,
+        },
+    };
+    idx * tabbar_pill_width(track_w)
 }
 
 /// Decides whether a released drawer drag should settle open or closed.
@@ -178,6 +202,9 @@ pub fn detail_drawer_width() -> f32 {
 }
 
 /// Decides whether a released right-drawer drag should settle open or closed.
+///
+/// `x` is the panel's rightward offset from its fully open position (`0.0` =
+/// open, `width` = closed), matching native `pan_values` `+translation.x`.
 pub fn detail_should_settle_open(
     from_open: bool,
     x: f32,
@@ -191,11 +218,13 @@ pub fn detail_should_settle_open(
     let w = width.max(1.0);
     let clamped = x.clamp(0.0, w);
     if from_open {
-        let dragged_closed = w - clamped;
+        let dragged_closed = clamped;
         !(dragged_closed > DRAWER_SWIPE_DISTANCE
             || (velocity_x > DRAWER_SWIPE_VELOCITY && dragged_closed > 12.0))
     } else {
-        clamped > DRAWER_SWIPE_DISTANCE || (velocity_x < -DRAWER_SWIPE_VELOCITY && clamped > 12.0)
+        let dragged_open = w - clamped;
+        dragged_open > DRAWER_SWIPE_DISTANCE
+            || (velocity_x < -DRAWER_SWIPE_VELOCITY && dragged_open > 12.0)
     }
 }
 
@@ -222,7 +251,7 @@ fn animate_detail_to(
     velocity: Option<f32>,
 ) {
     let w = detail_drawer_width();
-    let target = if is_open { w } else { 0.0 };
+    let target = if is_open { 0.0 } else { w };
     if motion_enabled(mode) {
         let end = anim
             .detail_x
@@ -258,9 +287,9 @@ pub fn settle_detail_drawer(
     width: f32,
     pan_velocity_x: f32,
 ) {
-    let target = if open { width } else { 0.0 };
-    // Right-swipe closing moves the finger right (+vx) while `detail_x` shrinks (-vx).
-    let vx = detail_spring_velocity(current_x, target, width, -pan_velocity_x);
+    let target = if open { 0.0 } else { width };
+    // Right-swipe closing moves the finger right (+vx) and increases `detail_x` (0 -> width).
+    let vx = detail_spring_velocity(current_x, target, width, pan_velocity_x);
     let was_open = state.detail_drawer_open.get_untracked();
     if open != was_open {
         let next_tok = anim.detail_gesture_seq.get_untracked().wrapping_add(1);
@@ -306,10 +335,12 @@ pub fn install(state: &AppState) -> Anim {
         tabbar_y: animated_value(0.0),
         tabbar_s: animated_value(1.0),
         tabbar_o: animated_value(1.0),
+        archive_page: animated_value(0.0),
         agent_y: animated_value(52.0),
         agent_s: animated_value(0.95),
         agent_o: animated_value(0.0),
         agent_visible: animated_value(0.0),
+        keyboard_y: animated_value(0.0),
         panel_mode: animated_value(0.0),
         aa: animated_value(0.0),
         approval: animated_value(0.0),
@@ -318,7 +349,7 @@ pub fn install(state: &AppState) -> Anim {
         drawer_keep_mounted: signal(false),
         drawer_gesture_vel: signal(None),
         drawer_gesture_seq: signal(0),
-        detail_x: animated_value(0.0),
+        detail_x: animated_value(detail_drawer_width()),
         detail_keep_mounted: signal(false),
         detail_gesture_vel: signal(None),
         detail_gesture_seq: signal(0),
@@ -385,30 +416,33 @@ pub fn install(state: &AppState) -> Anim {
         });
     }
 
-    // Tab bar drops/fades away while entering the Agent focus view.
+    // Tab bar drops/fades away while entering the Agent focus view or the
+    // dedicated Inbox archive subpage.
     {
         let st = state.clone();
         effect(move || {
-            let in_agent = st.active_tab.get() == MobileTab::Agent;
+            let tab = st.active_tab.get();
+            let hide_tabbar = tab == MobileTab::Agent
+                || (tab == MobileTab::Inbox && st.inbox_more_open.get());
             let mode = st.motion_mode.get();
             animate_to(
                 &st,
                 &anim.tabbar_y,
-                if in_agent { 96.0 } else { 0.0 },
+                if hide_tabbar { 96.0 } else { 0.0 },
                 mode,
                 "gentle",
             );
             animate_to(
                 &st,
                 &anim.tabbar_s,
-                if in_agent { 0.92 } else { 1.0 },
+                if hide_tabbar { 0.92 } else { 1.0 },
                 mode,
                 "gentle",
             );
             animate_to(
                 &st,
                 &anim.tabbar_o,
-                if in_agent { 0.0 } else { 1.0 },
+                if hide_tabbar { 0.0 } else { 1.0 },
                 mode,
                 "gentle",
             );
@@ -442,6 +476,30 @@ pub fn install(state: &AppState) -> Anim {
                 mode,
                 "gentle",
             );
+        });
+    }
+
+    // Native UI-thread keyboard avoidance for `bottom_dock`: when the platform
+    // delivers a target height with `keyboard_duration() > 0`, animate smoothly
+    // on the UI thread; when Android `WindowInsetsAnimation` streams per-frame
+    // heights (`duration == 0`), track each frame via GPU transform with zero
+    // Taffy layout passes.
+    {
+        let st = state.clone();
+        effect(move || {
+            let active = st.active_tab.get() == MobileTab::Agent || window().width.0 >= 700.0;
+            let target = if active {
+                -crate::theme::keyboard_lift(keyboard_height().0, safe_area().bottom.0)
+            } else {
+                0.0
+            };
+            let dur = keyboard_duration();
+            let mode = st.motion_mode.get();
+            if motion_enabled(mode) && dur > 1.0 {
+                let _ = anim.keyboard_y.timing(target, dur, Easing::EaseOut);
+            } else {
+                anim.keyboard_y.set(target);
+            }
         });
     }
 
@@ -562,6 +620,7 @@ pub fn install(state: &AppState) -> Anim {
             animate_detail_to(&st, anim, is_open, mode, vel);
         });
     }
+    bind_open(state, state.inbox_more_open, anim.archive_page);
     bind_open(state, state.add_host_open, anim.add_sheet);
     bind_open(state, state.rename_host_open, anim.rename_sheet);
     bind_open(state, state.tab_action_open, anim.tab_action_sheet);
@@ -587,21 +646,16 @@ pub fn install(state: &AppState) -> Anim {
         });
     }
 
-    // Floating tab bar sliding lens capsule.
+    // Floating tab bar sliding lens capsule (3 top-level tabs: Inbox / Code / Machines).
     {
         let st = state.clone();
         effect(move || {
             let tab = st.active_tab.get();
+            let last_main = st.last_main_tab.get();
             let track = anim.tabbar_track_w.get();
             let mode = st.motion_mode.get();
-            let idx = match tab {
-                MobileTab::Inbox => 0.0,
-                MobileTab::Agent => 1.0,
-                MobileTab::Code => 2.0,
-                MobileTab::Machines => 3.0,
-            };
-            let pill_w = ((track - 8.0) / 4.0).max(60.0);
-            animate_to(&st, &anim.tabbar_pill_x, idx * pill_w, mode, "liquid");
+            let target_x = tabbar_pill_offset(tab, last_main, track);
+            animate_to(&st, &anim.tabbar_pill_x, target_x, mode, "liquid");
         });
     }
 
@@ -681,11 +735,36 @@ mod tests {
     #[test]
     fn detail_drawer_settle_and_velocity_bounds() {
         let w = 380.0;
-        assert!(detail_should_settle_open(true, w - 40.0, w, 0.0, false));
-        assert!(!detail_should_settle_open(true, w - 90.0, w, 0.0, false));
-        assert!(!detail_should_settle_open(true, w - 20.0, w, 400.0, false));
+        // `x` is rightward offset from open (`0.0` = open, `w` = closed).
+        assert!(detail_should_settle_open(true, 40.0, w, 0.0, false));
+        assert!(!detail_should_settle_open(true, 90.0, w, 0.0, false));
+        assert!(!detail_should_settle_open(true, 20.0, w, 400.0, false));
         assert!(detail_should_settle_open(true, 100.0, w, 800.0, true));
+        assert!(detail_should_settle_open(false, w - 90.0, w, 0.0, false));
+        assert!(!detail_should_settle_open(false, w - 40.0, w, 0.0, false));
         assert_eq!(detail_spring_velocity(w + 10.0, w, w, 600.0), 0.0);
         assert_eq!(detail_spring_velocity(-5.0, 0.0, w, -600.0), 0.0);
+    }
+
+    #[test]
+    fn tabbar_pill_tracks_three_main_tabs_and_holds_position_in_agent() {
+        let track_w = 368.0; // (368 - 8) / 3 = 120
+        assert_eq!(tabbar_pill_width(track_w), 120.0);
+        assert_eq!(tabbar_pill_offset(MobileTab::Inbox, MainTab::Inbox, track_w), 0.0);
+        assert_eq!(tabbar_pill_offset(MobileTab::Code, MainTab::Code, track_w), 120.0);
+        assert_eq!(
+            tabbar_pill_offset(MobileTab::Machines, MainTab::Machines, track_w),
+            240.0
+        );
+        // Entering the full-screen Agent view keeps the sliding lens anchored on
+        // the tab it came from while the tab bar fades out.
+        assert_eq!(
+            tabbar_pill_offset(MobileTab::Agent, MainTab::Machines, track_w),
+            240.0
+        );
+        assert_eq!(
+            tabbar_pill_offset(MobileTab::Agent, MainTab::Code, track_w),
+            120.0
+        );
     }
 }
